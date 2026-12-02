@@ -1554,6 +1554,10 @@ namespace Jazz2
 #if defined(NCINE_HAS_TOUCH_CONTROLS)
 	void LevelHandler::OnTouchEvent(const  TouchEvent& event)
 	{
+		if (event.Type == TouchEventType::Down || event.Type == TouchEventType::PointerDown) {
+			_playerInputs[0].LastDevice = InputDeviceType::Touch;
+		}
+
 		if DEATH_UNLIKELY(_pauseMenu != nullptr) {
 			_pauseMenu->OnTouchEvent(event);
 		} else {
@@ -3679,6 +3683,7 @@ namespace Jazz2
 				_pressedKeys, ArrayView(joyStates, joyStatesCount), input.PressedActions,
 				_hud == nullptr || !_hud->IsWeaponWheelVisible(i));
 
+<<<<<<< HEAD
 			// With a single player, every connected gamepad controls it, otherwise only the first one would (e.g. a handheld's built-in
 			// gamepad takes the first slot and a controller connected later would control nobody, it is bound to the absent 2nd player)
 			if (i == 0 && _players.size() <= 1) {
@@ -3694,6 +3699,14 @@ namespace Jazz2
 						processedInput.Movement.Y = extraInput.Movement.Y;
 					}
 				}
+=======
+			// The upper half of the mask marks the actions that came from a gamepad
+			std::uint32_t newlyPressed = (std::uint32_t)(processedInput.PressedActions & ~input.PressedActions);
+			if (newlyPressed != 0) {
+				input.LastDevice = ((std::uint32_t)(processedInput.PressedActions >> 32) & newlyPressed) != 0
+					? InputDeviceType::Gamepad
+					: InputDeviceType::Keyboard;
+>>>>>>> upstream/master
 			}
 
 			input.PressedActionsLast = input.PressedActions;
@@ -4174,7 +4187,14 @@ namespace Jazz2
 #endif
 
 	LevelHandler::PlayerInput::PlayerInput()
-		: PressedActions(0), PressedActionsLast(0), Frozen(false)
+		: PressedActions(0), PressedActionsLast(0), Frozen(false),
+#if defined(DEATH_TARGET_ANDROID) || defined(DEATH_TARGET_IOS)
+			LastDevice(InputDeviceType::Touch)
+#elif defined(NCINE_HAS_KEYBOARD) && !defined(DEATH_TARGET_SWITCH)
+			LastDevice(InputDeviceType::Keyboard)
+#else
+			LastDevice(InputDeviceType::Gamepad)
+#endif
 	{
 	}
 }
