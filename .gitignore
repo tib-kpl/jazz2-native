@@ -371,3 +371,5 @@ FodyWeavers.xsd
 
 # Intellij IDEs proejct settings
 /.idea/
+# Gradle caches
+.gradle/
