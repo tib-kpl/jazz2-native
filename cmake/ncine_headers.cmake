@@ -342,12 +342,14 @@ list(APPEND HEADERS
 	${NCINE_SOURCE_DIR}/Jazz2/Resources.h
 	${NCINE_SOURCE_DIR}/Jazz2/SfxFlags.h
 	${NCINE_SOURCE_DIR}/Jazz2/ShieldType.h
+	${NCINE_SOURCE_DIR}/Jazz2/StateArchive.h
 	${NCINE_SOURCE_DIR}/Jazz2/SuspendType.h
 	${NCINE_SOURCE_DIR}/Jazz2/WarpFlags.h
 	${NCINE_SOURCE_DIR}/Jazz2/WeaponDefinition.h
 	${NCINE_SOURCE_DIR}/Jazz2/WeaponType.h
 	${NCINE_SOURCE_DIR}/Jazz2/WeatherType.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/ActorBase.h
+	${NCINE_SOURCE_DIR}/Jazz2/Actors/ActorStateArchive.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Player.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/PlayerCorpse.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/SolidObjectBase.h
@@ -506,7 +508,9 @@ list(APPEND HEADERS
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/Legacy/Sound.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/Legacy/Stream.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/Legacy/WorldCanvas.h
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/DapChannel.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/LevelScriptLoader.h
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/LevelScriptStateSession.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterArray.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterDictionary.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterImGuiBindings.h
@@ -514,7 +518,10 @@ list(APPEND HEADERS
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterRef.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterString.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptActorWrapper.h
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptDebugger.h
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptInspector.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptLoader.h
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptStateSerializer.h
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptPlayerWrapper.h
 	${NCINE_SOURCE_DIR}/Jazz2/Tiles/ITileMapOwner.h
 	${NCINE_SOURCE_DIR}/Jazz2/Tiles/LayerEffects.h

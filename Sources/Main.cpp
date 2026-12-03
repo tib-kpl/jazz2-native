@@ -39,6 +39,10 @@
 #include "Jazz2/PlatformWebRequest.h"
 #include "Jazz2/LevelHandler.h"
 #include "Jazz2/PreferencesCache.h"
+#if defined(WITH_ANGELSCRIPT)
+#	include "Jazz2/Scripting/LevelScriptLoader.h"
+#	include "Jazz2/Scripting/ScriptDebugger.h"
+#endif
 #include "Jazz2/UI/Cinematics.h"
 #include "Jazz2/UI/DiscordRpcClient.h"
 #include "Jazz2/UI/InGameConsole.h"
@@ -142,7 +146,7 @@ class GameEventHandler : public IAppEventHandler, public IInputEventHandler, pub
 #endif
 {
 public:
-	static constexpr std::uint16_t StateVersion = 6;
+	static constexpr std::uint16_t StateVersion = 7;
 	static constexpr StringView StateFileName = "Jazz2.resume"_s;
 
 #if defined(WITH_MULTIPLAYER)
@@ -285,6 +289,8 @@ private:
 	static void SaveEpisodeEnd(const LevelInitialization& levelInit);
 	static void SaveEpisodeContinue(const LevelInitialization& levelInit);
 	static void ExtractPakFile(StringView pakFile, StringView targetPath);
+	// Reads the header of a saved game, `true` if it's of the version this game resumes
+	static bool ReadStateHeader(Stream& src);
 #if defined(WITH_LEVEL_PACKS)
 	static bool IsLevelPackSwitch(StringView arg, bool& takesValue);
 	static bool RunLevelPackCommands(const AppConfiguration& config, bool& handled);
@@ -429,6 +435,14 @@ void GameEventHandler::OnPreInitialize(AppConfiguration& config)
 
 	// Write crash memory dumps next to the config file instead of next to the executable
 	theApplication().SetCrashDumpDirectory(PreferencesCache::GetDirectory());
+
+#if defined(WITH_ANGELSCRIPT_TOOLS)
+	// For editors of scripts (see Sources/Utilities/VSCodeScriptExtension), a tool quits without starting the game
+	if (Scripting::LevelScriptLoader::HandleCommandLine(config)) {
+		theApplication().Quit();
+		return;
+	}
+#endif
 
 #if defined(WITH_LEVEL_PACKS)
 	// Level packs are managed without starting the game, a server goes on afterwards
@@ -737,6 +751,10 @@ void GameEventHandler::OnBeginFrame()
 		}
 	}
 
+#if defined(WITH_ANGELSCRIPT_DEBUGGER)
+	Scripting::ScriptDebugger::Poll();
+#endif
+
 	// Null until the first queued callback installs a handler - see the note above OnKeyPressed()
 	if (_currentHandler != nullptr) {
 		_currentHandler->OnBeginFrame();
@@ -817,6 +835,10 @@ void GameEventHandler::OnShutdown()
 	if ((_flags & Flags::IsInitialized) == Flags::IsInitialized) {
 		ContentResolver::Get().Release();
 	}
+
+#if defined(WITH_ANGELSCRIPT_DEBUGGER)
+	Scripting::ScriptDebugger::Stop();
+#endif
 }
 
 void GameEventHandler::OnSuspend()
@@ -1211,8 +1233,18 @@ bool GameEventHandler::HasResumableState() const
 	return false;
 #else
 	auto configDir = PreferencesCache::GetDirectory();
-	return fs::FileExists(fs::CombinePath(configDir, StateFileName));
+	auto s = fs::Open(fs::CombinePath(configDir, StateFileName), FileAccess::Read);
+	return (*s && ReadStateHeader(*s));
 #endif
+}
+
+bool GameEventHandler::ReadStateHeader(Stream& src)
+{
+	std::uint64_t signature = src.ReadValueAsLE<std::uint64_t>();
+	std::uint8_t fileType = src.ReadValue<std::uint8_t>();
+	std::uint16_t version = src.ReadValueAsLE<std::uint16_t>();
+	// An older saved game doesn't fit the levels and objects of this version anymore
+	return (signature == 0x2095A59FF0BFBBEF && fileType == ContentFileType::State && version == StateVersion);
 }
 
 void GameEventHandler::ResumeSavedState()
@@ -1231,27 +1263,11 @@ void GameEventHandler::ResumeStateFromStream(std::shared_ptr<Stream> src)
 		LOGI("Resuming saved state...");
 
 		auto& s = src;
-		if (s != nullptr && *s) {
-			std::uint64_t signature = s->ReadValueAsLE<std::uint64_t>();
-			std::uint8_t fileType = s->ReadValue<std::uint8_t>();
-			std::uint16_t version = s->ReadValueAsLE<std::uint16_t>();
-			if (signature != 0x2095A59FF0BFBBEF || fileType != ContentFileType::State || version > StateVersion) {
-				return;
-			}
-
-			if (version == 1) {
-				// Version 1 included compressedSize and decompressedSize, it's not needed anymore
-				/*std::int32_t compressedSize =*/ s->ReadVariableInt32();
-				/*std::int32_t decompressedSize =*/ s->ReadVariableInt32();
-			}
-
+		if (s != nullptr && *s && ReadStateHeader(*s)) {
 			DeflateStream uc(*s);
 
-			// Session kind byte was added in state version 4; older saves are always single player / classic local
-			std::uint8_t sessionKind = 0;
-			if (version >= 4) {
-				sessionKind = uc.ReadValue<std::uint8_t>();
-			}
+			// 0 = single player or a classic local session, 1 = local splitscreen cooperation
+			std::uint8_t sessionKind = uc.ReadValue<std::uint8_t>();
 
 			std::shared_ptr<LevelHandler> levelHandler;
 #if defined(WITH_MULTIPLAYER)
@@ -1275,7 +1291,7 @@ void GameEventHandler::ResumeStateFromStream(std::shared_ptr<Stream> src)
 				levelHandler = std::make_shared<LevelHandler>(this);
 			}
 
-			if (levelHandler->Initialize(uc, version)) {
+			if (levelHandler->Initialize(uc)) {
 				SetStateHandler(Death::move(levelHandler));
 				return;
 			}

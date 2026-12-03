@@ -3,6 +3,7 @@
 #if defined(WITH_ANGELSCRIPT) || defined(DOXYGEN_GENERATING_OUTPUT)
 
 #include "ScriptLoader.h"
+#include "ScriptStateSerializer.h"
 #include "Legacy/Definitions.h"
 #include "../ILevelHandler.h"
 #include "../Formats/LevelFile.h"
@@ -18,6 +19,7 @@ namespace Jazz2::UI
 
 namespace nCine
 {
+	class AppConfiguration;
 	class AudioBuffer;
 	class AudioStreamPlayer;
 	class Texture;
@@ -208,6 +210,59 @@ namespace Jazz2::Scripting
 		LevelScriptLoader(LevelHandler* levelHandler, StringView scriptPath, StringView scriptText = {});
 		~LevelScriptLoader();
 
+#if defined(WITH_ANGELSCRIPT_TOOLS) || defined(DOXYGEN_GENERATING_OUTPUT)
+		/**
+		 * @brief Handles the arguments of the tools for editors of scripts on the command line
+		 *
+		 * `/script-api` followed by the output file runs @ref WriteScriptApi(), `/script-check` followed by the script and
+		 * the output file runs @ref CheckScript(), then it returns `true` and the game should quit. `/script-debug[:port]`
+		 * starts @ref ScriptDebugger, with `/script-debug-wait` (which implies `/script-debug`) it waits for an editor first.
+		 */
+		static bool HandleCommandLine(const AppConfiguration& config);
+		/**
+		 * @brief Writes the API that scripts can use into a JSON file for editors
+		 *
+		 * Both contexts are written, each with what the game registers and what it declares in script code itself.
+		 * The game doesn't need to be initialized, there's no level.
+		 */
+		static bool WriteScriptApi(StringView outputPath);
+		/**
+		 * @brief Compiles a script without running it and writes the messages of the compiler into a JSON file
+		 *
+		 * The script is compiled as a level would compile it, with its includes and in its context. Returns `true`
+		 * if it compiled without errors.
+		 */
+		static bool CheckScript(StringView scriptPath, StringView outputPath);
+#endif
+		/**
+		 * @brief Returns the original of a script a converted level runs a copy of, or an empty string
+		 *
+		 * A level of the original game is converted into `Cache/Episodes` with a copy of its script from `Source`.
+		 * @p isIdentical tells whether the copy still has the same content as the original.
+		 */
+		static String FindOriginalScript(StringView cachedPath, bool& isIdentical);
+
+		/**
+		 * @brief Writes the state of the script, which is restored by @ref RestoreState() in another session of the level
+		 *
+		 * The state is kept with the level when it's left for a special level or saved. It's not restored when a player
+		 * dies, the script keeps its state as in JJ2+. The objects the level keeps by their kind are referred to by their
+		 * indices in @p context.
+		 */
+		void SerializeState(Stream& dest, const Actors::ActorStateContext& context);
+		/**
+		 * @brief Restores the state written by @ref SerializeState(), after `onLevelLoad()` and `onLevelBegin()` ran
+		 *
+		 * @p restoredActors are the objects the level restored, by the indices they had when the state was written.
+		 * Returns `false` if the state is damaged or can't be restored whole, nothing of it is restored then and the
+		 * script goes on as its `onLevelLoad()` and `onLevelBegin()` left it.
+		 */
+		bool RestoreState(ArrayView<const std::uint8_t> state, ArrayView<const std::weak_ptr<Actors::ActorBase>> restoredActors);
+		/** @brief Marks an object as made by a script, it's kept in the state of the script then */
+		void MarkCreatedByScript(std::int32_t objectId);
+		/** @brief Returns `true` if the state of the script makes the object again, so the level doesn't keep it */
+		bool IsKeptInScriptState(const Actors::ActorBase* actor) const;
+
 		/** @brief Returns the level handler this script is bound to */
 		LevelHandler* GetLevelHandler() const {
 			return _levelHandler;
@@ -242,6 +297,10 @@ namespace Jazz2::Scripting
 		 * Made on first use. The sprites scripts draw come from there, see @ref Legacy::AnimationTables.
 		 */
 		Legacy::AnimationTables& GetAnimationTables();
+		/** @brief Loads animations into a set as `jjANIMSET::load()`, one loaded after `onLevelLoad()` is kept with the state of the script */
+		void LoadAnimSet(Legacy::jjANIMSET& set, std::uint32_t fileSetID, StringView filename, std::int32_t firstAnimToOverwrite, std::int32_t firstFrameToOverwrite);
+		/** @brief Makes empty animations in a set as `jjANIMSET::allocate()`, one made after `onLevelLoad()` is kept with the state of the script */
+		void AllocateAnimSet(Legacy::jjANIMSET& set, ArrayView<const std::uint32_t> frameCounts);
 
 		/**
 		 * @brief Returns the event of a tile as the original stores it, see @ref Legacy::EventTranslator
@@ -850,6 +909,10 @@ namespace Jazz2::Scripting
 		void OnProcessPragma(StringView content, ScriptContextType& contextType) override;
 		bool OnReadScript(StringView absolutePath, String& content) override;
 		void OnScriptSectionAdded(StringView content) override;
+		void OnAddGameSections(ScriptBuildInput& input) override;
+#if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
+		String OnFindOriginalFile(StringView absolutePath) override;
+#endif
 
 		/** @brief Called before a script function is called */
 		void OnBeforeScriptCall();
@@ -933,13 +996,14 @@ namespace Jazz2::Scripting
 		std::unique_ptr<Legacy::jjCHARACTER[]> _characters;
 		// `jjCharacters` of a set that isn't a character
 		Legacy::jjCHARACTER _scratchCharacter = {};
-		// Whether `MLLE::Setup()` of the include of weapons is in the module already, see OnProcessInclude()
-		bool _mlleWeaponsAdded = false;
 		// Text of the script in place of its file, see OnReadScript()
 		String _scriptText;
 		String _scriptTextPath;
 		// The script file of the level and the files it includes, requires and offers, see GetRequiredFiles()
 		String _scriptPath;
+#if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
+		TimeStamp _lastHotReloadCheck;
+#endif
 		SmallVector<RequiredFile, 0> _requiredFiles;
 		// The files a script of a server saved in the level on a client, see GetStagingPath()
 		SmallVector<String, 0> _stagedFiles;
@@ -988,6 +1052,37 @@ namespace Jazz2::Scripting
 		// those tiles go
 		void ReapplyEventWrites();
 
+		// What scripts changed of the animated tiles, the tile types and the images of tiles, kept with the state of the script
+		HashMap<std::int32_t, bool> _animatedTileWrites;
+		HashMap<std::int32_t, bool> _tileTypeWrites;
+		struct TileImageWrite {
+			bool TrueColor;
+			std::unique_ptr<std::uint8_t[]> Pixels;
+		};
+		HashMap<std::int32_t, TileImageWrite> _tileImageWrites;
+		// What a script loaded after onLevelLoad(), loaded again in the same order with a restored state
+		enum class ScriptLoadKind : std::uint8_t {
+			AnimSet,
+			AllocatedAnimSet,
+			Sample,
+			Tiles,
+			TrueColorTiles
+		};
+		struct ScriptLoad {
+			ScriptLoadKind Kind;
+			std::int32_t Params[4];
+			String Name;
+			SmallVector<std::uint8_t, 0> Data;
+			// Where the tables of the animations ended before animations were loaded, they're loaded there again
+			std::uint32_t AnimsBefore;
+			std::uint32_t FramesBefore;
+		};
+		SmallVector<ScriptLoad, 0> _scriptLoads;
+		// onLevelLoad() ran, what a script loads from then on is recorded
+		bool _levelLoadDone;
+		// Writes and restores the state of the script, see SerializeState()
+		class StateSession;
+
 		// The objects of the level scripts reach by their object ID (jjObjects), the first entry is never used. The level
 		// owns the objects, an entry only follows its object.
 		struct ObjectSlot {
@@ -1018,6 +1113,8 @@ namespace Jazz2::Scripting
 			bool Replica;
 			// On the server, fired by a player of a client, it hits only what the client reports (see ApplyClientHit())
 			bool ClientHits;
+			// Made by jjAddObject() of a script, kept in the state of the script (see SerializeState())
+			bool CreatedByScript;
 		};
 		static constexpr std::int8_t NotSpread = INT8_MIN;
 		SmallVector<ObjectSlot, 0> _objectSlots;
@@ -1099,6 +1196,9 @@ namespace Jazz2::Scripting
 		// The particles moved in a tick are drawn after the scripts ran in it, which may remove them (see DrawParticles())
 		bool _particlesDrawPending;
 
+		// As many particles as JJ2+ has
+		static constexpr std::int32_t MaxParticles = 1024;
+
 		// Moves the particles by the ticks since the last update and draws them in the level
 		void UpdateParticles(std::int32_t currentTick);
 		void DrawParticles();
@@ -1155,6 +1255,25 @@ namespace Jazz2::Scripting
 		void ReleaseObjects();
 		// Calls `onLevelReload()` of the script
 		void CallLevelReload();
+		// Records what a script loaded (see _scriptLoads), returns the record or nullptr before onLevelLoad() ran
+		ScriptLoad* RecordScriptLoad(ScriptLoadKind kind, std::initializer_list<std::int32_t> params, StringView name, ArrayView<const std::uint8_t> data);
+		// Makes the particles on first use, as if they last moved in the tick
+		void EnsureParticles(std::int32_t movedTick);
+		// Sets the color the ambient light darkens to, its intensity stays (`jjSetDarknessColor()`)
+		void SetDarknessColor(const Vector3f& color);
+
+		// Looks the hooks of the script up in the module
+		void ResolveHooks();
+		// Registers the API of the context and sets the engine up for it
+		void PrepareEngine(ScriptContextType contextType);
+		// The symbols `#if` of a script can test
+		static HashMap<String, bool> GetDefinedSymbols();
+#if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
+		// Returns `true` where the files of the script can be reloaded, a local session that read them from the disk
+		bool CanHotReload() const;
+		// Reloads the script once its files changed, see ScriptLoader::HotReload()
+		void CheckHotReload();
+#endif
 		// Deletes the objects scripts made (`jjAddObject()`), those of the event map a behavior of a script drives start again
 		// (see OnLevelReload())
 		void DeleteObjectsOfScripts();
@@ -1351,6 +1470,8 @@ namespace Jazz2::Scripting
 		bool g_levelHasFood = false;
 		std::int32_t enforceAmbientLighting = 0;
 
+		// Initializes the members, without a level (`nullptr`) it only registers the API, see WriteScriptApi() and CheckScript()
+		explicit LevelScriptLoader(LevelHandler* levelHandler);
 		LevelScriptLoader(const LevelScriptLoader&) = delete;
 		LevelScriptLoader& operator=(const LevelScriptLoader&) = delete;
 
