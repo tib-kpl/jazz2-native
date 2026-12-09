@@ -212,6 +212,12 @@ namespace Jazz2::Events
 		std::int32_t GetWarpByPosition(float x, float y);
 		/** @brief Returns target position for specified warp */
 		Vector2f GetWarpTarget(std::uint32_t id);
+		/**
+		 * @brief Returns target position for specified warp, taking several targets in turn
+		 *
+		 * The @p turn counter picks the target and is advanced, as each player of the original counts its own warps.
+		 */
+		Vector2f GetWarpTarget(std::uint32_t id, std::uint32_t& turn);
 		/** @brief Returns `true` if any target of specified warp lies within @p distance of @p pos */
 		bool IsNearWarpTarget(std::uint32_t id, Vector2f pos, float distance) const;
 
@@ -420,6 +426,8 @@ namespace Jazz2::Events
 		std::pair<const std::uint16_t*, const std::uint16_t*> FindOffGridEvents(std::int32_t row, std::int32_t firstColumn) const;
 		/** @brief Spawns the object of an event, remembering the tile it comes from for @ref GetOriginTile() */
 		std::shared_ptr<Actors::ActorBase> SpawnFromTile(EventType type, std::uint8_t* params, Actors::ActorState flags, Vector2i tile, Vector2i pos, std::int32_t z);
+		/** @brief Returns how many frames a generator of a delay (in seconds) waits */
+		static float GetGeneratorDelayFrames(std::uint8_t delay);
 
 		static void WriteEventTile(Stream& dest, const EventTile& tile);
 		static void ReadEventTile(Stream& src, EventTile& tile);

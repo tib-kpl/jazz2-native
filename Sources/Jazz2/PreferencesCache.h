@@ -211,12 +211,22 @@ namespace Jazz2
 		@ref TouchButtonSlot in @ref PreferencesCache::TouchButtons.
 	*/
 	struct TouchButtonLayout {
+		/** @brief Lowest opacity the user can set, so that a button never becomes impossible to find again */
+		static constexpr float MinOpacity = 0.1f;
+
+		/** @brief Creates an empty layout of a fully opaque button */
+		TouchButtonLayout();
+		/** @brief Creates a layout of a fully opaque button */
+		TouchButtonLayout(Vector2f edgeOffset, float scale, TouchButtonAnchor anchor);
+
 		/** @brief Offset from the anchor edge in reference pixels (`HUD::DefaultRef` = 360) */
 		Vector2f EdgeOffset;
 		/** @brief Size scale factor (0.5 = half size, 1.0 = default, 3.0 = triple size) */
 		float Scale;
 		/** @brief Which screen corner this button is anchored to */
 		TouchButtonAnchor Anchor;
+		/** @brief Opacity of the button (@ref MinOpacity to 1.0, where 1.0 is fully opaque) */
+		float Opacity;
 	};
 
 	/**
@@ -251,14 +261,14 @@ namespace Jazz2
 		EpisodeContinuationFlags Flags;
 		/** @brief Difficulty and player type */
 		std::uint8_t DifficultyAndPlayerType;
-		/** @brief Lives */
-		std::uint8_t Lives;
-		/** @brief Reserved for alignment */
-		std::uint8_t Unused1;
+		/** @brief Lives, see @ref PlayerCarryOver::Lives */
+		std::uint16_t Lives;
 		/** @brief Score */
 		std::int32_t Score;
+		/** @brief Delay of a held fire a script set, see @ref PlayerCarryOver::FireTicks */
+		std::uint8_t FireTicks;
 		/** @brief Reserved for alignment */
-		std::uint16_t Unused2;
+		std::uint8_t Unused2;
 		/** @brief Elapsed game time in milliseconds */
 		std::uint64_t ElapsedMilliseconds;
 		/** @brief Gems collected */
@@ -342,6 +352,13 @@ namespace Jazz2
 		 * a file and `/max-fps:` to pin the tick rate being measured.
 		 */
 		static bool PhysicsProbe;
+		/**
+		 * @brief Scenarios the physics probe runs instead of its compiled-in selection
+		 *
+		 * Set with `/physics-probe:<first>-<last>` (an index range, either end may be empty) or
+		 * `/physics-probe:<prefixes>` (comma-separated name prefixes), so one build can run a sweep in parallel sections.
+		 */
+		static String PhysicsProbeSelection;
 #endif
 		/**
 		 * @brief How much of the performance metrics is visible
@@ -364,6 +381,14 @@ namespace Jazz2
 		static bool PreferVerticalSplitscreen;
 		/** @brief Whether viewport zoom out is preferred */
 		static bool PreferZoomOut;
+		/**
+		 * @brief Whether a display wider than 2:1 is filled, shown more of the level to the sides
+		 *
+		 * Up to @ref Rendering::UpscaleRenderPass::MaxWideAspect, otherwise the world and the menus keep a 2:1 box
+		 * (@ref Rendering::UpscaleRenderPass::MaxFillAspect) with bars at the sides. Never in an online game, which
+		 * keeps the box whatever this is.
+		 */
+		static bool ExtendUltrawideView;
 		/** @brief What is drawn in the colors of the 16-bit renderer of JJ2+ */
 		static DitheringScope Dithering;
 		/** @brief Whether blur effects are allowed */
@@ -386,6 +411,13 @@ namespace Jazz2
 		 * the PlayStation 2, Dreamcast, GameCube and Nintendo 64 start at @ref ParticleQuality::Low.
 		 */
 		static ParticleQuality Particles;
+		/**
+		 * @brief Whether weapons draw procedural effects instead of their sprites
+		 *
+		 * Tracers, smoke trails, sparks and muzzle flashes, see @ref Effects::EffectSystem. Only
+		 * backends with programmable shaders draw them, elsewhere it has no effect.
+		 */
+		static bool VolumetricEffects;
 		/**
 		 * @brief Safe area inset per screen edge, in tenths of a percent of the view (see @ref SafeAreaEdge)
 		 *
@@ -663,7 +695,9 @@ namespace Jazz2
 			Dithering0 = 0x1000000000,
 			Dithering1 = 0x2000000000,
 			SwapJumpAndChangeWeaponInMenu = 0x4000000000,
-			EnableLogFile = 0x8000000000
+			EnableLogFile = 0x8000000000,
+			ExtendUltrawideView = 0x10000000000,
+			VolumetricEffects = 0x20000000000
 		};
 
 		DEATH_PRIVATE_ENUM_FLAGS(BoolOptions);
@@ -671,7 +705,7 @@ namespace Jazz2
 		// Where DitheringScope is in BoolOptions, Dithering0 is its lower bit
 		static constexpr std::uint32_t DitheringShift = 36;
 
-		static constexpr std::uint8_t FileVersion = 19;
+		static constexpr std::uint8_t FileVersion = 20;
 
 		PreferencesCache(const PreferencesCache&) = delete;
 		PreferencesCache& operator=(const PreferencesCache&) = delete;

@@ -27,6 +27,7 @@ namespace Jazz2::Actors::Solid
 				break;
 			case ShieldType::Laser:
 				PreloadMetadataAsync("Object/PowerUp/ShieldLaser"_s);
+				PreloadMetadataAsync("Weapon/ShieldLaser"_s);
 				break;
 			case ShieldType::Lightning:
 				PreloadMetadataAsync("Object/PowerUp/ShieldLightning"_s);
@@ -112,7 +113,8 @@ namespace Jazz2::Actors::Solid
 
 	void PowerUpShieldMonitor::DestroyAndApplyToPlayer(Player* player, bool byShot)
 	{
-		if (player->SetShield(_shieldType, (byShot ? ShotShieldDuration : StompShieldDuration))) {
+		float duration = (byShot ? ShotShieldDuration : StompShieldDuration) * _levelHandler->GetShieldDurationScale();
+		if (player->SetShield(_shieldType, duration)) {
 			PlaySfx("Break"_s);
 			DecreaseHealth(INT32_MAX, player);
 		}

@@ -884,8 +884,8 @@ namespace Jazz2::Tiles
 		void CreateDebris(const DestructibleDebris& debris);
 		/** @brief Creates a tile debris */
 		void CreateTileDebris(std::int32_t tileId, std::int32_t x, std::int32_t y);
-		/** @brief Creates a particle debris from a sprite */
-		void CreateParticleDebris(const GraphicResource* res, Vector3f pos, Vector2f force, std::int32_t currentFrame, bool isFacingLeft);
+		/** @brief Creates a particle debris from a frame of a sprite, an indexed one is drawn in the palette row @p paletteOffset */
+		void CreateParticleDebris(const GenericGraphicResource* base, std::int32_t paletteOffset, Vector3f pos, Vector2f force, std::int32_t currentFrame, bool isFacingLeft);
 		/**
 		 * @brief Creates a sprite debris
 		 *
@@ -1197,6 +1197,14 @@ namespace Jazz2::Tiles
 		// `0` if none was derived. Empty until the first one is
 		SmallVector<std::int32_t, 0> _xrayUnmaskedAnims;
 		SmallVector<Vector2i, 0> _activeCollapsingTiles;
+		// Frames per frame of a collapse animation, by tile index, only for tiles that collapse
+		struct CollapseFramePeriod {
+			std::int32_t TileIndex;
+			std::uint8_t Frames;
+		};
+		SmallVector<CollapseFramePeriod, 0> _collapseFramePeriods;
+		// The original's 8 ticks per frame of a collapse without an FPS
+		static constexpr std::uint8_t DefaultCollapseFramePeriod = 7;
 		float _collapsingTimer;
 		std::uint32_t _animatedTilesOffset;
 		// Kept so the atlas can be repacked once the level's tile usage is known (see PruneTilesetAtlas())

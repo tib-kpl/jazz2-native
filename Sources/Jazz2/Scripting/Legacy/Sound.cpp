@@ -24,6 +24,11 @@ namespace Jazz2::Scripting
 
 #if defined(WITH_AUDIO)
 		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
+		if (!forceReload && StringUtils::equalsIgnoreCase(fs::GetFileName(filename), fs::GetFileName(_this->_levelHandler->_musicDefaultPath))) {
+			// The music of the level already, nothing happens and it doesn't count as loaded, as in JJ2+ (scripts load it in every
+			// tick, the music they stopped stays stopped and the tune of a sugar rush plays on)
+			return false;
+		}
 		bool result = _this->_levelHandler->BeginPlayMusic(filename, !temporary, forceReload);
 		// The music that already plays is kept, which counts as success
 		return (result || (_this->_levelHandler->_music != nullptr && _this->_levelHandler->_musicCurrentPath == filename));
@@ -118,7 +123,7 @@ namespace Jazz2::Scripting
 		}
 
 		// JJ2 volume is roughly 1-64 (0x40 = full) and 0 is the default of full volume; frequency 0 means the sample's natural rate
-		float gain = (volume <= 0 ? 63.0f : (float)std::min(volume, 64)) / 64.0f;
+		float gain = (volume <= 0 ? 63.0f : (float)std::min<std::int32_t>(volume, 64)) / 64.0f;
 		float pitch = (frequency <= 0 || buffer->GetFrequency() <= 0 ? 1.0f : (float)frequency / (float)buffer->GetFrequency());
 
 		return _levelHandler->PlaySfx(nullptr, {}, buffer, Vector3f(pos.X, pos.Y, 0.0f), sourceRelative, gain, pitch, SfxFlags::None);

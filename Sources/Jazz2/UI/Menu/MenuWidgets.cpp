@@ -75,7 +75,7 @@ namespace Jazz2::UI::Menu
 		if (!Selected || ReadOnly || !OnChange || event.Type != TouchEventType::Up) {
 			return false;
 		}
-		std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+		std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 		if (pointerIndex == -1) {
 			return false;
 		}
@@ -139,7 +139,7 @@ namespace Jazz2::UI::Menu
 		if (!Selected || ReadOnly || event.Type != TouchEventType::Up) {
 			return false;
 		}
-		std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+		std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 		if (pointerIndex == -1) {
 			return false;
 		}
@@ -182,7 +182,7 @@ namespace Jazz2::UI::Menu
 	bool CanvasWidget::OnTouchEvent(const nCine::TouchEvent& event, Vector2i viewSize, IMenuContainer* root)
 	{
 		if (OnTouch && event.Type == TouchEventType::Up) {
-			std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+			std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 			if (pointerIndex != -1) {
 				OnTouch(Vector2i((std::int32_t)(event.Pointers[pointerIndex].X * viewSize.X), (std::int32_t)(event.Pointers[pointerIndex].Y * viewSize.Y)));
 				return true;
@@ -392,7 +392,7 @@ namespace Jazz2::UI::Menu
 	bool StackLayout::OnTouchEvent(const nCine::TouchEvent& event, Vector2i viewSize, IMenuContainer* root)
 	{
 		if (event.Type == TouchEventType::Down) {
-			std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+			std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 			if (pointerIndex != -1) {
 				float x = event.Pointers[pointerIndex].X * viewSize.X;
 				float y = event.Pointers[pointerIndex].Y * viewSize.Y;
@@ -532,7 +532,7 @@ namespace Jazz2::UI::Menu
 	{
 		switch (event.Type) {
 			case TouchEventType::Down: {
-				std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+				std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 				if (pointerIndex != -1) {
 					_touchStart = Vector2f(event.Pointers[pointerIndex].X * viewSize.X, event.Pointers[pointerIndex].Y * viewSize.Y);
 					_touchLast = _touchStart;
@@ -542,7 +542,7 @@ namespace Jazz2::UI::Menu
 			}
 			case TouchEventType::Move: {
 				if (_touchStart != Vector2f::Zero) {
-					std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+					std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 					if (pointerIndex != -1) {
 						Vector2f touchMove = Vector2f(event.Pointers[pointerIndex].X * viewSize.X, event.Pointers[pointerIndex].Y * viewSize.Y);
 						if (_scrollable) {
@@ -694,7 +694,7 @@ namespace Jazz2::UI::Menu
 		if (!Selected || (event.Type != TouchEventType::Down && event.Type != TouchEventType::Up)) {
 			return false;
 		}
-		std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+		std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 		if (pointerIndex == -1) {
 			return false;
 		}
@@ -702,7 +702,7 @@ namespace Jazz2::UI::Menu
 		// The bar is centred in the row, not necessarily on the screen (e.g., with asymmetric safe-area insets)
 		float centerX = Bounds.X + Bounds.W * 0.5f;
 		// Only the central bar region reacts; tapping its left/right half nudges the value down/up
-		if (std::abs(x - centerX) < viewSize.X * 0.22f) {
+		if (std::abs(x - centerX) < root->GetContentBounds().W * 0.22f) {
 			Apply(root, x < centerX ? -StepSize : StepSize);
 			return true;
 		}

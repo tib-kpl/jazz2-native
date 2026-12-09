@@ -5,6 +5,7 @@
 #include "../Events/EventMap.h"
 #include "../Tiles/TileMap.h"
 #include "../Collisions/DynamicTreeBroadPhase.h"
+#include "../Effects/EffectSystem.h"
 
 #include "Explosion.h"
 #include "Player.h"
@@ -61,9 +62,17 @@ namespace Jazz2::Actors
 		}
 	}
 
+	ActorBase* ActorBase::_updatingActor = nullptr;
+
+	ActorBase* ActorBase::GetUpdatingActor()
+	{
+		return _updatingActor;
+	}
+
 	ActorBase::ActorBase()
 		: _levelHandler(nullptr), _metadata(nullptr), _currentAnimation(nullptr), _currentTransition(nullptr),
-			_internalForceY(0.0f), _elasticity(0.0f), _friction(1.5f), _unstuckCooldown(0.0f), _frozenTimeLeft(0.0f), _maxHealth(1), _health(1),
+			_internalForceY(0.0f), _elasticity(0.0f), _friction(1.5f), _stepUpReach(0.0f), _stickDownReach(0.0f),
+			_stepUpBudget(0.0f), _stickDownBudget(0.0f), _unstuckCooldown(0.0f), _frozenTimeLeft(0.0f), _maxHealth(1), _health(1),
 			_spawnFrames(0.0f), _spawnPos(0, 0, 0), _spawnEventParams{}, _spawnEventType(EventType::Empty), _thawPending(false), _currentTransitionCancellable(false), _gravityFlipped(false),
 			_renderer(this), _collisionProxyID(Collisions::NullNode), _state(ActorState::None)
 	{
@@ -518,11 +527,21 @@ namespace Jazz2::Actors
 					substepCount = MaxMovementSubsteps;
 				}
 			}
+			// The step and stick reaches are per original tick, so no sub-step may cover more than one
+			float frameTicks = timeMult * Player::LegacyFrameRateScale;
+			if (_stepUpReach > 0.0f) {
+				substepCount = std::clamp<std::int32_t>(std::max(substepCount, (std::int32_t)std::ceil(frameTicks - 0.01f)), 1, MaxMovementSubsteps);
+			}
 			float stepX = effectiveSpeedX / substepCount;
 			float stepY = effectiveSpeedY / substepCount;
+			float substepTicks = frameTicks / substepCount;
 
 			MovementResult result = {};
 			for (std::int32_t i = 0; i < substepCount; i++) {
+				if (_stepUpReach > 0.0f) {
+					_stepUpBudget = std::min(_stepUpReach, _stepUpBudget + _stepUpReach * substepTicks);
+					_stickDownBudget = std::min(_stickDownReach, _stickDownBudget + _stickDownReach * substepTicks);
+				}
 				MovementResult stepResult = {};
 				bool stepMoved = TryMoveSubstep(stepX, stepY, currentGravity, currentElasticity, params, stepResult);
 
@@ -567,10 +586,21 @@ namespace Jazz2::Actors
 						MoveAlongGravity(Vector2f(0.0f, snapDiff), MoveType::Relative, params);
 					}
 					// Measured in the original: this landing keeps its fall speed, so a fall faster than the
-					// step height loses the next tick's whole move
+					// step height loses the next tick's whole move. It only snaps at the end of a tick though,
+					// a tick that reaches the floor before ending steps onto it instead and loses nothing.
 					if (_landingStall && _speed.Y / Player::LegacyFrameRateScale >
 						LandingStepHeight + std::floor(std::abs(_speed.X) / Player::LegacyFrameRateScale)) {
-						_moveStallLeft = 1.0f / Player::LegacyFrameRateScale;
+						float fallPerTick = std::max(effectiveSpeedY / frameTicks, 0.001f);
+						float gapAtStart = ToGravitySpace(_pos - posBefore).Y;
+						float frameStartTick = _levelHandler->GetElapsedFrames() * Player::LegacyFrameRateScale;
+						float ticksToReach = std::max((gapAtStart - _airFloorSnapReach) / fallPerTick, 0.0f);
+						float tickEnd = std::ceil(frameStartTick + ticksToReach - 0.001f) - frameStartTick;
+						if (tickEnd < 0.001f) {
+							tickEnd += 1.0f;
+						}
+						if (fallPerTick * tickEnd <= gapAtStart + 0.001f) {
+							_moveStallLeft = 1.0f / Player::LegacyFrameRateScale;
+						}
 					}
 				}
 			}
@@ -587,6 +617,9 @@ namespace Jazz2::Actors
 			if (result.HitWall && !hitCalled) {
 				OnHitWall(timeMult);
 			}
+		} else if (_stepUpReach > 0.0f) {
+			_stepUpBudget = _stepUpReach;
+			_stickDownBudget = _stickDownReach;
 		}
 
 		// An actor that didn't move may be inside solid geometry, check it unless something else places it
@@ -671,22 +704,44 @@ namespace Jazz2::Actors
 	bool ActorBase::TryMoveSubstep(float stepX, float stepY, float currentGravity, float currentElasticity, TileCollisionParams& params, MovementResult& result)
 	{
 		if (GetState(ActorState::CanJump | ActorState::ApplyGravitation)) {
-			// Ground-bound movement tries angles from a bit over 45 degrees down to 45 degrees up to stick to slopes.
-			// A downward candidate needs ground under it, otherwise gaps are fallen into instead of jumped over.
 			bool success = false;
-			// Whole check steps, otherwise the height found on a flat floor wobbles with the frame time
-			float maxYDiff = std::ceil(std::max(3.0f, std::abs(stepX) + 2.5f) / CollisionCheckStep) * CollisionCheckStep;
-			for (float yDiff = maxYDiff + stepY; yDiff >= -maxYDiff + stepY; yDiff -= CollisionCheckStep) {
-				if (yDiff > stepY && !IsSupportedAfterMove(stepX, yDiff)) {
-					continue;
-				}
-				if (MoveAlongGravity(Vector2f(stepX, yDiff), MoveType::Relative, params)) {
-					success = true;
-					break;
-				}
+			// Footing on a solid object (a fallen pole) keeps the slope search of other actors, the step is for the landscape
+			bool onObject = false;
+			if (_stepUpReach > 0.0f) {
+				AABBf feet = ToGravitySpace(AABBInner);
+				feet.T = feet.B;
+				feet.B += CollisionCheckStep;
+				auto* tiles = _levelHandler->TileMap();
+				TileCollisionParams probeParams = { TileDestructType::None, true };
+				onObject = ((tiles == nullptr || tiles->IsTileEmpty(ToGravitySpace(feet), probeParams)) && IsSupportedAfterMove(0.0f, 0.0f));
 			}
-
-			if (success) {
+			if (_stepUpReach > 0.0f && !onObject) {
+				// As in the original, a free move keeps to a floor close below it, a move that ends in the floor
+				// is lifted onto it if that's close enough, anything else is a wall
+				if (MoveAlongGravity(Vector2f(stepX, stepY), MoveType::Relative, params)) {
+					if (stepX != 0.0f && _stickDownBudget >= CollisionCheckStep && !IsSupportedAfterMove(0.0f, 0.0f)) {
+						for (float drop = CollisionCheckStep; drop <= _stickDownBudget; drop += CollisionCheckStep) {
+							if (IsSupportedAfterMove(0.0f, drop)) {
+								if (MoveAlongGravity(Vector2f(0.0f, drop), MoveType::Relative, params)) {
+									_stickDownBudget -= drop;
+								}
+								break;
+							}
+						}
+					}
+					return true;
+				}
+				if (stepX != 0.0f) {
+					// The same for a solid object in the way
+					if (IsMoveBlockedByTiles(stepX, stepY, params)) {
+						if (TryStepUp(stepX, stepY, params, true)) {
+							return true;
+						}
+					} else if (TrySlopeSearch(stepX, stepY, params)) {
+						return true;
+					}
+				}
+			} else if (TrySlopeSearch(stepX, stepY, params)) {
 				return true;
 			}
 
@@ -718,18 +773,22 @@ namespace Jazz2::Actors
 			return true;
 		}
 
+		// The original lifts a move that ends in solid ground onto it in the air too, rising or falling
+		if (_stepUpReach > 0.0f && stepX != 0.0f && TryStepUp(stepX, stepY, params, IsMoveBlockedByTiles(stepX, stepY, params))) {
+			// Without gravity the landing wouldn't be noticed otherwise, as below
+			if (stepY > 0.0f && currentGravity <= 0.0f) {
+				result.HitFloor = true;
+			}
+			return true;
+		}
+
 		// First, attempt to move horizontally as much as possible
 		float xDiff = std::abs(stepX);
 		// Mostly-horizontal airborne movement climbs gentle upslopes instead of stopping at their foot
 		bool movedHorizontally = MoveAlongGravity(Vector2f(stepX, 0.0f), MoveType::Relative, params);
 		// `>=` so a jump into a 45 degree slope keeps its momentum, as in the original
-		if (!movedHorizontally && _climbsSlopesInAir && std::abs(stepX) >= std::abs(stepY)) {
+		if (!movedHorizontally && _stepUpReach <= 0.0f && _climbsSlopesInAir && std::abs(stepX) >= std::abs(stepY)) {
 			float maxClimb = std::abs(stepX) + 2.5f;
-			// Landing on a ledge edge reaches `_landingTolerance`, only when really descending
-			// so walls don't get easier to mount
-			if (stepY > CollisionCheckStep && _landingTolerance > 0.0f) {
-				maxClimb = std::max(maxClimb, _landingTolerance);
-			}
 			for (float yUp = CollisionCheckStep; yUp <= maxClimb; yUp += CollisionCheckStep) {
 				if (MoveAlongGravity(Vector2f(stepX, -yUp), MoveType::Relative, params)) {
 					movedHorizontally = true;
@@ -781,6 +840,47 @@ namespace Jazz2::Actors
 		}
 
 		return (xDiff > std::numeric_limits<float>::epsilon() || yDiff > std::numeric_limits<float>::epsilon());
+	}
+
+	bool ActorBase::IsMoveBlockedByTiles(float stepX, float stepY, const TileCollisionParams& params)
+	{
+		auto* tiles = _levelHandler->TileMap();
+		TileCollisionParams probeParams = { TileDestructType::None, params.Downwards };
+		return (tiles != nullptr && !tiles->IsTileEmpty(AABBInner + ToGravitySpace(Vector2f(stepX, stepY)), probeParams));
+	}
+
+	bool ActorBase::TrySlopeSearch(float stepX, float stepY, TileCollisionParams& params)
+	{
+		// Ground-bound movement tries angles from a bit over 45 degrees down to 45 degrees up to stick to slopes.
+		// A downward candidate needs ground under it, otherwise gaps are fallen into instead of jumped over.
+		// Whole check steps, otherwise the height found on a flat floor wobbles with the frame time
+		float maxYDiff = std::ceil(std::max(3.0f, std::abs(stepX) + 2.5f) / CollisionCheckStep) * CollisionCheckStep;
+		for (float yDiff = maxYDiff + stepY; yDiff >= -maxYDiff + stepY; yDiff -= CollisionCheckStep) {
+			if (yDiff > stepY && !IsSupportedAfterMove(stepX, yDiff)) {
+				continue;
+			}
+			if (MoveAlongGravity(Vector2f(stepX, yDiff), MoveType::Relative, params)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool ActorBase::TryStepUp(float stepX, float stepY, TileCollisionParams& params, bool blockedByTiles)
+	{
+		// The original's step is for the landscape, in whole rows of overlap (up to half a pixel more than the reach itself).
+		// A solid object in the way (a fallen pole, a ramp) only gets the small lift other actors have, so it can be walked
+		// onto but not stepped over.
+		float maxLift = (blockedByTiles ? _stepUpBudget + CollisionCheckStep : std::max(3.0f, std::abs(stepX) + 2.5f));
+		for (float lift = CollisionCheckStep; lift <= maxLift; lift += CollisionCheckStep) {
+			if (MoveAlongGravity(Vector2f(stepX, stepY - lift), MoveType::Relative, params)) {
+				if (blockedByTiles) {
+					_stepUpBudget = std::max(_stepUpBudget - lift, 0.0f);
+				}
+				return true;
+			}
+		}
+		return false;
 	}
 
 	bool ActorBase::TryUnstuck()
@@ -869,19 +969,27 @@ namespace Jazz2::Actors
 		}
 	}
 
+	ParticleDebrisEffect ActorBase::GetKillEffect()
+	{
+#if defined(WITH_ANGELSCRIPT)
+		if DEATH_UNLIKELY(_updateOverride != nullptr) {
+			return _updateOverride->GetKillEffect();
+		}
+#endif
+		return ParticleDebrisEffect::Unknown;
+	}
+
 	void ActorBase::CreateParticleDebrisOnPerish(ActorBase* collider)
 	{
-		ParticleDebrisEffect effect;
-		if (runtime_cast<Weapons::ToasterShot>(collider) || runtime_cast<Weapons::ShieldFireShot>(collider)) {
-			effect = ParticleDebrisEffect::Fire;
-		} else if (runtime_cast<Weapons::Thunderbolt>(collider)) {
-			effect = ParticleDebrisEffect::Lightning;
-		} else if (_pos.Y > _levelHandler->GetWaterLevel()) {
-			effect = ParticleDebrisEffect::StandardInWater;
-		} else if (_frozenTimeLeft > 0.0f) {
-			effect = ParticleDebrisEffect::Frozen;
-		} else {
-			effect = ParticleDebrisEffect::Standard;
+		ParticleDebrisEffect effect = (collider != nullptr ? collider->GetKillEffect() : ParticleDebrisEffect::Unknown);
+		if (effect == ParticleDebrisEffect::Unknown) {
+			if (_pos.Y > _levelHandler->GetWaterLevel()) {
+				effect = ParticleDebrisEffect::StandardInWater;
+			} else if (_frozenTimeLeft > 0.0f) {
+				effect = ParticleDebrisEffect::Frozen;
+			} else {
+				effect = ParticleDebrisEffect::Standard;
+			}
 		}
 
 		Vector2f speed;
@@ -905,21 +1013,58 @@ namespace Jazz2::Actors
 #endif
 		_levelHandler->HandleCreateParticleDebrisOnPerish(this, effect, speed);
 
-		auto tilemap = _levelHandler->TileMap();
-		if (tilemap == nullptr) {
+		GraphicResource* res = (_currentTransition != nullptr ? _currentTransition : _currentAnimation);
+		if (res == nullptr) {
 			return;
 		}
 
-		GraphicResource* res = (_currentTransition != nullptr ? _currentTransition : _currentAnimation);
-		Texture* texture = res->Base->TextureDiffuse.get();
+		DeathEffectSource source;
+		source.Base = res->Base;
+		source.Frame = _renderer.CurrentFrame;
+		source.PaletteOffset = (std::int32_t)res->PaletteOffset;
+		source.Pos = _pos;
+		source.Depth = _renderer.GetLayer();
+		source.FacingLeft = IsFacingLeft();
+		if (effect == ParticleDebrisEffect::Frozen) {
+			speed = Vector2f(GetFrozenMomentumX(), _speed.Y);
+		}
+		CreateDeathEffect(_levelHandler, effect, source, speed);
+	}
+
+	void ActorBase::CreateDeathEffect(ILevelHandler* levelHandler, ParticleDebrisEffect effect, const DeathEffectSource& source, Vector2f speed)
+	{
+		auto* tilemap = levelHandler->TileMap();
+		GenericGraphicResource* base = source.Base;
+		if (tilemap == nullptr || effect == ParticleDebrisEffect::Unknown) {
+			return;
+		}
+
+		if (effect == ParticleDebrisEffect::Frozen) {
+			for (std::int32_t i = 0; i < 20; i++) {
+				Explosion::Create(levelHandler, Vector3i((std::int32_t)source.Pos.X, (std::int32_t)source.Pos.Y, source.Depth + 10), Explosion::Type::IceShrapnel,
+					1.0f, speed);
+			}
+			levelHandler->PlayCommonSfx("IceBreak"_s, Vector3f(source.Pos.X, source.Pos.Y, 0.0f));
+			return;
+		}
+
+		Texture* texture = (base != nullptr ? base->TextureDiffuse.get() : nullptr);
 		if (texture == nullptr) {
 			return;
 		}
 		// Indexed debris is recolored through the palette offset (-1 = baked)
-		std::int32_t paletteDebrisOffset = (((res->Base->Flags & GenericGraphicResourceFlags::Indexed) == GenericGraphicResourceFlags::Indexed) ? (std::int32_t)res->PaletteOffset : -1);
+		std::int32_t paletteDebrisOffset = (((base->Flags & GenericGraphicResourceFlags::Indexed) == GenericGraphicResourceFlags::Indexed) ? source.PaletteOffset : -1);
+		const bool facingLeft = source.FacingLeft;
+		const std::uint16_t depth = source.Depth;
 
-		float x = _pos.X - res->Base->Hotspot.X;
-		float y = _pos.Y - res->Base->Hotspot.Y;
+		// The frame's own area, placed as the sprite is drawn (flipped about the hotspot)
+		const Recti debrisRect = base->GetFrameRect(source.Frame);
+		const Vector2i anchor = base->GetFrameAnchor(source.Frame, facingLeft);
+		const float left = source.Pos.X - (float)anchor.X;
+		const float top = source.Pos.Y - (float)anchor.Y;
+		auto pieceX = [&](std::int32_t fx, std::int32_t size) {
+			return (facingLeft ? left + (float)(debrisRect.W - fx - size) : left + (float)fx);
+		};
 
 		if (effect == ParticleDebrisEffect::Fire) {
 			// Nothing of it would be kept, the debris and the smoke are both off
@@ -930,9 +1075,6 @@ namespace Jazz2::Actors
 			constexpr std::int32_t DebrisSize = 3;
 
 			Vector2i texSize = texture->GetSize();
-			// Walk only the frame's own area, offset to where the trimmed frame is drawn
-			const Recti debrisRect = res->Base->GetFrameRect(_renderer.CurrentFrame);
-			const Vector2i frameOffset = res->Base->GetFrameOffset(_renderer.CurrentFrame);
 
 			// Coarser step for big sprites, consoles can't afford thousands of particles
 			const std::int32_t step = Tiles::TileMap::GetParticleDebrisStep(DebrisSize, debrisRect.W, debrisRect.H);
@@ -944,7 +1086,6 @@ namespace Jazz2::Actors
 				extrasLeft = Tiles::TileMap::MaxDebrisCount - tilemap->GetDebrisCount() - pieceCount;
 			}
 			const bool withFlames = (PreferencesCache::Particles != ParticleQuality::Low);
-			const bool facingLeft = IsFacingLeft();
 			const float facing = (facingLeft ? -1.0f : 1.0f);
 
 			for (std::int32_t fy = 0; fy < debrisRect.H; fy += step) {
@@ -956,8 +1097,8 @@ namespace Jazz2::Actors
 					float spreadX = float(fx - debrisRect.W / 2) / float(debrisRect.W);
 
 					Tiles::TileMap::DestructibleDebris debris{};
-					debris.Pos = Vector2f(x + (facingLeft ? res->Base->FrameDimensions.X - frameOffset.X - fx : frameOffset.X + fx), y + frameOffset.Y + fy);
-					debris.Depth = _renderer.GetLayer();
+					debris.Pos = Vector2f(pieceX(fx, step), top + fy);
+					debris.Depth = depth;
 					debris.Size = Vector2f(currentSize, currentSize);
 					debris.Speed = Vector2f(spreadX * facing * Random().FastFloat(0.2f, 0.9f) + Random().FastFloat(-0.25f, 0.25f), Random().FastFloat(-0.6f, -0.1f));
 					debris.Acceleration = Vector2f(0.0f, Random().FastFloat(-0.02f, -0.008f));
@@ -1037,19 +1178,24 @@ namespace Jazz2::Actors
 			// Smoke rising from what's left
 			std::int32_t smokeCount = std::clamp<std::int32_t>(debrisRect.W * debrisRect.H / 600, 1, 3);
 			for (std::int32_t i = 0; i < smokeCount; i++) {
-				Explosion::Create(_levelHandler, Vector3i((std::int32_t)(_pos.X + Random().FastFloat(-0.3f, 0.3f) * debrisRect.W),
-					(std::int32_t)(y + frameOffset.Y + Random().FastFloat(0.0f, 0.4f) * debrisRect.H), _renderer.GetLayer() + 10), Explosion::Type::SmokeGray, 1.0f);
+				Explosion::Create(levelHandler, Vector3i((std::int32_t)(source.Pos.X + Random().FastFloat(-0.3f, 0.3f) * debrisRect.W),
+					(std::int32_t)(top + Random().FastFloat(0.0f, 0.4f) * debrisRect.H), depth + 10), Explosion::Type::SmokeGray, 1.0f);
 			}
 			return;
 		}
 
 		if (effect == ParticleDebrisEffect::Lightning) {
+			// The body burns away pixel by pixel where the procedural effects are drawn
+			if (auto* effects = levelHandler->GetEffects()) {
+				if (effects->SpawnZapDeath(base, source.PaletteOffset, source.Frame, Vector2f(source.Pos.X - (float)base->Hotspot.X, source.Pos.Y - (float)base->Hotspot.Y),
+					facingLeft, depth)) {
+					return;
+				}
+			}
+
 			constexpr std::int32_t DebrisSize = 3;
 
 			Vector2i texSize = texture->GetSize();
-			// Walk only the frame's own area, offset to where the trimmed frame is drawn
-			const Recti debrisRect = res->Base->GetFrameRect(_renderer.CurrentFrame);
-			const Vector2i frameOffset = res->Base->GetFrameOffset(_renderer.CurrentFrame);
 
 			// Coarser step for big sprites, consoles can't afford thousands of particles
 			const std::int32_t step = Tiles::TileMap::GetParticleDebrisStep(DebrisSize, debrisRect.W, debrisRect.H);
@@ -1060,11 +1206,11 @@ namespace Jazz2::Actors
 					float currentSize = particleSize * Random().FastFloat(0.4f, 1.1f);
 
 					Tiles::TileMap::DestructibleDebris debris{};
-					debris.Pos = Vector2f(x + (IsFacingLeft() ? res->Base->FrameDimensions.X - frameOffset.X - fx : frameOffset.X + fx), y + frameOffset.Y + fy);
-					debris.Depth = _renderer.GetLayer();
+					debris.Pos = Vector2f(pieceX(fx, step), top + fy);
+					debris.Depth = depth;
 					debris.Size = Vector2f(currentSize, currentSize);
-					debris.Speed = Vector2f(((fx - debrisRect.W / 2) + Random().FastFloat(-2.0f, 2.0f)) * (IsFacingLeft() ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 4.0f) / debrisRect.W,
-						 ((fy - debrisRect.H / 2) + Random().FastFloat(-2.0f, 2.0f)) * (IsFacingLeft() ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 4.0f) / debrisRect.H);
+					debris.Speed = Vector2f(((fx - debrisRect.W / 2) + Random().FastFloat(-2.0f, 2.0f)) * (facingLeft ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 4.0f) / debrisRect.W,
+						 ((fy - debrisRect.H / 2) + Random().FastFloat(-2.0f, 2.0f)) * (facingLeft ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 4.0f) / debrisRect.H);
 					debris.Acceleration = Vector2f::Zero;
 
 					debris.Scale = 1.0f;
@@ -1093,12 +1239,6 @@ namespace Jazz2::Actors
 			constexpr int DebrisSize = 2;
 
 			Vector2i texSize = texture->GetSize();
-			// Walk only the frame's own area, offset to where the trimmed frame is drawn
-			const Recti debrisRect = res->Base->GetFrameRect(_renderer.CurrentFrame);
-			const Vector2i frameOffset = res->Base->GetFrameOffset(_renderer.CurrentFrame);
-
-			float x = _pos.X - res->Base->Hotspot.X;
-			float y = _pos.Y - res->Base->Hotspot.Y;
 
 			// Coarser step for big sprites, consoles can't afford thousands of particles
 			const std::int32_t step = Tiles::TileMap::GetParticleDebrisStep(DebrisSize, debrisRect.W, debrisRect.H);
@@ -1109,11 +1249,11 @@ namespace Jazz2::Actors
 					float currentSize = particleSize * Random().FastFloat(0.4f, 1.1f);
 
 					Tiles::TileMap::DestructibleDebris debris = { };
-					debris.Pos = Vector2f(x + (IsFacingLeft() ? res->Base->FrameDimensions.X - frameOffset.X - fx : frameOffset.X + fx), y + frameOffset.Y + fy);
-					debris.Depth = _renderer.GetLayer();
+					debris.Pos = Vector2f(pieceX(fx, step), top + fy);
+					debris.Depth = depth;
 					debris.Size = Vector2f(currentSize, currentSize);
-					debris.Speed = Vector2f(((fx - debrisRect.W / 2) + Random().FastFloat(-2.0f, 2.0f)) * (IsFacingLeft() ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 5.0f) / debrisRect.W,
-							((fy - debrisRect.H / 2) + Random().FastFloat(-2.0f, 2.0f)) * (IsFacingLeft() ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 5.0f) / debrisRect.H);
+					debris.Speed = Vector2f(((fx - debrisRect.W / 2) + Random().FastFloat(-2.0f, 2.0f)) * (facingLeft ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 5.0f) / debrisRect.W,
+							((fy - debrisRect.H / 2) + Random().FastFloat(-2.0f, 2.0f)) * (facingLeft ? -1.0f : 1.0f) * Random().FastFloat(2.0f, 5.0f) / debrisRect.H);
 					debris.Acceleration = Vector2f::Zero;
 
 					debris.Scale = 1.2f;
@@ -1142,9 +1282,6 @@ namespace Jazz2::Actors
 			constexpr std::int32_t DebrisSize = 3;
 
 			Vector2i texSize = texture->GetSize();
-			// Walk only the frame's own area, offset to where the trimmed frame is drawn
-			const Recti debrisRect = res->Base->GetFrameRect(_renderer.CurrentFrame);
-			const Vector2i frameOffset = res->Base->GetFrameOffset(_renderer.CurrentFrame);
 
 			// Coarser step for big sprites, consoles can't afford thousands of particles
 			const std::int32_t step = Tiles::TileMap::GetParticleDebrisStep(DebrisSize, debrisRect.W, debrisRect.H);
@@ -1155,11 +1292,11 @@ namespace Jazz2::Actors
 					float currentSize = particleSize * Random().FastFloat(0.2f, 1.1f);
 
 					Tiles::TileMap::DestructibleDebris debris{};
-					debris.Pos = Vector2f(x + (IsFacingLeft() ? res->Base->FrameDimensions.X - frameOffset.X - fx : frameOffset.X + fx), y + frameOffset.Y + fy);
-					debris.Depth = _renderer.GetLayer();
+					debris.Pos = Vector2f(pieceX(fx, step), top + fy);
+					debris.Depth = depth;
 					debris.Size = Vector2f(currentSize, currentSize);
-					debris.Speed = Vector2f(((fx - debrisRect.W / 2) + Random().FastFloat(-2.0f, 2.0f)) * (IsFacingLeft() ? -1.0f : 1.0f) * Random().FastFloat(1.0f, 3.0f) / debrisRect.W,
-						 ((fy - debrisRect.H / 2) + Random().FastFloat(-2.0f, 2.0f)) * (IsFacingLeft() ? -1.0f : 1.0f) * Random().FastFloat(1.0f, 3.0f) / debrisRect.H);
+					debris.Speed = Vector2f(((fx - debrisRect.W / 2) + Random().FastFloat(-2.0f, 2.0f)) * (facingLeft ? -1.0f : 1.0f) * Random().FastFloat(1.0f, 3.0f) / debrisRect.W,
+						 ((fy - debrisRect.H / 2) + Random().FastFloat(-2.0f, 2.0f)) * (facingLeft ? -1.0f : 1.0f) * Random().FastFloat(1.0f, 3.0f) / debrisRect.H);
 					debris.Acceleration = Vector2f::Zero;
 
 					debris.Scale = 1.0f;
@@ -1183,19 +1320,9 @@ namespace Jazz2::Actors
 			return;
 		}
 
-		if (effect == ParticleDebrisEffect::Frozen) {
-			for (std::int32_t i = 0; i < 20; i++) {
-				Explosion::Create(_levelHandler, Vector3i((std::int32_t)_pos.X, (std::int32_t)_pos.Y, _renderer.GetLayer() + 10), Explosion::Type::IceShrapnel,
-					1.0f, Vector2f(GetFrozenMomentumX(), _speed.Y));
-			}
-
-			_levelHandler->PlayCommonSfx("IceBreak"_s, Vector3f(_pos.X, _pos.Y, 0.0f));
-			return;
-		}
-
 		float length = speed.Length();
 		Vector2f force = (length > 0.0f ? (speed / length * 1.4f) : Vector2f::Zero);
-		tilemap->CreateParticleDebris(res, Vector3f(_pos.X, _pos.Y, (float)_renderer.GetLayer()), force, _renderer.CurrentFrame, IsFacingLeft());
+		tilemap->CreateParticleDebris(base, source.PaletteOffset, Vector3f(source.Pos.X, source.Pos.Y, (float)depth), force, source.Frame, facingLeft);
 	}
 
 	void ActorBase::CreateSpriteDebris(AnimState state, std::int32_t count, float elasticity)
@@ -1403,8 +1530,8 @@ namespace Jazz2::Actors
 		}
 
 		// The box must match the drawn frame (not the cell), the per-pixel test samples the mask by it
-		const std::int32_t maskFrame1 = std::min(_renderer.CurrentFrame, res1->FrameCount - 1);
-		const std::int32_t maskFrame2 = std::min(other->_renderer.CurrentFrame, res2->FrameCount - 1);
+		const std::int32_t maskFrame1 = std::min(_renderer.CurrentFrame, res1->Base->FrameCount - 1);
+		const std::int32_t maskFrame2 = std::min(other->_renderer.CurrentFrame, res2->Base->FrameCount - 1);
 		const bool facingLeft1 = GetState(ActorState::IsFacingLeft);
 		const bool facingLeft2 = other->GetState(ActorState::IsFacingLeft);
 		const Recti frameRect1 = res1->Base->GetFrameRect(maskFrame1);
@@ -1556,8 +1683,8 @@ namespace Jazz2::Actors
 			return (IsCollidingWith(other) ? limit : 0);
 		}
 
-		const std::int32_t maskFrame1 = std::min(_renderer.CurrentFrame, res1->FrameCount - 1);
-		const std::int32_t maskFrame2 = std::min(other->_renderer.CurrentFrame, res2->FrameCount - 1);
+		const std::int32_t maskFrame1 = std::min(_renderer.CurrentFrame, res1->Base->FrameCount - 1);
+		const std::int32_t maskFrame2 = std::min(other->_renderer.CurrentFrame, res2->Base->FrameCount - 1);
 		const bool facingLeft1 = GetState(ActorState::IsFacingLeft);
 		const bool facingLeft2 = other->GetState(ActorState::IsFacingLeft);
 		const Recti frameRect1 = res1->Base->GetFrameRect(maskFrame1);
@@ -1613,7 +1740,7 @@ namespace Jazz2::Actors
 		}
 
 		// Sized and placed like the drawn frame, as above
-		const std::int32_t maskFrame = std::min(_renderer.CurrentFrame, res->FrameCount - 1);
+		const std::int32_t maskFrame = std::min(_renderer.CurrentFrame, res->Base->FrameCount - 1);
 		const bool facingLeft = GetState(ActorState::IsFacingLeft);
 		const Recti frameRectSelf = res->Base->GetFrameRect(maskFrame);
 		const Vector2i frameAnchorSelf = res->Base->GetFrameAnchor(maskFrame, facingLeft);
@@ -1671,8 +1798,8 @@ namespace Jazz2::Actors
 		}
 
 		// The transform maps the frame's own area (not the cell), the anchor is unflipped since Scaling mirrors it
-		const std::int32_t maskFrame1 = std::min(_renderer.CurrentFrame, res1->FrameCount - 1);
-		const std::int32_t maskFrame2 = std::min(other->_renderer.CurrentFrame, res2->FrameCount - 1);
+		const std::int32_t maskFrame1 = std::min(_renderer.CurrentFrame, res1->Base->FrameCount - 1);
+		const std::int32_t maskFrame2 = std::min(other->_renderer.CurrentFrame, res2->Base->FrameCount - 1);
 		const Recti frameRect1 = res1->Base->GetFrameRect(maskFrame1);
 		const Recti frameRect2 = res2->Base->GetFrameRect(maskFrame2);
 		const Vector2i frameAnchor1 = res1->Base->GetFrameAnchor(maskFrame1);
@@ -1779,7 +1906,7 @@ namespace Jazz2::Actors
 		}
 
 		// The transform maps the frame's own area, as above
-		const std::int32_t maskFrame = std::min(_renderer.CurrentFrame, res->FrameCount - 1);
+		const std::int32_t maskFrame = std::min(_renderer.CurrentFrame, res->Base->FrameCount - 1);
 		const Recti frameRectSelf = res->Base->GetFrameRect(maskFrame);
 		const Vector2i frameAnchorSelf = res->Base->GetFrameAnchor(maskFrame);
 
@@ -1818,7 +1945,7 @@ namespace Jazz2::Actors
 
 		Vector3f yPosInAABB = Vector3f::Zero * transform;
 
-		std::int32_t frame = std::min(_renderer.CurrentFrame, res->FrameCount - 1);
+		std::int32_t frame = std::min(_renderer.CurrentFrame, res->Base->FrameCount - 1);
 		std::int32_t dx = frameRectSelf.X;
 		std::int32_t dy = frameRectSelf.Y;
 		std::int32_t stride = res->Base->GetMaskStride();
@@ -2305,6 +2432,13 @@ namespace Jazz2::Actors
 
 	void ActorBase::ActorRenderer::OnUpdate(float timeMult)
 	{
+		// What the object makes in its update is told to be made by it (see GetUpdatingActor())
+		struct UpdatingScope {
+			ActorBase* Previous;
+			explicit UpdatingScope(ActorBase* actor) : Previous(_updatingActor) { _updatingActor = actor; }
+			~UpdatingScope() { _updatingActor = Previous; }
+		} updatingScope(_owner);
+
 		// Start of the path for HasCrossedOver()
 		_owner->_frameStartPos = _owner->_pos;
 

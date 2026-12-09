@@ -71,6 +71,7 @@ namespace Jazz2
 	std::int32_t PreferencesCache::MaxFps = PreferencesCache::UseVsync;
 #if defined(WITH_PHYSICS_PROBE)
 	bool PreferencesCache::PhysicsProbe = false;
+	String PreferencesCache::PhysicsProbeSelection;
 #endif
 	PerformanceMetricsLevel PreferencesCache::PerformanceMetrics = PerformanceMetricsLevel::Off;
 	bool PreferencesCache::KeepAspectRatioInCinematics = false;
@@ -80,6 +81,7 @@ namespace Jazz2
 	bool PreferencesCache::UnalignedViewport = false;
 	bool PreferencesCache::PreferVerticalSplitscreen = false;
 	bool PreferencesCache::PreferZoomOut = true;
+	bool PreferencesCache::ExtendUltrawideView = true;
 #if defined(RHI_LOW_POWER_GPU)
 	// Forced off (no menu item), the shader compiles dithering out on low-power GPUs anyway
 	DitheringScope PreferencesCache::Dithering = DitheringScope::None;
@@ -87,6 +89,7 @@ namespace Jazz2
 	DitheringScope PreferencesCache::Dithering = DitheringScope::Layers;
 #endif
 	bool PreferencesCache::BlurEffects = true;
+	bool PreferencesCache::VolumetricEffects = false;
 #if defined(DEATH_TARGET_VITA)
 	// Half-resolution lighting is a quarter of the cost and barely visible
 	std::uint8_t PreferencesCache::LightingResolutionPercent = 50;
@@ -182,6 +185,16 @@ namespace Jazz2
 	HashMap<String, EpisodeContinuationState> PreferencesCache::_episodeEnd;
 	HashMap<String, EpisodeContinuationStateWithLevel> PreferencesCache::_episodeContinue;
 
+	TouchButtonLayout::TouchButtonLayout()
+		: EdgeOffset(0.0f, 0.0f), Scale(0.0f), Anchor(TouchButtonAnchor::BottomLeft), Opacity(1.0f)
+	{
+	}
+
+	TouchButtonLayout::TouchButtonLayout(Vector2f edgeOffset, float scale, TouchButtonAnchor anchor)
+		: EdgeOffset(edgeOffset), Scale(scale), Anchor(anchor), Opacity(1.0f)
+	{
+	}
+
 	void PreferencesCache::ResetTouchButtons()
 	{
 		// Default positions derived from HUD constants × (HUD::DefaultRef = 360):
@@ -254,10 +267,12 @@ namespace Jazz2
 	{
 		state.Flags = EpisodeContinuationFlags(s.ReadValue<std::uint8_t>());
 		state.DifficultyAndPlayerType = s.ReadValue<std::uint8_t>();
-		state.Lives = s.ReadValue<std::uint8_t>();
-		state.Unused1 = s.ReadValue<std::uint8_t>();
+		// The high byte of the lives was a spare one before, written as 0
+		state.Lives = s.ReadValueAsLE<std::uint16_t>();
 		state.Score = s.ReadValueAsLE<std::int32_t>();
-		state.Unused2 = s.ReadValueAsLE<std::uint16_t>();
+		// A spare word before, written as 0
+		state.FireTicks = s.ReadValue<std::uint8_t>();
+		state.Unused2 = s.ReadValue<std::uint8_t>();
 		state.ElapsedMilliseconds = s.ReadValueAsLE<std::uint64_t>();
 		for (std::size_t i = 0; i < arraySize(state.Gems); i++) {
 			state.Gems[i] = s.ReadValueAsLE<std::int32_t>();
@@ -274,10 +289,10 @@ namespace Jazz2
 	{
 		s.WriteValue<std::uint8_t>(std::uint8_t(state.Flags));
 		s.WriteValue<std::uint8_t>(state.DifficultyAndPlayerType);
-		s.WriteValue<std::uint8_t>(state.Lives);
-		s.WriteValue<std::uint8_t>(state.Unused1);
+		s.WriteValueAsLE<std::uint16_t>(state.Lives);
 		s.WriteValueAsLE<std::int32_t>(state.Score);
-		s.WriteValueAsLE<std::uint16_t>(state.Unused2);
+		s.WriteValue<std::uint8_t>(state.FireTicks);
+		s.WriteValue<std::uint8_t>(state.Unused2);
 		s.WriteValueAsLE<std::uint64_t>(state.ElapsedMilliseconds);
 		for (std::size_t i = 0; i < arraySize(state.Gems); i++) {
 			s.WriteValueAsLE<std::int32_t>(state.Gems[i]);
@@ -1134,6 +1149,8 @@ namespace
 					UnalignedViewport = ((boolOptions & BoolOptions::UnalignedViewport) == BoolOptions::UnalignedViewport);
 					PreferVerticalSplitscreen = ((boolOptions & BoolOptions::PreferVerticalSplitscreen) == BoolOptions::PreferVerticalSplitscreen);
 					PreferZoomOut = ((boolOptions & BoolOptions::PreferZoomOut) == BoolOptions::PreferZoomOut);
+					ExtendUltrawideView = ((boolOptions & BoolOptions::ExtendUltrawideView) == BoolOptions::ExtendUltrawideView);
+					VolumetricEffects = ((boolOptions & BoolOptions::VolumetricEffects) == BoolOptions::VolumetricEffects);
 					Dithering = DitheringScope((std::uint64_t(boolOptions) >> DitheringShift) & 0x03);
 					if (Dithering == DitheringScope::None && (boolOptions & BoolOptions::Reserved) == BoolOptions::Reserved) {
 						// Dithering of the background layers of older versions
@@ -1375,6 +1392,13 @@ namespace
 						}
 					}
 
+					// Per-button touch opacity (v20+), older files keep the buttons fully opaque
+					if (version >= 20) {
+						for (std::size_t i = 0; i < (std::size_t)TouchButtonSlot::Count; i++) {
+							TouchButtons[i].Opacity = std::clamp(uc.ReadValue<std::uint8_t>() / 255.0f, TouchButtonLayout::MinOpacity, 1.0f);
+						}
+					}
+
 #if defined(NCINE_HAS_LOG_FILE)
 					EnableLogFile = ((boolOptions & BoolOptions::EnableLogFile) == BoolOptions::EnableLogFile);
 #endif
@@ -1541,6 +1565,9 @@ namespace
 			else if (arg == "/physics-probe"_s) {
 				// Runs movement scenarios and logs each tick (see Tests/PhysicsProbe.h), use with /log:file: and /max-fps:
 				PhysicsProbe = true;
+			} else if (arg.hasPrefix("/physics-probe:"_s)) {
+				PhysicsProbe = true;
+				PhysicsProbeSelection = arg.exceptPrefix("/physics-probe:"_s);
 			}
 #	endif
 #	if !defined(DEATH_TARGET_EMSCRIPTEN)
@@ -1653,6 +1680,8 @@ namespace
 		if (UnalignedViewport) boolOptions |= BoolOptions::UnalignedViewport;
 		if (PreferVerticalSplitscreen) boolOptions |= BoolOptions::PreferVerticalSplitscreen;
 		if (PreferZoomOut) boolOptions |= BoolOptions::PreferZoomOut;
+		if (ExtendUltrawideView) boolOptions |= BoolOptions::ExtendUltrawideView;
+		if (VolumetricEffects) boolOptions |= BoolOptions::VolumetricEffects;
 		boolOptions |= BoolOptions((std::uint64_t(Dithering) & 0x03) << DitheringShift);
 		if (EnableReforgedGameplay) boolOptions |= BoolOptions::EnableReforgedGameplay;
 		if (EnableReforgedCamera) boolOptions |= BoolOptions::EnableReforgedCamera;
@@ -1769,6 +1798,11 @@ namespace
 		// Safe area insets (v19+), 16 bits per edge
 		for (std::size_t i = 0; i < (std::size_t)SafeAreaEdge::Count; i++) {
 			co.WriteValueAsLE<std::uint16_t>(SafeArea[i]);
+		}
+
+		// Per-button touch opacity (v20+)
+		for (std::size_t i = 0; i < (std::size_t)TouchButtonSlot::Count; i++) {
+			co.WriteValue<std::uint8_t>(std::uint8_t(std::clamp(TouchButtons[i].Opacity, TouchButtonLayout::MinOpacity, 1.0f) * 255.0f + 0.5f));
 		}
 
 		co.Dispose();

@@ -234,6 +234,10 @@ namespace Jazz2::UI
 		// the coin and gem notifications - are inside it as well.
 		view = PreferencesCache::ApplySafeArea(view, ViewSize);
 		adjustedView = PreferencesCache::ApplySafeArea(adjustedView, ViewSize);
+		// Nothing goes into the bars at the sides of the world
+		Rectf gameArea = _levelHandler->GetHudGameArea();
+		view.Intersect(gameArea);
+		adjustedView.Intersect(gameArea);
 
 		std::int32_t charOffset = 0;
 		char stringBuffer[32];
@@ -241,7 +245,7 @@ namespace Jazz2::UI
 		for (std::size_t i = 0; i < _levelHandler->_assignedViewports.size(); i++) {
 			auto& viewport = _levelHandler->_assignedViewports[i];
 			if (auto* player = runtime_cast<Actors::Player>(viewport->GetTargetActor())) {
-				Rectf scopedView = viewport->GetBounds();
+				Rectf scopedView = viewport->GetHudBounds();
 				Rectf adjustedScopedView = scopedView;
 				float left = std::max(adjustedScopedView.X, adjustedView.X);
 				float right = std::min(adjustedScopedView.X + adjustedScopedView.W, adjustedView.X + adjustedView.W);
@@ -271,12 +275,15 @@ namespace Jazz2::UI
 					OnDrawPlayerTimer(scopedView, player);
 					OnDrawWeaponAmmo(adjustedScopedView, player);
 
-					DrawWeaponWheel(scopedView, player, viewport->_centerOnTargetOffset);
+					// From the pixels of the level, the view may be zoomed and of another size than the HUD
+					std::int32_t textureWidth = viewport->GetViewportSize().X;
+					float hudScale = (textureWidth > 0 ? viewport->GetHudBounds().W / (float)textureWidth : 1.0f);
+					DrawWeaponWheel(scopedView, player, viewport->_centerOnTargetOffset * (viewport->GetCameraScale() * hudScale));
 				}
 			}
 		}
 
-		DrawViewportSeparators();
+		DrawViewportSeparators(this, _levelHandler, 20, 0.4f, 0.1f);
 		OnDrawCoins(view, charOffset);
 		OnDrawGems(view, charOffset);
 		OnDrawActiveBoss(adjustedView);
@@ -358,7 +365,7 @@ namespace Jazz2::UI
 			| (1 << (std::int32_t)PlayerAction::Buttstomp);
 
 		if (event.Type == TouchEventType::Down || event.Type == TouchEventType::PointerDown) {
-			int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+			int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 			if (pointerIndex != -1) {
 				float x = event.Pointers[pointerIndex].X * (float)ViewSize.X;
 				float y = event.Pointers[pointerIndex].Y * (float)ViewSize.Y;
@@ -369,7 +376,7 @@ namespace Jazz2::UI
 						_joystickActive = true;
 						_joystickOrigin = Vector2f(x, y);
 						_joystickCurrent = Vector2f(x, y);
-						_joystickPointerId = event.ActionIndex;
+						_joystickPointerId = event.ActionId;
 					}
 				}
 
@@ -385,7 +392,7 @@ namespace Jazz2::UI
 					}
 					if (button.Action != PlayerAction::None) {
 						if (button.CurrentPointerId == -1 && IsOnButton(button, x, y)) {
-							button.CurrentPointerId = event.ActionIndex;
+							button.CurrentPointerId = event.ActionId;
 							overrideActions |= (1 << (std::int32_t)button.Action);
 							if (button.Action == PlayerAction::Down) {
 								overrideActions |= (1 << (std::int32_t)PlayerAction::Buttstomp);
@@ -494,7 +501,7 @@ namespace Jazz2::UI
 			}
 
 		} else if (event.Type == TouchEventType::PointerUp) {
-			if (PreferencesCache::EnableTouchJoystick && _joystickActive && event.ActionIndex == _joystickPointerId) {
+			if (PreferencesCache::EnableTouchJoystick && _joystickActive && event.ActionId == _joystickPointerId) {
 				_joystickActive = false;
 				_joystickPointerId = -1;
 				overrideMovement = Vector2f(0.0f, 0.0f);
@@ -506,7 +513,7 @@ namespace Jazz2::UI
 				if (PreferencesCache::EnableTouchJoystick && i <= 4) {
 					continue;
 				}
-				if (button.CurrentPointerId == event.ActionIndex) {
+				if (button.CurrentPointerId == event.ActionId) {
 					button.CurrentPointerId = -1;
 					overrideActions &= ~(1 << (std::int32_t)button.Action);
 					if (button.Action == PlayerAction::Down) {
@@ -591,6 +598,11 @@ namespace Jazz2::UI
 			_transitionState = TransitionState::None;
 			_transitionTime = 1.0f;
 		}
+	}
+
+	bool HUD::IsFadingIn() const
+	{
+		return (_transitionState == TransitionState::FadeIn || _transitionState == TransitionState::WaitingForFadeIn);
 	}
 
 	void HUD::BeginFadeOut(float delay)
@@ -702,7 +714,7 @@ namespace Jazz2::UI
 				}
 
 				if (shouldDrawLives) {
-					if (lives < UINT8_MAX) {
+					if (lives != PlayerCarryOver::InfiniteLives) {
 						stringBuffer[0] = 'x';
 						i32tos(lives, stringBuffer + 1);
 
@@ -774,7 +786,7 @@ namespace Jazz2::UI
 
 			if (shouldDrawLives) {
 				if (lives > 0) {
-					if (lives < UINT8_MAX) {
+					if (lives != PlayerCarryOver::InfiniteLives) {
 						stringBuffer[0] = 'x';
 						i32tos(lives, stringBuffer + 1);
 						if constexpr (Font::ShadowsEnabled) {
@@ -939,6 +951,13 @@ namespace Jazz2::UI
 			DrawGraphics(customIcon, -1, pos.X, pos.Y, MainLayer, Alignment::BottomRight, Colorf::White);
 			return;
 		}
+#if defined(WITH_ANGELSCRIPT)
+		// A weapon of the script shows its own sprite, when the hook of the weapons leaves the HUD to the game
+		if (_levelHandler->_scripts != nullptr && _levelHandler->_scripts->DrawWeaponIcon(this, player, weapon, Vector2f(right - 40.0f, bottom - 2.0f),
+			false, MainLayer, Font::ShadowsEnabled ? std::int32_t(ShadowLayer) : -1, 1.0f, 1.0f)) {
+			return;
+		}
+#endif
 
 		auto* res = _metadata->FindAnimation(currentWeaponAnim);
 		if (res != nullptr) {
@@ -1172,6 +1191,22 @@ namespace Jazz2::UI
 	}
 
 #if defined(NCINE_HAS_TOUCH_CONTROLS)
+	TouchButtonSlot HUD::GetTouchButtonSlot(std::uint32_t buttonIndex)
+	{
+		// Mirrors the order of RefreshTouchButtons(): D-pad (0-4), Fire, Jump, Run, ChangeWeapon, Menu, Console
+		if (buttonIndex <= 4) {
+			return TouchButtonSlot::Dpad;
+		}
+		switch (buttonIndex) {
+			case 5: return TouchButtonSlot::Fire;
+			case 6: return TouchButtonSlot::Jump;
+			case 7: return TouchButtonSlot::Run;
+			case 8: return TouchButtonSlot::ChangeWeapon;
+			case 9: return TouchButtonSlot::Menu;
+			default: return TouchButtonSlot::Console;
+		}
+	}
+
 	void HUD::OnDrawTouchButtons(Actors::Player* player)
 	{
 		bool isConsoleVisible = _levelHandler->_console->IsVisible();
@@ -1233,6 +1268,7 @@ namespace Jazz2::UI
 			}
 
 			Colorf color = (button.Action == PlayerAction::Run && player != nullptr && player->_isRunPressed ? Colorf(0.6f, 0.6f, 0.6f) : Colorf::White);
+			color.A = PreferencesCache::TouchButtons[(std::size_t)GetTouchButtonSlot(bi)].Opacity;
 
 			DrawTexture(*texture, Vector2f(roundFast(x - button.Width * 0.5f), roundFast(y - button.Height * 0.5f)),
 				TouchButtonsLayer, Vector2f(button.Width, button.Height), Vector4f(1.0f, 0.0f, 1.0f, 0.0f), color);
@@ -1244,14 +1280,17 @@ namespace Jazz2::UI
 			float dist = diff.Length();
 			Vector2f thumbPos = _joystickOrigin + (dist > _joystickMaxRadius ? diff / dist * _joystickMaxRadius : diff);
 			DrawJoystick(_joystickOrigin.X, _joystickOrigin.Y, _joystickMaxRadius, _joystickMaxRadius * 0.75f,
-				thumbPos.X, thumbPos.Y);
+				thumbPos.X, thumbPos.Y, PreferencesCache::TouchButtons[(std::size_t)TouchButtonSlot::Dpad].Opacity);
 		}
 	}
 #endif
 
 	Rectf HUD::GetSafeView() const
 	{
-		return PreferencesCache::ApplySafeArea(Rectf(0.0f, 0.0f, (float)ViewSize.X, (float)ViewSize.Y), ViewSize);
+		Rectf safeView = PreferencesCache::ApplySafeArea(Rectf(0.0f, 0.0f, (float)ViewSize.X, (float)ViewSize.Y), ViewSize);
+		// Nothing goes into the bars at the sides of the world
+		safeView.Intersect(_levelHandler->GetHudGameArea());
+		return safeView;
 	}
 
 	Input::InputDeviceType HUD::GetLastInputDevice(std::int32_t playerIndex) const
@@ -1388,36 +1427,32 @@ namespace Jazz2::UI
 		}
 	}
 
-	void HUD::DrawViewportSeparators()
+	void HUD::DrawViewportSeparators(Canvas* canvas, LevelHandler* levelHandler, std::uint16_t z, float shadowAlpha, float lightAlpha)
 	{
-		switch (_levelHandler->_assignedViewports.size()) {
-			case 2: {
-				if (PreferencesCache::PreferVerticalSplitscreen) {
-					std::int32_t halfW = ViewSize.X / 2;
-					DrawSolid(Vector2f(halfW - 1.0f, 0.0f), 20, Vector2f(1.0f, ViewSize.Y), Colorf(0.0f, 0.0f, 0.0f, 0.4f));
-					DrawSolid(Vector2f(halfW, 0.0f), 20, Vector2f(1.0f, ViewSize.Y), Colorf(1.0f, 1.0f, 1.0f, 0.1f), BlendMode::Additive);
-				} else {
-					std::int32_t halfH = ViewSize.Y / 2;
-					DrawSolid(Vector2f(0.0f, halfH - 1.0f), 20, Vector2f(ViewSize.X, 1.0f), Colorf(1.0f, 1.0f, 1.0f, 0.1f), BlendMode::Additive);
-					DrawSolid(Vector2f(0.0f, halfH), 20, Vector2f(ViewSize.X, 1.0f), Colorf(0.0f, 0.0f, 0.0f, 0.4f));
-				}
-				break;
-			}
-			case 3: {
-				std::int32_t halfW = (ViewSize.X + 1) / 2;
-				std::int32_t halfH = (ViewSize.Y + 1) / 2;
-				DrawSolid(Vector2f(halfW, halfH), 20, Vector2f(halfW, halfH), Colorf::Black);
-				DEATH_FALLTHROUGH
-			}
-			case 4: {
-				std::int32_t halfW = (ViewSize.X + 1) / 2;
-				std::int32_t halfH = (ViewSize.Y + 1) / 2;
-				DrawSolid(Vector2f(halfW - 1.0f, 0.0f), 20, Vector2f(1.0f, ViewSize.Y), Colorf(0.0f, 0.0f, 0.0f, 0.4f));
-				DrawSolid(Vector2f(halfW, 0.0f), 20, Vector2f(1.0f, ViewSize.Y), Colorf(1.0f, 1.0f, 1.0f, 0.1f), BlendMode::Additive);
-				DrawSolid(Vector2f(0.0f, halfH - 1.0f), 20, Vector2f(ViewSize.X, 1.0f), Colorf(1.0f, 1.0f, 1.0f, 0.1f), BlendMode::Additive);
-				DrawSolid(Vector2f(0.0f, halfH), 20, Vector2f(ViewSize.X, 1.0f), Colorf(0.0f, 0.0f, 0.0f, 0.4f));
-				break;
-			}
+		auto& viewports = levelHandler->_assignedViewports;
+		std::size_t count = viewports.size();
+		if (count < 2) {
+			return;
+		}
+
+		// Where the first viewport ends, inside the part of the view the world is shown in
+		Rectf area = levelHandler->GetHudGameArea();
+		Rectf first = viewports[0]->GetHudBounds();
+		float splitX = first.X + first.W;
+		float splitY = first.Y + first.H;
+		bool vertical = (count >= 3 || PreferencesCache::PreferVerticalSplitscreen);
+		bool horizontal = (count >= 3 || !PreferencesCache::PreferVerticalSplitscreen);
+
+		if (count == 3) {
+			canvas->DrawSolid(Vector2f(splitX, splitY), z, Vector2f(area.X + area.W - splitX, area.Y + area.H - splitY), Colorf::Black);
+		}
+		if (vertical) {
+			canvas->DrawSolid(Vector2f(splitX - 1.0f, area.Y), z, Vector2f(1.0f, area.H), Colorf(0.0f, 0.0f, 0.0f, shadowAlpha));
+			canvas->DrawSolid(Vector2f(splitX, area.Y), z, Vector2f(1.0f, area.H), Colorf(1.0f, 1.0f, 1.0f, lightAlpha), BlendMode::Additive);
+		}
+		if (horizontal) {
+			canvas->DrawSolid(Vector2f(area.X, splitY - 1.0f), z, Vector2f(area.W, 1.0f), Colorf(1.0f, 1.0f, 1.0f, lightAlpha), BlendMode::Additive);
+			canvas->DrawSolid(Vector2f(area.X, splitY), z, Vector2f(area.W, 1.0f), Colorf(0.0f, 0.0f, 0.0f, shadowAlpha));
 		}
 	}
 
@@ -1837,7 +1872,15 @@ namespace Jazz2::UI
 				if (customIcon != nullptr) {
 					DrawGraphics(customIcon, -1, topLeft.X, topLeft.Y, MainLayer + 10, align, weaponColor, scale, scale);
 					drawn = true;
-				} else if ((WeaponType)i == WeaponType::Blaster) {
+				}
+#if defined(WITH_ANGELSCRIPT)
+				// A weapon of the script shows its own sprite
+				if (!drawn && _levelHandler->_scripts != nullptr) {
+					drawn = _levelHandler->_scripts->DrawWeaponIcon(this, player, (WeaponType)i, Vector2f(center.X + x, center.Y + y),
+						true, MainLayer + 10, -1, weaponColor.A, scale);
+				}
+#endif
+				if (!drawn && (WeaponType)i == WeaponType::Blaster) {
 					std::int32_t paletteOffset = player->GetPaletteOffset();
 					if (paletteOffset >= 0) {
 						if (_metadataIndexed == nullptr) {
@@ -2134,7 +2177,7 @@ namespace Jazz2::UI
 		// to an even number, which puts a whole segment rather than a corner on the middle of the arc: at this
 		// density a corner there shows as a one-pixel bump at the top of an arc. Never more than the full count.
 		const std::int32_t reducedSegmentNum = 2 * (std::int32_t)ceilFast(state.SegmentSizePow[0] * (3.5f * 0.8f) * angleRange / fRadAngle360 * 0.5f);
-		segmentNum = std::max<std::int32_t>(std::min(segmentNum, reducedSegmentNum), 4);
+		segmentNum = std::max<std::int32_t>(std::min<std::int32_t>(segmentNum, reducedSegmentNum), 4);
 #endif
 		return segmentNum;
 	}
@@ -2321,7 +2364,7 @@ namespace Jazz2::UI
 		return true;
 	}
 
-	void HUD::DrawJoystick(float centerX, float centerY, float outerRadius, float innerRadius, float thumbX, float thumbY)
+	void HUD::DrawJoystick(float centerX, float centerY, float outerRadius, float innerRadius, float thumbX, float thumbY, float opacity)
 	{
 		auto* shader = ContentResolver::Get().GetShader(PrecompiledShader::TouchCircle);
 		if (shader == nullptr) {
@@ -2349,12 +2392,12 @@ namespace Jazz2::UI
 		};
 
 		// Outer ring (translucent white ring)
-		drawCircle(centerX, centerY, outerRadius, 0.78f, Colorf(1.0f, 1.0f, 1.0f, 0.24f));
+		drawCircle(centerX, centerY, outerRadius, 0.78f, Colorf(1.0f, 1.0f, 1.0f, 0.24f * opacity));
 		// Outer ring border highlight
-		drawCircle(centerX, centerY, outerRadius, 0.90f, Colorf(1.0f, 1.0f, 1.0f, 0.44f));
+		drawCircle(centerX, centerY, outerRadius, 0.90f, Colorf(1.0f, 1.0f, 1.0f, 0.44f * opacity));
 		// Thumb (filled circle)
 		float thumbRadius = outerRadius * 0.28f;
-		drawCircle(thumbX, thumbY, thumbRadius, 0.0f, Colorf(1.0f, 1.0f, 1.0f, 0.32f));
+		drawCircle(thumbX, thumbY, thumbRadius, 0.0f, Colorf(1.0f, 1.0f, 1.0f, 0.32f * opacity));
 	}
 #endif
 

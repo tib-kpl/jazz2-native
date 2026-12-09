@@ -146,7 +146,7 @@ namespace Jazz2
 	// Cache-busting version of the precompiled shader set - bump whenever any ".shader" source in
 	// "Sources/Shaders/" or the ShaderCompiler artifact format changes, so stale binary program caches
 	// are invalidated (12 = the switch from embedded sources to ShaderCompiler-generated artifacts)
-	static constexpr std::uint64_t ShadersVersion = 25;
+	static constexpr std::uint64_t ShadersVersion = 31;
 
 	ContentResolver& ContentResolver::Get()
 	{
@@ -3696,6 +3696,17 @@ namespace Jazz2
 			shader->SetAttribute(Material::TexCoordsAttributeName, Stride, reinterpret_cast<void*>(2 * sizeof(float)));
 			shader->SetAttribute(Material::ColorAttributeName, Stride, reinterpret_cast<void*>(4 * sizeof(float)));
 		}
+		// The same vertex format, filled in Effects::EffectSystem::OnDraw()
+		_precompiledShaders[(std::int32_t)PrecompiledShader::EffectsMesh] = CompileShader("EffectsMesh", ShadersGen::EffectsMesh);
+		_precompiledShaders[(std::int32_t)PrecompiledShader::EffectsMeshDither] = CompileShader("EffectsMeshDither", ShadersGen::EffectsMesh, "DITHER");
+		for (PrecompiledShader id : { PrecompiledShader::EffectsMesh, PrecompiledShader::EffectsMeshDither }) {
+			if (Shader* shader = _precompiledShaders[(std::int32_t)id].get()) {
+				constexpr std::int32_t Stride = 8 * sizeof(float);
+				shader->SetAttribute(Material::PositionAttributeName, Stride, reinterpret_cast<void*>(0 * sizeof(float)));
+				shader->SetAttribute(Material::TexCoordsAttributeName, Stride, reinterpret_cast<void*>(2 * sizeof(float)));
+				shader->SetAttribute(Material::ColorAttributeName, Stride, reinterpret_cast<void*>(4 * sizeof(float)));
+			}
+		}
 #endif
 
 		_precompiledShaders[(std::int32_t)PrecompiledShader::Blur] = CompileShader("Blur", ShadersGen::Blur);
@@ -3913,11 +3924,26 @@ namespace Jazz2
 		_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeSabr] = CompileShader("ResizeSabr", ShadersGen::ResizeSabr);
 		_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeCleanEdge] = CompileShader("ResizeCleanEdge", ShadersGen::ResizeCleanEdge);
 #	endif
+		if constexpr (Rendering::UpscaleRenderPass::HasExtendedView) {
+			// The interface drawn over a larger scene at its own size, CleanEdge keeps the coverage by itself
+			_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeHQ2xOverlay] = CompileShader("ResizeHQ2xOverlay", ShadersGen::ResizeHQ2x, "OVERLAY");
+			_precompiledShaders[(std::int32_t)PrecompiledShader::Resize3xBrzOverlay] = CompileShader("Resize3xBrzOverlay", ShadersGen::Resize3xBrz, "OVERLAY");
+			_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeCrtScanlinesOverlay] = CompileShader("ResizeCrtScanlinesOverlay", ShadersGen::ResizeCrtScanlines, "OVERLAY");
+			_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeCrtShadowMaskOverlay] = CompileShader("ResizeCrtShadowMaskOverlay", ShadersGen::ResizeCrtShadowMask, "OVERLAY");
+			_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeCrtApertureGrilleOverlay] = CompileShader("ResizeCrtApertureGrilleOverlay", ShadersGen::ResizeCrtApertureGrille, "OVERLAY");
+#	if defined(RHI_CAP_HEAVY_RESCALE_SHADERS)
+			_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeMonochromeOverlay] = CompileShader("ResizeMonochromeOverlay", ShadersGen::ResizeMonochrome, "OVERLAY");
+			_precompiledShaders[(std::int32_t)PrecompiledShader::ResizeSabrOverlay] = CompileShader("ResizeSabrOverlay", ShadersGen::ResizeSabr, "OVERLAY");
+#	endif
+		}
 #endif
 #if !defined(DEATH_TARGET_VITA)
 		// vitaGL's runtime shader compiler (SceShaccCg) crashes while building the antialiasing resolve shader,
 		// and the AA subpass is force-disabled on Vita anyway (see UpscaleRenderPass), so it is not compiled there
 		_precompiledShaders[(std::int32_t)PrecompiledShader::Antialiasing] = CompileShader("Antialiasing", ShadersGen::Antialiasing);
+		if constexpr (Rendering::UpscaleRenderPass::HasExtendedView) {
+			_precompiledShaders[(std::int32_t)PrecompiledShader::AntialiasingOverlay] = CompileShader("AntialiasingOverlay", ShadersGen::Antialiasing, "OVERLAY");
+		}
 #endif
 
 		_precompiledShaders[(std::int32_t)PrecompiledShader::Transition] = CompileShader("Transition", ShadersGen::Transition);

@@ -4,6 +4,7 @@
 #include "Font.h"
 #include "PerformanceOverlay.h"
 #include "../LevelHandler.h"
+#include "../PreferencesCache.h"
 #include "../Actors/Player.h"
 #include "../Input/ControlScheme.h"
 #include "../Input/RgbLights.h"
@@ -76,6 +77,8 @@ namespace Jazz2::UI
 		void CancelFadeIn();
 		/** @brief Begins a fullscreen face-out transition */
 		void BeginFadeOut(float delay = 0.0f);
+		/** @brief Returns `true` until the level is fully faded in from black */
+		bool IsFadingIn() const;
 
 		/** @brief Returns `true` if weapon wheel is visible */
 		bool IsWeaponWheelVisible(std::int32_t playerIndex) const;
@@ -86,6 +89,13 @@ namespace Jazz2::UI
 		 * weapon, doesn't count, and neither does the wheel fading out once it's released.
 		 */
 		bool IsWeaponWheelOpen(std::int32_t playerIndex) const;
+
+		/**
+		 * @brief Draws the lines between the splitscreen viewports of a level onto a canvas
+		 *
+		 * The unused quarter of three viewports is blacked out. Shared by the HUD and the pause menu.
+		 */
+		static void DrawViewportSeparators(Canvas* canvas, LevelHandler* levelHandler, std::uint16_t z, float shadowAlpha, float lightAlpha);
 
 #if defined(NCINE_HAS_TOUCH_CONTROLS)
 		/** @brief Rebuilds internal touch button data from current @ref PreferencesCache::TouchButtons configuration */
@@ -234,8 +244,6 @@ namespace Jazz2::UI
 
 		/** @brief Draws carrotized health bar (Reforged) */
 		void DrawHealthCarrots(float x, float y, std::int32_t health);
-		/** @brief Draws separators of split-screen viewports */
-		void DrawViewportSeparators();
 		/** @brief Draws a textured element */
 		void DrawElement(AnimState state, std::int32_t frame, float x, float y, std::uint16_t z, Alignment align, const Colorf& color,
 			float scaleX = 1.0f, float scaleY = 1.0f, bool additiveBlending = false, float angle = 0.0f);
@@ -340,7 +348,8 @@ namespace Jazz2::UI
 		TouchButtonInfo MakeTouchButton(PlayerAction action, AnimState state, Alignment align, float edgeX, float edgeY, float w, float h);
 		TouchButtonInfo CreateTouchButton(PlayerAction action, AnimState state, Alignment align, float x, float y, float w, float h);
 		bool IsOnButton(const TouchButtonInfo& button, float x, float y);
-		void DrawJoystick(float centerX, float centerY, float outerRadius, float innerRadius, float thumbX, float thumbY);
+		void DrawJoystick(float centerX, float centerY, float outerRadius, float innerRadius, float thumbX, float thumbY, float opacity);
+		static TouchButtonSlot GetTouchButtonSlot(std::uint32_t buttonIndex);
 #endif
 
 		void UpdateRgbLights(float timeMult, Rendering::PlayerViewport* viewport);
