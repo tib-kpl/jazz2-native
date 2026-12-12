@@ -293,6 +293,20 @@ if(NOT DEDICATED_SERVER AND NOT NCINE_BUILD_LIBRETRO)
 		else()
 			message(STATUS "vasm not found, AMMX scanline kernels will not be built")
 		endif()
+	elseif(PLATFORM_DOS)
+		# VESA/keyboard/mouse backend through BIOS and DPMI calls, nothing to link
+		target_compile_definitions(${NCINE_APP} PRIVATE "WITH_DOS")
+		list(APPEND HEADERS
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosPlatform.h
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosInputManager.h
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosGfxDevice.h
+		)
+		list(APPEND SOURCES
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosPlatform.cpp
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosInputManager.cpp
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosGfxDevice.cpp
+			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosLibcCompat.c
+		)
 	elseif(PLATFORM_N64)
 		# libdragon window/input backend (no SDL/GLFW: libdragon ships neither, and the console's video
 		# output is a VI framebuffer configured through display_init rather than anything a windowing
@@ -577,7 +591,7 @@ if(NOT DEDICATED_SERVER AND NOT NCINE_BUILD_LIBRETRO)
 endif()
 
 if(NOT DEDICATED_SERVER)
-	if(OPENAL_FOUND OR ASND_FOUND OR AICA_FOUND OR N64AUDIO_FOUND OR PS3AUDIO_FOUND OR AHIAUDIO_FOUND OR SDLAUDIO_FOUND OR PSPAUDIO_FOUND OR NDSP_FOUND OR PS2AUDIO_FOUND)
+	if(OPENAL_FOUND OR ASND_FOUND OR AICA_FOUND OR N64AUDIO_FOUND OR PS3AUDIO_FOUND OR AHIAUDIO_FOUND OR SDLAUDIO_FOUND OR PSPAUDIO_FOUND OR NDSP_FOUND OR PS2AUDIO_FOUND OR SBAUDIO_FOUND)
 		target_compile_definitions(${NCINE_APP} PRIVATE "WITH_AUDIO")
 
 		list(APPEND HEADERS
@@ -646,6 +660,13 @@ if(NOT DEDICATED_SERVER)
 
 			list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Amiga/AmigaAudioDevice.h)
 			list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Amiga/AmigaAudioDevice.cpp)
+		elseif(SBAUDIO_FOUND)
+			set(_NCINE_AUDIO_BACKEND "Sound Blaster (software mixer into a DMA buffer)")
+			target_compile_definitions(${NCINE_APP} PRIVATE "WITH_SBAUDIO")
+			# The card is driven through its I/O ports, nothing to link
+
+			list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Dos/DosAudioDevice.h)
+			list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Dos/DosAudioDevice.cpp)
 		elseif(SDLAUDIO_FOUND)
 			set(_NCINE_AUDIO_BACKEND "SDL (software mixer into SDL's audio queue)")
 			target_compile_definitions(${NCINE_APP} PRIVATE "WITH_SDLAUDIO")
@@ -772,6 +793,8 @@ if(Threads_FOUND AND NCINE_WITH_THREADS)
 
 	list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Threading/ThreadPool.h)
 	list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Threading/ThreadPool.cpp)
+else()
+	target_compile_definitions(${NCINE_APP} PRIVATE "DEATH_SUPPRESS_THREADS")
 endif()
 
 if(ANGELSCRIPT_FOUND)
@@ -1328,6 +1351,42 @@ else()
 			COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}" "${CMAKE_BINARY_DIR}/dist/Content"
 			COMMENT "Staging Amiga game directory with game content"
 			VERBATIM)
+	elseif(PLATFORM_DOS)
+		# The toolchain file leaves the executable suffix empty
+		set_target_properties(${NCINE_APP} PROPERTIES SUFFIX ".exe")
+
+		# Stage a ready-to-run game directory ("dist/") with the executable next to "Content/"
+		add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/dist"
+			COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${NCINE_APP}>" "${CMAKE_BINARY_DIR}/dist/Jazz2.exe"
+			COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}" "${CMAKE_BINARY_DIR}/dist/Content"
+			COMMENT "Staging MS-DOS game directory with game content"
+			VERBATIM)
+		# The original files the level scripts read, which AssetPacker puts into the tree (see `convert --target=dos`),
+		# go next to "Content/", where the game looks for the original files on every platform
+		if(EXISTS "${NCINE_CONTENT_DIR}/Source")
+			add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}/Source" "${CMAKE_BINARY_DIR}/dist/Source"
+				COMMAND ${CMAKE_COMMAND} -E remove_directory "${CMAKE_BINARY_DIR}/dist/Content/Source"
+				VERBATIM)
+		endif()
+		# And so does the list of the names it couldn't cut to 8.3, of both of them
+		if(EXISTS "${NCINE_CONTENT_DIR}/LONGNAME.MAP")
+			add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NCINE_CONTENT_DIR}/LONGNAME.MAP" "${CMAKE_BINARY_DIR}/dist/LONGNAME.MAP"
+				COMMAND ${CMAKE_COMMAND} -E remove -f "${CMAKE_BINARY_DIR}/dist/Content/LONGNAME.MAP"
+				VERBATIM)
+		endif()
+
+		# The DPMI host the executable needs on plain MS-DOS
+		find_file(CWSDPMI_EXECUTABLE NAMES CWSDPMI.EXE cwsdpmi.exe PATH_SUFFIXES bin)
+		if(CWSDPMI_EXECUTABLE)
+			add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CWSDPMI_EXECUTABLE}" "${CMAKE_BINARY_DIR}/dist/CWSDPMI.EXE"
+				VERBATIM)
+		else()
+			message(STATUS "CWSDPMI.EXE not found, it will not be staged with the game")
+		endif()
 	elseif(PLATFORM_AMIGAOS4 OR PLATFORM_MORPHOS)
 		# Same staged layout as the classic Amiga above - the executable next to "Content/" - copied to
 		# a PowerPC Amiga machine as it is. The binary is stripped on the way: these toolchains leave the
@@ -1362,6 +1421,18 @@ else()
 			set_property(TARGET ${NCINE_APP} APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/n64_text_order.ld")
 		else()
 			message(STATUS "The linker does not support --section-ordering-file, the hot code of the N64 build is placed in link order")
+		endif()
+
+		# The data starts at fixed offsets in the direct-mapped data cache, so that a change of the size of the code no
+		# longer moves every static and the heap to other cache lines (see cmake/n64_data_cache.ld). The script only
+		# inserts into libdragon's n64.ld, which stays the main linker script, and it has to come before it: ld finds
+		# the sections an INSERT names only in the scripts that follow. n64.ld is passed by the toolchain file, so the
+		# directory's copy of the linker flags is changed (a configured cache keeps what the toolchain file set first).
+		if(CMAKE_EXE_LINKER_FLAGS MATCHES "-Wl,-Tn64\\.ld")
+			string(REPLACE "-Wl,-Tn64.ld" "-Wl,-T,${CMAKE_SOURCE_DIR}/cmake/n64_data_cache.ld -Wl,-Tn64.ld" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+			set_property(TARGET ${NCINE_APP} APPEND PROPERTY LINK_DEPENDS "${CMAKE_SOURCE_DIR}/cmake/n64_data_cache.ld")
+		else()
+			message(WARNING "-Wl,-Tn64.ld is not among the linker flags, the data of the N64 build is placed without cmake/n64_data_cache.ld")
 		endif()
 
 		# Package a bootable .z64 ROM, reproducing libdragon's n64.mk "%.z64" rule: the symbol table for
@@ -2296,7 +2367,9 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotablePlayer.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteActor.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteElectroShot.h
+		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteLaserBeam.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteThunderbolt.h
+		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteTracedShot.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotePlayerOnServer.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/StateInterpolationBuffer.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionResult.h
@@ -2358,7 +2431,9 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotablePlayer.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteActor.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteElectroShot.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteLaserBeam.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteThunderbolt.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteTracedShot.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotePlayerOnServer.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionResult.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/MpLevelHandler.cpp
@@ -2405,11 +2480,24 @@ if(WITH_MULTIPLAYER)
 			message(STATUS "Building the game with online multiplayer support")
 		endif()
 		
-		if(NINTENDO_SWITCH OR NINTENDO_3DS OR NINTENDO_WIIU OR PLATFORM_PSP OR VITA)
-			# None of these five stacks has IPv6 in it - sceNetInet on the two Sony handhelds has no address
-			# family for it at all, and neither libctru's nor wut's <netinet/in.h> declares in6_addr - so ENet
-			# is built on its IPv4 arm
+		if(NINTENDO_SWITCH OR NINTENDO_3DS OR NINTENDO_WIIU OR PLATFORM_PSP OR VITA OR PLATFORM_DOS)
+			# None of these stacks has IPv6 in it - sceNetInet on the two Sony handhelds has no address
+			# family for it at all, and neither libctru's nor wut's <netinet/in.h> declares in6_addr, Watt-32
+			# is built without it - so ENet is built on its IPv4 arm
 			target_compile_definitions(${NCINE_APP} PUBLIC "ENET_IPV6=0")
+			if(PLATFORM_DOS)
+				# Watt-32 (BSD sockets over a packet driver) is built by hand into DJGPP_DEPS/watt32 (see Docs/Dos.dox),
+				# its headers shadow some of DJGPP's on purpose, so they stay out of the common include directory
+				if(NOT EXISTS "${DJGPP_DEPS}/watt32/inc/tcp.h" OR NOT EXISTS "${DJGPP_DEPS}/watt32/lib/libwatt.a")
+					message(FATAL_ERROR "Watt-32 not found in \"${DJGPP_DEPS}/watt32\", build it (see Docs/Dos.dox) or set WITH_ONLINE_MULTIPLAYER to OFF")
+				endif()
+				target_include_directories(${NCINE_APP} BEFORE PRIVATE "${DJGPP_DEPS}/watt32/inc")
+				# Without its `byte`, `word` and `dword` macros, which break any code using these names
+				target_compile_definitions(${NCINE_APP} PRIVATE "WATT32_NO_OLDIES")
+				target_link_libraries(${NCINE_APP} PRIVATE "${DJGPP_DEPS}/watt32/lib/libwatt.a")
+				list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosNetwork.h)
+				list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosNetwork.cpp)
+			endif()
 		elseif(WIN32)
 			# Link to IP Helper API library and Windows Sockets 2 library (only the enet transport needs them)
 			target_link_libraries(${NCINE_APP} PRIVATE iphlpapi ws2_32)

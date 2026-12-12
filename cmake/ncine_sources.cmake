@@ -25,6 +25,7 @@ set(SHARED_SOURCES
 	${NCINE_SOURCE_DIR}/Shared/IO/Compression/DeflateStream.cpp
 	${NCINE_SOURCE_DIR}/Shared/IO/Compression/Lz4Stream.cpp
 	${NCINE_SOURCE_DIR}/Shared/IO/Compression/ZstdStream.cpp
+	${NCINE_SOURCE_DIR}/Shared/Threading/Thread.cpp
 	${NCINE_SOURCE_DIR}/Shared/Threading/Implementation/WaitOnAddress.cpp
 )
 
@@ -129,7 +130,6 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/nCine/Primitives/Color.cpp
 	${NCINE_SOURCE_DIR}/nCine/Primitives/Colorf.cpp
 	${NCINE_SOURCE_DIR}/nCine/Primitives/Half.cpp
-	${NCINE_SOURCE_DIR}/nCine/Threading/Thread.cpp
 	# Runtime part of ShaderCompiler, shared with the offline tool - enables loading ".shader" files at runtime
 	${NCINE_SOURCE_DIR}/Utilities/ShaderCompiler/ConstFold.cpp
 	${NCINE_SOURCE_DIR}/Utilities/ShaderCompiler/GlslReflect.cpp
@@ -462,6 +462,7 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/RFShot.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/SeekerShot.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldFireShot.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldLaserShot.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldLightningShot.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldWaterShot.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShotBase.cpp
@@ -475,6 +476,8 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/Jazz2/Input/ControlScheme.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Input/RgbLights.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Input/RumbleProcessor.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Effects/EffectRecipes.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Effects/EffectSystem.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/BlurRenderPass.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/CombineRenderer.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/LightingRenderer.cpp

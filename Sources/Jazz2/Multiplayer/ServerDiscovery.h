@@ -7,11 +7,22 @@
 
 #include "../../nCine/Base/TimeStamp.h"
 
+#if (defined(WITH_ONLINE_MULTIPLAYER) && !defined(WITH_THREADS) && !defined(DEATH_TARGET_EMSCRIPTEN)) || defined(DOXYGEN_GENERATING_OUTPUT)
+/**
+	@brief Defined when the online transport is serviced from the main loop instead of a network thread
+
+	Single-threaded builds (MS-DOS) call @ref Jazz2::Multiplayer::NetworkManagerBase::Poll(),
+	@ref Jazz2::Multiplayer::NetworkManagerBase::Flush() and @ref Jazz2::Multiplayer::ServerDiscovery::PollAll()
+	once per frame instead.
+*/
+#	define WITH_POLLED_NETWORKING
+#endif
+
 #if defined(DEATH_TARGET_EMSCRIPTEN) && !defined(DOXYGEN_GENERATING_OUTPUT)
 #	include <emscripten/fetch.h>
 #	include <emscripten/html5.h>
 #elif defined(WITH_ONLINE_MULTIPLAYER) || defined(DOXYGEN_GENERATING_OUTPUT)
-#	include "../../nCine/Threading/Thread.h"
+#	include <Threading/Thread.h>
 // <mmeapi.h> included by "enet.h" still uses `far` macro
 #	define far
 
@@ -23,15 +34,23 @@
 
 // Undefine it again after include
 #	undef far
+#	if defined(DEATH_TARGET_DOS)
+// Watt-32 renames its internal functions by macros (sys/whide.h), a name the game uses too must stay as it is
+#		undef Random
+#	endif
 #endif
 
 #include <atomic>
 
 #include <Base/TypeInfo.h>
+#include <Containers/SmallVector.h>
 #include <Containers/String.h>
 #include <Containers/StringView.h>
 
 using namespace Death::Containers;
+#if defined(WITH_ONLINE_MULTIPLAYER) && !defined(DEATH_TARGET_EMSCRIPTEN)
+using namespace Death::Threading;
+#endif
 using namespace nCine;
 
 namespace Jazz2::Multiplayer
@@ -145,7 +164,7 @@ namespace Jazz2::Multiplayer
 		 *
 		 * The destructor does the same; this is for a caller that has to release the thread earlier - the
 		 * server list calls it right before connecting, because on the PSP the thread-stack pool cannot hold
-		 * the discovery thread and the multiplayer client thread at the same time (see @ref nCine::Thread).
+		 * the discovery thread and the multiplayer client thread at the same time (see @ref Death::Threading::Thread).
 		 */
 		void Stop();
 
@@ -160,6 +179,16 @@ namespace Jazz2::Multiplayer
 
 		/** @brief Whether the discovery thread has ended (also `true` when it never ran) */
 		bool HasFinished() const;
+
+#if defined(WITH_POLLED_NETWORKING) || defined(DOXYGEN_GENERATING_OUTPUT)
+		/**
+		 * @brief Services all running instances
+		 *
+		 * Available only with @ref WITH_POLLED_NETWORKING, where no discovery thread exists - call it once
+		 * per frame from the main loop.
+		 */
+		static void PollAll();
+#endif
 
 	private:
 		ServerDiscovery(const ServerDiscovery&) = delete;
@@ -190,7 +219,14 @@ namespace Jazz2::Multiplayer
 		// Both are assigned by the discovery thread, but they are read by the loop conditions around it, so
 		// they start out as "no socket" rather than as whatever the stack held
 		ENetSocket _socket = ENET_SOCKET_NULL;
+#	if defined(WITH_THREADS)
 		Thread _thread;
+#	elif defined(WITH_POLLED_NETWORKING)
+		TimeStamp _lastStepTime;
+		static SmallVector<ServerDiscovery*, 2> _instances;
+#	endif
+		// Steps of the server before the next discovery responses are sent, see StepServer()
+		std::int32_t _delayCount;
 		TimeStamp _lastLocalRequestTime;
 		ENetAddress _localMulticastAddress = {};
 #	if ENET_IPV6
@@ -220,8 +256,17 @@ namespace Jazz2::Multiplayer
 		void PublishToPublicServerList(NetworkManager* server);
 		void DelistFromPublicServerList(NetworkManager* server);
 
+		void OpenSockets();
+		void CloseSockets();
+		// Returns `true` if a server was found, so the caller can ask again right away
+		bool StepClient(IServerObserver* observer);
+		// Expected every 500 ms
+		void StepServer(NetworkManager* server);
+
+#	if defined(WITH_THREADS)
 		static void OnClientThread(void* param);
 		static void OnServerThread(void* param);
+#	endif
 #endif
 	};
 }

@@ -107,6 +107,8 @@
 #	define _i5 "\nPSL1GHT \f[c:#707070]· \f[h:80]https://github.com/ps3dev/PSL1GHT\f[/h]\f[/c]"
 #elif defined(WITH_PSP)
 #	define _i5 "\npspsdk \f[c:#707070]· \f[h:80]https://github.com/pspdev/pspsdk\f[/h]\f[/c]"
+#elif defined(WITH_DOS)
+#	define _i5 "\nDJGPP \f[c:#707070]· \f[h:80]https://www.delorie.com/djgpp/\f[/h]\f[/c]"
 #else
 #	define _i5 ""
 #endif
@@ -136,6 +138,8 @@
 #	define _i7 "\naudsrv (software mixer)"
 #elif defined(WITH_AHIAUDIO)
 #	define _i7 "\nAHI audio (software mixer)"
+#elif defined(WITH_SBAUDIO)
+#	define _i7 "\nSound Blaster audio (software mixer)"
 #elif defined(WITH_SDLAUDIO)
 #	define _i7 "\nSDL audio (software mixer)"
 #elif defined(WITH_AUDIO)
@@ -412,7 +416,7 @@ namespace Jazz2::UI::Menu
 	{
 		switch (event.Type) {
 			case TouchEventType::Down: {
-				std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+				std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 				if (pointerIndex != -1) {
 					float y = event.Pointers[pointerIndex].Y * (float)viewSize.Y;
 					if (y < 80.0f) {
@@ -430,7 +434,7 @@ namespace Jazz2::UI::Menu
 			}
 			case TouchEventType::Move: {
 				if (_touchStart != Vector2f::Zero) {
-					std::int32_t pointerIndex = event.FindPointerIndex(event.ActionIndex);
+					std::int32_t pointerIndex = event.FindPointerIndex(event.ActionId);
 					if (pointerIndex != -1) {
 						Vector2f touchMove = Vector2f(event.Pointers[pointerIndex].X * viewSize.X, event.Pointers[pointerIndex].Y * viewSize.Y);
 						float delta = _touchLast.Y - touchMove.Y;

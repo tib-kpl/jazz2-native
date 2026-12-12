@@ -21,10 +21,11 @@
 // Files are read on a thread of their own where the platform has threads, as BackgroundJob does
 #if defined(WITH_THREADS) && !defined(DEATH_TARGET_EMSCRIPTEN)
 #	define UI_FILE_DIALOG_THREADED
-#	include "../../../nCine/Threading/Thread.h"
+#	include <Threading/Thread.h>
 #	include "../../../nCine/Threading/ThreadSync.h"
 #endif
 
+using namespace Death;
 using namespace Death::Containers::Literals;
 using namespace Death::IO;
 
@@ -74,8 +75,8 @@ namespace Jazz2::UI::Windows
 		_closeButton->Style = ButtonStyle::Flat;
 		// The title stays low, the cross is still easy to hit by its padding (see DialogCloseButton)
 		_closeButton->Width = _closeButton->Height = Theme::ButtonHeight - 2.0f;
-		// TRANSLATORS: Tooltip of the cross in the title of a dialog, with the key that closes it too
-		_closeButton->Tooltip = _x("editor", "Close (Esc)");
+		// TRANSLATORS: Tooltip of the cross in the title of a dialog, {} is the key that closes it too
+		_closeButton->Tooltip = _fx("editor", "Close ({})", "Esc"_s);
 		_titleBar->OnDragStart = [this](Vector2f) {
 			_dragOrigin = Vector2f(Bounds.X, Bounds.Y);
 		};
@@ -600,7 +601,7 @@ namespace Jazz2::UI::Windows
 			_started = true;
 			_lock.Unlock();
 			if (start) {
-				_thread = nCine::Thread(Run, this);
+				_thread = Threading::Thread(Run, this);
 				if (!_thread) {
 					LOGE("Thread of the file dialog couldn't be started");
 					_lock.Lock();
@@ -637,7 +638,7 @@ namespace Jazz2::UI::Windows
 	private:
 		Function<bool(StringView, FileKind&)>& _kindFunc;
 		Function<bool(StringView, FileInfo&)>& _infoFunc;
-		nCine::Thread _thread;
+		Threading::Thread _thread;
 		nCine::Mutex _lock;
 		nCine::CondVariable _wake;
 		SmallVector<Request, 0> _kinds;
@@ -650,7 +651,7 @@ namespace Jazz2::UI::Windows
 
 		static void Run(void* arg)
 		{
-			nCine::Thread::SetCurrentName("FileDialog");
+			Threading::Thread::SetCurrentName("FileDialog");
 			static_cast<Worker*>(arg)->Loop();
 		}
 
@@ -770,7 +771,8 @@ namespace Jazz2::UI::Windows
 			}
 			return true;
 		};
-		pathBox->Tooltip = _x("editor", "Type a path and press Enter to go there");
+		// TRANSLATORS: Tooltip of the path box of the file dialog, {} is the name of a key
+		pathBox->Tooltip = _fx("editor", "Type a path and press {} to go there", "Enter"_s);
 
 		auto* listRow = _content->Add<Stack>(Orientation::Horizontal, Theme::Spacing);
 		_list = listRow->Add<ScrollView>();

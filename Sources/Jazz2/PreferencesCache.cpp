@@ -71,6 +71,7 @@ namespace Jazz2
 	std::int32_t PreferencesCache::MaxFps = PreferencesCache::UseVsync;
 #if defined(WITH_PHYSICS_PROBE)
 	bool PreferencesCache::PhysicsProbe = false;
+	String PreferencesCache::PhysicsProbeSelection;
 #endif
 	PerformanceMetricsLevel PreferencesCache::PerformanceMetrics = PerformanceMetricsLevel::Off;
 	bool PreferencesCache::KeepAspectRatioInCinematics = false;
@@ -80,6 +81,7 @@ namespace Jazz2
 	bool PreferencesCache::UnalignedViewport = false;
 	bool PreferencesCache::PreferVerticalSplitscreen = false;
 	bool PreferencesCache::PreferZoomOut = true;
+	bool PreferencesCache::ExtendUltrawideView = true;
 #if defined(RHI_LOW_POWER_GPU)
 	// Forced off (no menu item), the shader compiles dithering out on low-power GPUs anyway
 	DitheringScope PreferencesCache::Dithering = DitheringScope::None;
@@ -87,6 +89,7 @@ namespace Jazz2
 	DitheringScope PreferencesCache::Dithering = DitheringScope::Layers;
 #endif
 	bool PreferencesCache::BlurEffects = true;
+	bool PreferencesCache::VolumetricEffects = true;
 #if defined(DEATH_TARGET_VITA)
 	// Half-resolution lighting is a quarter of the cost and barely visible
 	std::uint8_t PreferencesCache::LightingResolutionPercent = 50;
@@ -96,9 +99,11 @@ namespace Jazz2
 	std::uint8_t PreferencesCache::LightingResolutionPercent = 100;
 	std::uint8_t PreferencesCache::RenderingResolutionPercent = 100;
 #endif
+	ScreenResolutionPreset PreferencesCache::ScreenResolutionOverride = ScreenResolutionPreset::Auto;
 #if defined(DEATH_TARGET_PS2) || defined(DEATH_TARGET_DREAMCAST) || defined(DEATH_TARGET_GAMECUBE) || \
-		defined(DEATH_TARGET_N64)
-	// Particles are fill-rate heavy on these consoles, can be raised in Options > Graphics
+		defined(DEATH_TARGET_N64) || defined(DEATH_TARGET_DOS)
+	// Particles are fill-rate heavy on these consoles (and on MS-DOS, where every one is a draw of the CPU), can be raised in
+	// Options > Graphics
 	static constexpr ParticleQuality DefaultParticleQuality = ParticleQuality::Low;
 #else
 	static constexpr ParticleQuality DefaultParticleQuality = ParticleQuality::High;
@@ -182,6 +187,16 @@ namespace Jazz2
 	HashMap<String, EpisodeContinuationState> PreferencesCache::_episodeEnd;
 	HashMap<String, EpisodeContinuationStateWithLevel> PreferencesCache::_episodeContinue;
 
+	TouchButtonLayout::TouchButtonLayout()
+		: EdgeOffset(0.0f, 0.0f), Scale(0.0f), Anchor(TouchButtonAnchor::BottomLeft), Opacity(1.0f)
+	{
+	}
+
+	TouchButtonLayout::TouchButtonLayout(Vector2f edgeOffset, float scale, TouchButtonAnchor anchor)
+		: EdgeOffset(edgeOffset), Scale(scale), Anchor(anchor), Opacity(1.0f)
+	{
+	}
+
 	void PreferencesCache::ResetTouchButtons()
 	{
 		// Default positions derived from HUD constants × (HUD::DefaultRef = 360):
@@ -254,10 +269,12 @@ namespace Jazz2
 	{
 		state.Flags = EpisodeContinuationFlags(s.ReadValue<std::uint8_t>());
 		state.DifficultyAndPlayerType = s.ReadValue<std::uint8_t>();
-		state.Lives = s.ReadValue<std::uint8_t>();
-		state.Unused1 = s.ReadValue<std::uint8_t>();
+		// The high byte of the lives was a spare one before, written as 0
+		state.Lives = s.ReadValueAsLE<std::uint16_t>();
 		state.Score = s.ReadValueAsLE<std::int32_t>();
-		state.Unused2 = s.ReadValueAsLE<std::uint16_t>();
+		// A spare word before, written as 0
+		state.FireTicks = s.ReadValue<std::uint8_t>();
+		state.Unused2 = s.ReadValue<std::uint8_t>();
 		state.ElapsedMilliseconds = s.ReadValueAsLE<std::uint64_t>();
 		for (std::size_t i = 0; i < arraySize(state.Gems); i++) {
 			state.Gems[i] = s.ReadValueAsLE<std::int32_t>();
@@ -274,10 +291,10 @@ namespace Jazz2
 	{
 		s.WriteValue<std::uint8_t>(std::uint8_t(state.Flags));
 		s.WriteValue<std::uint8_t>(state.DifficultyAndPlayerType);
-		s.WriteValue<std::uint8_t>(state.Lives);
-		s.WriteValue<std::uint8_t>(state.Unused1);
+		s.WriteValueAsLE<std::uint16_t>(state.Lives);
 		s.WriteValueAsLE<std::int32_t>(state.Score);
-		s.WriteValueAsLE<std::uint16_t>(state.Unused2);
+		s.WriteValue<std::uint8_t>(state.FireTicks);
+		s.WriteValue<std::uint8_t>(state.Unused2);
 		s.WriteValueAsLE<std::uint64_t>(state.ElapsedMilliseconds);
 		for (std::size_t i = 0; i < arraySize(state.Gems); i++) {
 			s.WriteValueAsLE<std::int32_t>(state.Gems[i]);
@@ -1012,7 +1029,8 @@ namespace
 				}
 			}
 #	elif defined(DEATH_TARGET_SWITCH) || defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_WIIU) || \
-				defined(DEATH_TARGET_3DS) || defined(DEATH_TARGET_PSP) || defined(DEATH_TARGET_VITA) || defined(DEATH_TARGET_AMIGAOS)
+				defined(DEATH_TARGET_3DS) || defined(DEATH_TARGET_PSP) || defined(DEATH_TARGET_VITA) || defined(DEATH_TARGET_AMIGAOS) || \
+				defined(DEATH_TARGET_DOS)
 			// Save config file next to `Source` directory
 			auto& resolver = ContentResolver::Get();
 			_configPath = fs::CombinePath(fs::GetDirectoryName(resolver.GetSourcePath()), "Jazz2.config"_s);
@@ -1134,6 +1152,8 @@ namespace
 					UnalignedViewport = ((boolOptions & BoolOptions::UnalignedViewport) == BoolOptions::UnalignedViewport);
 					PreferVerticalSplitscreen = ((boolOptions & BoolOptions::PreferVerticalSplitscreen) == BoolOptions::PreferVerticalSplitscreen);
 					PreferZoomOut = ((boolOptions & BoolOptions::PreferZoomOut) == BoolOptions::PreferZoomOut);
+					ExtendUltrawideView = ((boolOptions & BoolOptions::ExtendUltrawideView) == BoolOptions::ExtendUltrawideView);
+					VolumetricEffects = ((boolOptions & BoolOptions::VolumetricEffects) == BoolOptions::VolumetricEffects);
 					Dithering = DitheringScope((std::uint64_t(boolOptions) >> DitheringShift) & 0x03);
 					if (Dithering == DitheringScope::None && (boolOptions & BoolOptions::Reserved) == BoolOptions::Reserved) {
 						// Dithering of the background layers of older versions
@@ -1375,6 +1395,16 @@ namespace
 						}
 					}
 
+					// Per-button touch opacity and the screen mode (v20+), older files keep the buttons fully opaque
+					if (version >= 20) {
+						for (std::size_t i = 0; i < (std::size_t)TouchButtonSlot::Count; i++) {
+							TouchButtons[i].Opacity = std::clamp(uc.ReadValue<std::uint8_t>() / 255.0f, TouchButtonLayout::MinOpacity, 1.0f);
+						}
+						std::uint8_t screenResolution = uc.ReadValue<std::uint8_t>();
+						ScreenResolutionOverride = (screenResolution < (std::uint8_t)ScreenResolutionPreset::Count
+							? (ScreenResolutionPreset)screenResolution : ScreenResolutionPreset::Unknown);
+					}
+
 #if defined(NCINE_HAS_LOG_FILE)
 					EnableLogFile = ((boolOptions & BoolOptions::EnableLogFile) == BoolOptions::EnableLogFile);
 #endif
@@ -1541,6 +1571,9 @@ namespace
 			else if (arg == "/physics-probe"_s) {
 				// Runs movement scenarios and logs each tick (see Tests/PhysicsProbe.h), use with /log:file: and /max-fps:
 				PhysicsProbe = true;
+			} else if (arg.hasPrefix("/physics-probe:"_s)) {
+				PhysicsProbe = true;
+				PhysicsProbeSelection = arg.exceptPrefix("/physics-probe:"_s);
 			}
 #	endif
 #	if !defined(DEATH_TARGET_EMSCRIPTEN)
@@ -1653,6 +1686,8 @@ namespace
 		if (UnalignedViewport) boolOptions |= BoolOptions::UnalignedViewport;
 		if (PreferVerticalSplitscreen) boolOptions |= BoolOptions::PreferVerticalSplitscreen;
 		if (PreferZoomOut) boolOptions |= BoolOptions::PreferZoomOut;
+		if (ExtendUltrawideView) boolOptions |= BoolOptions::ExtendUltrawideView;
+		if (VolumetricEffects) boolOptions |= BoolOptions::VolumetricEffects;
 		boolOptions |= BoolOptions((std::uint64_t(Dithering) & 0x03) << DitheringShift);
 		if (EnableReforgedGameplay) boolOptions |= BoolOptions::EnableReforgedGameplay;
 		if (EnableReforgedCamera) boolOptions |= BoolOptions::EnableReforgedCamera;
@@ -1771,6 +1806,12 @@ namespace
 			co.WriteValueAsLE<std::uint16_t>(SafeArea[i]);
 		}
 
+		// Per-button touch opacity and the screen mode (v20+)
+		for (std::size_t i = 0; i < (std::size_t)TouchButtonSlot::Count; i++) {
+			co.WriteValue<std::uint8_t>(std::uint8_t(std::clamp(TouchButtons[i].Opacity, TouchButtonLayout::MinOpacity, 1.0f) * 255.0f + 0.5f));
+		}
+		co.WriteValue<std::uint8_t>((std::uint8_t)ScreenResolutionOverride);
+
 		co.Dispose();
 		so->Dispose();
 
@@ -1791,6 +1832,19 @@ namespace
 		}
 		gfxDevice.SetDrawableSize(panel.X * RenderingResolutionPercent / 100, panel.Y * RenderingResolutionPercent / 100);
 #endif
+	}
+
+	Vector2i PreferencesCache::GetScreenResolutionSize(ScreenResolutionPreset preset)
+	{
+		switch (preset) {
+			case ScreenResolutionPreset::_320x200: return Vector2i(320, 200);
+			case ScreenResolutionPreset::_320x240: return Vector2i(320, 240);
+			case ScreenResolutionPreset::_400x300: return Vector2i(400, 300);
+			case ScreenResolutionPreset::_512x384: return Vector2i(512, 384);
+			case ScreenResolutionPreset::_640x400: return Vector2i(640, 400);
+			case ScreenResolutionPreset::_640x480: return Vector2i(640, 480);
+			default: return Vector2i::Zero;
+		}
 	}
 
 	void PreferencesCache::ApplyPerformanceMetrics()

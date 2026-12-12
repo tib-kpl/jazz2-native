@@ -243,6 +243,21 @@ namespace Jazz2::Actors
 		bool CanJump() const;
 		/** @brief Returns `true` if the player can bread solid objects */
 		bool CanBreakSolidObjects() const;
+		/**
+		 * @brief Bounces the player off an object it broke by touching it
+		 *
+		 * Outside Reforged a crate, a barrel or a morph monitor (@p isContainer) throws the player up a little whatever
+		 * broke it, and a buttstomp or a sugar rush also bounces off it like off an enemy and ends the buttstomp.
+		 */
+		void BounceOffBrokenObject(bool isContainer);
+		/**
+		 * @brief Pays the coins a warp costs and returns where it takes the player in @p target
+		 *
+		 * Returns `false` without paying if the warp has no target, and tells the player if there aren't enough coins.
+		 * Several targets of one warp are taken in turn, and a fast warp keeps where in its tile the player is, so a loop
+		 * made of warps is seamless, as in the original.
+		 */
+		bool TryUseWarp(std::uint32_t warpId, bool fast, std::int32_t cost, Vector2f& target);
 		/** @brief Returns `true` if a buttstomp is still in its start transition */
 		bool IsButtstompStarting() const;
 		/** @brief Returns `true` if the player runs into a frozen @p target fast enough to break it */
@@ -442,6 +457,18 @@ namespace Jazz2::Actors
 		 */
 		static void DrawShield(RenderQueue& renderQueue, ShieldType shieldType, float shieldTime, Metadata* metadata,
 			float elapsedFrames, Vector2f pos, std::uint16_t baseLayer, std::unique_ptr<RenderCommand> (&shieldRenderCommands)[2]);
+		/**
+		 * @brief Emits the lights of the active shield around a position
+		 *
+		 * Shared by local and remote players. Only the laser shield is made of light, it has no sprite.
+		 *
+		 * @param lights         Lights to add to
+		 * @param shieldType     Active shield type
+		 * @param shieldTime     Remaining shield time, in frames
+		 * @param elapsedFrames  Elapsed level frames
+		 * @param pos            World position
+		 */
+		static void EmitShieldLights(SmallVectorImpl<LightEmitter>& lights, ShieldType shieldType, float shieldTime, float elapsedFrames, Vector2f pos);
 		/**
 		 * @brief Spawns a single star of the sugar rush trail at a position
 		 *
@@ -775,8 +802,14 @@ namespace Jazz2::Actors
 		 * Faster than the fall itself. The ascent decays at the released rise rate, see @ref GetGravityModifier().
 		 */
 		static constexpr float LegacyEnemyStompBounce = 13.0f * LegacyFrameRateScale;
-		/** @brief How far below a ledge's surface the non-Reforged player may arrive and still land on it */
-		static constexpr float LegacyLandingTolerance = 20.0f;
+		/** @brief The original's bounce off whatever a buttstomp or a sugar rush hits, less half the speed it hit with */
+		static constexpr float LegacyAttackBounce = 8.0f * LegacyFrameRateScale;
+		/** @brief Bounce off a crate, a barrel or a morph monitor before @ref LegacyAttackBounce, less half the speed */
+		static constexpr float LegacyContainerBounce = 4.0f * LegacyFrameRateScale;
+		/** @brief Fall speed above which a buttstomp attacks what it lands on */
+		static constexpr float LegacyAttackFallSpeed = 6.0f * LegacyFrameRateScale;
+		/** @brief Protection after a bounce off something attacked, 70 ticks */
+		static constexpr float LegacyAttackBounceProtectTime = 70.0f / LegacyFrameRateScale;
 		/**
 		 * @brief How far the hitbox reaches left of the player's centre
 		 *
@@ -796,6 +829,13 @@ namespace Jazz2::Actors
 		static constexpr float LegacyAirFloorSnap = 8.0f;
 		/** @brief While dashing the reach is the horizontal speed in px/tick plus this, if that is more (20 at 16) */
 		static constexpr float LegacyAirFloorSnapDashExtra = 4.0f;
+		/**
+		 * @brief Non-Reforged walk slower than 1 px/tick keeps to a floor this close below
+		 *
+		 * The original doesn't snap so slow a walk to the floor, but it's on the ground while the floor is 1 px below, so a
+		 * start, a stop or a turn on a slope doesn't show a fall - the half pixels of the position here need one more row.
+		 */
+		static constexpr float LegacySlowFootingReach = 2.0f;
 		/** @brief Non-Reforged terminal fall speed */
 		static constexpr float LegacyFallSpeedCap = 12.0f * LegacyFrameRateScale;
 
@@ -813,8 +853,12 @@ namespace Jazz2::Actors
 		static constexpr float LegacyButtstompHopSpeed = 4.0f * LegacyFrameRateScale;
 		/** @brief Non-Reforged buttstomp descent per original tick (px), see @ref LegacyButtstompHopDepth */
 		static constexpr float LegacyButtstompStep = 10.0f;
-		/** @brief How far past the floor the last descent step has to end for the hop (px) */
-		static constexpr float LegacyButtstompHopDepth = 6.0f;
+		/**
+		 * @brief How far past the floor the last descent step has to end for the hop (px)
+		 *
+		 * The original hops when that step ends more than 4 whole rows deep, anything less it steps onto.
+		 */
+		static constexpr float LegacyButtstompHopDepth = 4.5f;
 		/**
 		 * @brief Non-Reforged sideways drift speed during a buttstomp, doubled with Run
 		 *
@@ -855,6 +899,19 @@ namespace Jazz2::Actors
 		 * The same for both moves and every character in the original, transitions are played to fit it.
 		 */
 		static constexpr float LegacyGroundMoveWindUp = 14.5f / LegacyTickRate;
+		/**
+		 * @brief How long the crouch must have lasted before Jump starts a special move, in ticks
+		 *
+		 * The original wants more than 4 ticks of it, anything shorter is an ordinary jump. Judged at the half tick, so
+		 * a key edge that lands between two frames counts as the nearer tick.
+		 */
+		static constexpr float LegacySpecialMoveCrouchTicks = 4.5f;
+		/** @brief How long a sucker tube holds the player per unit of its wait, in ticks */
+		static constexpr float LegacyTubeWaitTicks = 35.0f;
+		/** @brief How long the keys still turn the player and fire after an uppercut or a sidekick starts, in ticks */
+		static constexpr float LegacySpecialMoveInputTicks = 10.0f;
+		/** @brief How long the non-Reforged shooting pose outlasts the fire interval, in ticks */
+		static constexpr float LegacyShootPoseExtraTicks = 10.0f;
 		/**
 		 * @brief How close a floor has to be for copter ears moving sideways to drop onto it
 		 *
@@ -962,6 +1019,8 @@ namespace Jazz2::Actors
 		static constexpr float LegacySpringRetriggerTicks = 4.0f;
 		/** @brief Sprite pixels the player and a spring must share to launch it, as in the original */
 		static constexpr std::int32_t LegacySpringMinOverlapPixels = 8;
+		/** @brief How far below the top of its tile the player may be for a spring on a ceiling to launch it, measured in JJ2+ */
+		static constexpr float LegacyCeilingSpringReach = 19.5f;
 		/** @brief Ticks an upward spring's launch speed is held before gravity acts on it, measured in the original */
 		static constexpr float LegacySpringRiseHoldTicks = 2.0f;
 		/** @brief Ticks a horizontal pole's carry lasts after a vertical spring that keeps the horizontal speed */
@@ -1053,15 +1112,15 @@ namespace Jazz2::Actors
 		/** @brief Horizontal speed under water below which the coasting stops at once */
 		static constexpr float LegacyWaterCoastStop = 0.75f * LegacyFrameRateScale;
 		/**
-		 * @brief Pixels a non-Reforged wind area moves the player per unit of its strength
+		 * @brief Pixels each wind tile around a non-Reforged player moves it per unit of its strength
 		 *
-		 * Moves the position, not the speed.
+		 * Moves the position, not the speed. Up to four tiles add up, see @ref GetLegacyAreaTileSum().
 		 */
-		static constexpr float LegacyWindFactor = 0.5f * LegacyFrameRateScale;
+		static constexpr float LegacyWindTileFactor = 0.25f * LegacyFrameRateScale;
 		/**
 		 * @brief Pixels a non-Reforged belt moves the player per unit of its strength
 		 *
-		 * Moves the position, not the speed. Twice @ref LegacyWindFactor, they don't share a strength.
+		 * Moves the position, not the speed. They don't share a strength with the wind.
 		 */
 		static constexpr float LegacyBeltFactor = 1.0f * LegacyFrameRateScale;
 		/**
@@ -1174,12 +1233,17 @@ namespace Jazz2::Actors
 		Vector2i _lastPolePos;
 		// Script callback tile last called, called again only after the player leaves it
 		Vector2i _lastCallbackTile = Vector2i(INT32_MIN, INT32_MIN);
+		// Trigger zone or toggle area tile last fired, fired again only after the player leaves it
+		Vector2i _lastTriggerZoneTile;
 
 		std::int32_t _playerIndex = 0;
 		std::int32_t _lives = 0, _score = 0;
 		std::int32_t _gemsTotal[4] = {};
 		// Packed fur color (one section per byte) and the palette offset in the shared palette texture (-1 = none)
 		std::uint32_t _furColor;
+		// The delay of the fire a script set to the tick (`jjPLAYER::fastfire`), valid while the fast fires stay _exactFireCount
+		std::int32_t _exactFireTicks;
+		std::int32_t _exactFireCount;
 		std::int32_t _paletteOffset = -1;
 		std::int32_t _inShallowWater = -1;
 		// Double jumps taken in this airtime
@@ -1216,12 +1280,27 @@ namespace Jazz2::Actors
 		float _jumpStrength;
 		// ID + 1 of the warp event the player goes through, 0 for none or a warp without an ID
 		std::int32_t _warpingTo;
+		// Where the warp in progress leads and how, a saved game plays it again from there (see PersistTransientState())
+		Vector2f _warpTargetPos;
+		WarpFlags _warpTargetFlags;
 		// The spring that launched the player last, only compared, never used
 		const ActorBase* _lastSpring;
 		// Pushing an object that isn't solid (a rolling rock), counted down in frames
 		float _pushObjectHoldTime;
 		// Ticks since the last push contact, the push pose starts over after more than 2
 		float _pushGapTicks;
+		// Frames the grounded crouch has lasted before this frame, a special move needs more than 4 ticks of it
+		float _crouchTime;
+		// Frames left of an uppercut's or sidekick's start in which the keys still turn and fire
+		float _specialMoveInputLeft;
+		// Counts the warps taken, picks among several targets of the same warp in turn
+		std::uint32_t _warpTurn;
+		// Speed the last spring launched by and the count of launches, the next tick of the scripts sees it uncapped
+		Vector2f _springLaunchSpeed;
+		std::uint32_t _springLaunchCount;
+		// Frames a sucker tube with a wait still holds the player, and the tile that holds or last launched it
+		float _tubeWaitLeft;
+		Vector2i _tubeWaitTile;
 		float _controllableTimeout = 0.0f;
 		// Outside RevUpState because it carries over between wind-ups
 		float _revUpSparkCooldown = 0.0f;
@@ -1238,14 +1317,16 @@ namespace Jazz2::Actors
 		float _springHoldLeft = 0.0f;
 		// Remaining script ball (`jjPLAYER::ballTime`), carried uncapped like a pole launch
 		float _ballCarryLeft = 0.0f;
+		// Remaining carry after a script ended noclip mode (`jjPLAYER::noclipMode`), as `_ballCarryLeft` but not ended by `ballTime`
+		float _noclipCarryLeft = 0.0f;
 		// Remaining landed copter counter, see `_copterCarried`
 		float _copterLandGraceLeft = 0.0f;
 		// Frames Jump has been up
 		float _jumpUpTime = 1000.0f;
 		// Copter flight time in this airtime
 		float _copterAirTime = 0.0f;
-		// Copter deaf window, re-armed on every airborne tick Jump is down; not `_jumpTime`, which also gates the double jump
-		float _copterDeafLeft = 0.0f;
+		// Ticks Jump has been up as the original counts them for the copter, see LegacyCopterHeldJumpTicks
+		float _copterJumpTicks;
 		// Ticks until Lori's kick repeats, 0 when none is pending
 		float _loriKickRepeatLeft = 0.0f;
 		float _checkpointLight = 1.0f;
@@ -1354,8 +1435,6 @@ namespace Jazz2::Actors
 		bool _copterCarried : 1;
 		// Ascent launched by a jump (not a spring, pole, bounce or RF blast), only these react to a fresh press
 		bool _riseOwnedByJump : 1;
-		// This press fell outside the copter's deaf window, taken before the window is re-armed
-		bool _copterPressAllowed : 1;
 		// Lori's kick already spent its one allowed shot
 		bool _loriKickShotUsed : 1;
 		// Standing on top of another player; guards cancelling the carry so a real solid object is untouched
@@ -1396,12 +1475,9 @@ namespace Jazz2::Actors
 		 * Sampled at the end of the frame and read by the next frame's move.
 		 */
 		bool _inFloatUpArea : 1;
-		/**
-		 * @brief Whether the crouch was already up when this frame began
-		 *
-		 * Pressing Down and Jump together gives an ordinary jump, as in the original.
-		 */
-		bool _crouchHeldBefore : 1;
+		// Whether the player is in an area that flips the gravity while inside, this frame and the last
+		bool _inGravityFlipArea : 1;
+		bool _inGravityFlipAreaPrev : 1;
 		bool _weaponAllowed : 1;
 		// Bird is perched, and stands on the taller perch box (refused under a low ceiling)
 		bool _birdPerched : 1;
@@ -1487,6 +1563,8 @@ namespace Jazz2::Actors
 		virtual bool FireCurrentWeapon(WeaponType weaponType);
 		/** @brief Returns the interval of a held fire in frames with the given number of fast fire pickups */
 		static float GetFireIntervalFrames(std::int32_t fastFire);
+		/** @brief Returns the interval of a held fire of the player in frames, by its fast fires or the delay a script set */
+		float GetFastFireIntervalFrames() const;
 		/** @brief Emits weapon flare after firing */
 		virtual void EmitWeaponFlare();
 		/** @brief Sets current weapon */
@@ -1588,12 +1666,24 @@ namespace Jazz2::Actors
 		 */
 		static constexpr float VineDropCooldown = 6.0f;
 		/**
-		 * @brief How long the copter is deaf for after the jump key was last down (original 11 to 14 ticks)
+		 * @brief Fewest ticks since the last press of Jump a press starts the copter after
 		 *
-		 * Re-armed on every airborne tick the key is down, so a tap train holds the copter off for the whole
-		 * airtime. Separate from @cpp _jumpTime @ce, the double jump doesn't wait for it.
+		 * The original counts the ticks Jump is up since it was last down, so a quick tap train never starts it. Above
+		 * 4.67 ticks, so four ticks up seen as four 60 FPS frames are still refused.
 		 */
-		static constexpr float LegacyJumpCooldown = 12.5f / LegacyFrameRateScale;
+		static constexpr float LegacyAirJumpMinUpTicks = 4.75f;
+		/**
+		 * @brief Most ticks since the last press of Jump a press still starts the copter after
+		 *
+		 * The original accepts 29 and refuses 30. Below 29.17, so thirty ticks seen as 25 frames at 60 FPS are refused.
+		 */
+		static constexpr float LegacyAirJumpMaxUpTicks = 29.0f;
+		/**
+		 * @brief Where the count of @ref LegacyAirJumpMinUpTicks starts while the copter is up
+		 *
+		 * So it can be kept going only by a press within 14 ticks of letting go, as in the original.
+		 */
+		static constexpr float LegacyCopterHeldJumpTicks = 15.0f;
 
 		/**
 		 * @brief How long the rev-up's end animation holds the pose (original 6 ticks)
@@ -1654,6 +1744,8 @@ namespace Jazz2::Actors
 		static constexpr float LegacyHookIdleCycle = 70.0f / LegacyFrameRateScale;
 		/** @brief How long the player stands still before a bored idle animation plays (original 140 ticks) */
 		static constexpr float LegacyIdleBoredTime = 140.0f / LegacyFrameRateScale;
+		/** @brief Jazz waits 210 ticks for the first one, then the usual 140 ticks between them */
+		static constexpr float LegacyJazzIdleBoredTime = 210.0f / LegacyFrameRateScale;
 		/**
 		 * @brief Downward speed a vine drop starts at (original 4 px/tick)
 		 *
@@ -1666,8 +1758,6 @@ namespace Jazz2::Actors
 		 * A one-off distance, so not scaled to the frame rate. Needed to reach vines stacked four tiles apart.
 		 */
 		static constexpr float LegacyVineJumpLift = 12.0f;
-		/** @brief Fastest descent the copter can still be started from, the original accepts 2.375 and refuses 2.5 */
-		static constexpr float LegacyCopterEngageMaxSpeed = 2.4375f * LegacyFrameRateScale;
 		/** @brief Slowest descent the copter can be started from, the original refuses 0 at the apex and its next step is 0.125 */
 		static constexpr float LegacyCopterEngageMinSpeed = 0.0625f * LegacyFrameRateScale;
 		/**
@@ -1708,8 +1798,13 @@ namespace Jazz2::Actors
 		static constexpr float LegacyAirboardDive = 0.625f * LegacyFrameRateScaleSqr;
 		/** @brief Extra acceleration Run adds to the airboard's vertical keys (original 0.25 px/tick^2) */
 		static constexpr float LegacyAirboardRunBonus = 0.25f * LegacyFrameRateScaleSqr;
-		/** @brief Ticks of pressing on a wall or object before the non-Reforged push pose shows (original 16 ticks) */
-		static constexpr float LegacyPushPoseTicks = 16.0f;
+		/**
+		 * @brief Ticks of pressing on a wall before the non-Reforged push pose shows
+		 *
+		 * Measured in the original: 8 ticks of standing against a wall, while an object that moves is pushed in the
+		 * push pose from the first tick.
+		 */
+		static constexpr float LegacyPushPoseTicks = 8.5f;
 		/** @brief Ticks Up or Down must be held before the non-Reforged camera starts to pan */
 		static constexpr float LegacyLookDelayTicks = 30.0f;
 		/** @brief Farthest the non-Reforged camera pans when looking up or down, in pixels */
@@ -1865,6 +1960,12 @@ namespace Jazz2::Actors
 		void StopWeaponSfx();
 		// Whether the non-Reforged dash is up - Run held, or still inside its grace
 		bool IsDashActive() const;
+		// Where floor events (belts, slide) are read
+		Vector2f GetFloorEventProbe() const;
+		// Sums an area event over the four tiles the original reads, by its parameter pair at `paramIndex` or just counted
+		std::int32_t GetLegacyAreaTileSum(Vector2f pos, EventType eventType, std::int32_t paramIndex) const;
+		// Moves sideways as far as a wall lets it
+		void MoveUpToWall(float x);
 		// Strength of the `MODIFIER_SLIDE` tile below the grounded player, or -1
 		std::int32_t GetSlideStrength() const;
 		// Signed strength of the accelerating belt below the player (negative pulls left), 0 for none

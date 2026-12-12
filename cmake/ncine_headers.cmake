@@ -53,6 +53,7 @@ set(HEADERS
 	${NCINE_SOURCE_DIR}/Shared/IO/Compression/ZstdStream.h
 	${NCINE_SOURCE_DIR}/Shared/Threading/Event.h
 	${NCINE_SOURCE_DIR}/Shared/Threading/Spinlock.h
+	${NCINE_SOURCE_DIR}/Shared/Threading/Thread.h
 	${NCINE_SOURCE_DIR}/Shared/Threading/Implementation/WaitOnAddress.h
 )
 
@@ -178,7 +179,6 @@ list(APPEND HEADERS
 	${NCINE_SOURCE_DIR}/nCine/Threading/IThreadCommand.h
 	${NCINE_SOURCE_DIR}/nCine/Threading/IThreadPool.h
 	${NCINE_SOURCE_DIR}/nCine/Threading/LockedPtr.h
-	${NCINE_SOURCE_DIR}/nCine/Threading/Thread.h
 	${NCINE_SOURCE_DIR}/nCine/Threading/ThreadSync.h
 	# Runtime part of ShaderCompiler, shared with the offline tool
 	${NCINE_SOURCE_DIR}/Utilities/ShaderCompiler/ConstFold.h
@@ -453,6 +453,7 @@ list(APPEND HEADERS
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/RFShot.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/SeekerShot.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldFireShot.h
+	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldLaserShot.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldLightningShot.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShieldWaterShot.h
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Weapons/ShotBase.h
@@ -481,6 +482,9 @@ list(APPEND HEADERS
 	${NCINE_SOURCE_DIR}/Jazz2/Input/RgbLights.h
 	${NCINE_SOURCE_DIR}/Jazz2/Input/RumbleDescription.h
 	${NCINE_SOURCE_DIR}/Jazz2/Input/RumbleProcessor.h
+	${NCINE_SOURCE_DIR}/Jazz2/Effects/EffectEvent.h
+	${NCINE_SOURCE_DIR}/Jazz2/Effects/EffectLooks.h
+	${NCINE_SOURCE_DIR}/Jazz2/Effects/EffectSystem.h
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/BlurRenderPass.h
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/CombineRenderer.h
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/LightingRenderer.h

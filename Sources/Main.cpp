@@ -32,7 +32,7 @@
 #include "nCine/Graphics/BinaryShaderCache.h"
 #include "nCine/Graphics/RenderResources.h"
 #include "nCine/Input/IInputEventHandler.h"
-#include "nCine/Threading/Thread.h"
+#include <Threading/Thread.h>
 
 #include "Jazz2/IRootController.h"
 #include "Jazz2/ContentResolver.h"
@@ -118,9 +118,16 @@ using namespace Jazz2::Multiplayer;
 #define NCINE_PROTOCOL_VERSION_MAX_s DEATH_PASTE(NCINE_PROTOCOL_VERSION_MAX, _s)
 
 using namespace Death::IO::Compression;
+using namespace Death::Threading;
 using namespace nCine;
 using namespace Jazz2;
 using namespace Jazz2::UI;
+
+#if defined(DEATH_TARGET_DOS)
+// Marks the executable as the MS-DOS build of the game, whatever it's called, for AssetPacker to find it in a ZIP archive
+// it's given to put the converted content into (see DosArchive of the tool, which knows the text up to the version)
+extern "C" __attribute__((used)) const char Jazz2DosBuildMarker[] = "Jazz2 Resurrection for MS-DOS, version " NCINE_VERSION;
+#endif
 
 namespace
 {
@@ -219,6 +226,10 @@ public:
 		return (permille < 0 ? -1.0f : permille * 0.001f);
 	}
 
+	SceneViewInfo GetLastSceneView() const override {
+		return _lastSceneView;
+	}
+
 #if defined(NCINE_HAS_WRITABLE_CACHE)
 	void RefreshCacheLevels(bool recreateAll, Compatibility::ConversionProgress progress) override;
 #else
@@ -236,6 +247,8 @@ private:
 	std::atomic<std::int32_t> _initializationProgress{-1};
 	std::int32_t _backInvokedTimeLeft = 0;
 	std::shared_ptr<IStateHandler> _currentHandler;
+	// How the previous state handler showed the world, see RememberSceneView()
+	SceneViewInfo _lastSceneView = {};
 	SmallVector<Pair<std::weak_ptr<void>, Function<void()>>> _pendingCallbacks;
 #if defined(WITH_THREADS)
 	std::mutex _pendingCallbacksLock;
@@ -261,6 +274,7 @@ private:
 	void OnAfterInitialize();
 	void SetStateHandler(std::shared_ptr<IStateHandler>&& handler);
 	void ReleasePreviousHandler();
+	void RememberSceneView();
 #if defined(WITH_MULTIPLAYER)
 	void RefreshNetworkLevelHandler();
 	std::shared_ptr<MpLevelHandler> AcquireNetworkLevelHandler();
@@ -473,11 +487,17 @@ void GameEventHandler::OnPreInitialize(AppConfiguration& config)
 				LOGI("Frame limit set to {} FPS", PreferencesCache::MaxFps);
 			}
 		}
-#if !defined(DEATH_TARGET_SWITCH) && !defined(DEATH_TARGET_PSP) && !defined(DEATH_TARGET_VITA) && !defined(DEATH_TARGET_WII) && !defined(DEATH_TARGET_WIIU) && !defined(DEATH_TARGET_GAMECUBE) && !defined(DEATH_TARGET_3DS) && !defined(DEATH_TARGET_DREAMCAST) && !defined(DEATH_TARGET_N64) && !defined(DEATH_TARGET_AMIGAOS)
+#if !defined(DEATH_TARGET_SWITCH) && !defined(DEATH_TARGET_PSP) && !defined(DEATH_TARGET_VITA) && !defined(DEATH_TARGET_WII) && !defined(DEATH_TARGET_WIIU) && !defined(DEATH_TARGET_GAMECUBE) && !defined(DEATH_TARGET_3DS) && !defined(DEATH_TARGET_DREAMCAST) && !defined(DEATH_TARGET_N64) && !defined(DEATH_TARGET_AMIGAOS) && !defined(DEATH_TARGET_DOS)
 		// Fixed-panel consoles keep the native output resolution (the device pins it); the level viewport
-		// aspect-fits the logical view into it, so no explicit override is wanted there (the Amiga backend
-		// also picks its own screen mode, from the performance preset)
+		// aspect-fits the logical view into it, so no explicit override is wanted there (the Amiga and MS-DOS
+		// backends also pick their own screen mode, from the performance preset)
 		config.Resolution.Set(LevelHandler::DefaultWidth, LevelHandler::DefaultHeight);
+#elif defined(DEATH_TARGET_DOS)
+		// The screen mode picked in the options, the device takes one by the preset otherwise
+		Vector2i screenResolution = PreferencesCache::GetScreenResolutionSize(PreferencesCache::ScreenResolutionOverride);
+		if (screenResolution.X > 0 && screenResolution.Y > 0) {
+			config.Resolution = screenResolution;
+		}
 #elif defined(DEATH_TARGET_WIIU)
 		// The resolution is left unset, so the window fills SDL's TV display, which wiiu-sdl2 sizes after the
 		// console's TV setting (854x480, 1280x720 or 1920x1080). The frame then reaches the TV without scaling,
@@ -560,7 +580,7 @@ void GameEventHandler::OnInitialize()
 #	endif
 	RunDedicatedServer(configPath);
 #else
-#	if defined(DEATH_TARGET_APPLE) || defined(DEATH_TARGET_UNIX) || defined(DEATH_TARGET_AMIGAOS) || (defined(DEATH_TARGET_WINDOWS) && !defined(DEATH_TARGET_WINDOWS_RT))
+#	if defined(DEATH_TARGET_APPLE) || defined(DEATH_TARGET_UNIX) || defined(DEATH_TARGET_AMIGAOS) || defined(DEATH_TARGET_DOS) || (defined(DEATH_TARGET_WINDOWS) && !defined(DEATH_TARGET_WINDOWS_RT))
 	const AppConfiguration& config = theApplication().GetAppConfiguration();
 #		if defined(WITH_EDITOR)
 	// Checked first, because a level file given to it would otherwise be played
@@ -647,7 +667,7 @@ void GameEventHandler::OnInitialize()
 				return;
 			}
 		}
-#			if (!defined(DEATH_TARGET_WINDOWS) || defined(DEATH_DEBUG)) && !defined(DEATH_TARGET_EMSCRIPTEN)
+#			if (!defined(DEATH_TARGET_WINDOWS) || defined(DEATH_DEBUG)) && defined(WITH_THREADS) && !defined(DEATH_TARGET_EMSCRIPTEN)
 		else if (arg == "/server"_s || arg == "--server"_s) {
 			StringView configPath;
 			if (i + 1 < config.GetArgc()) {
@@ -702,6 +722,14 @@ void GameEventHandler::OnInitialize()
 
 void GameEventHandler::OnBeginFrame()
 {
+#if defined(WITH_POLLED_NETWORKING)
+	// No network thread, packets received since the last frame are dispatched here
+	if (_networkManager != nullptr) {
+		_networkManager->Poll();
+	}
+	ServerDiscovery::PollAll();
+#endif
+
 	{
 		// Every access to the queue has to be under the lock, including the emptiness check and the final removal:
 		// `InvokeAsync()` is called from the network thread on every received packet, so an unsynchronized read or
@@ -768,6 +796,12 @@ void GameEventHandler::OnPostUpdate()
 	}
 
 	_currentHandler->OnEndFrame();
+
+#if defined(WITH_POLLED_NETWORKING)
+	if (_networkManager != nullptr) {
+		_networkManager->Flush();
+	}
+#endif
 
 	if (_backInvokedTimeLeft > 0) {
 		_backInvokedTimeLeft--;
@@ -1938,6 +1972,7 @@ void GameEventHandler::OnPacketReceived(const Peer& peer, std::uint8_t channelId
 					bool elimination = (flags & 0x04) != 0;
 					bool enableSpectate = (flags & 0x08) != 0;
 					bool playerStacking = (flags & 0x10) != 0;
+					bool allowExtendedView = (flags & 0x20) != 0;
 
 					LevelInitialization levelInit(levelName, GameDifficulty::Normal, isReforged);
 					levelInit.IsLocalSession = false;
@@ -1952,6 +1987,8 @@ void GameEventHandler::OnPacketReceived(const Peer& peer, std::uint8_t channelId
 					serverConfig.AllowedPlayerTypes = allowedPlayerTypes;
 					serverConfig.PlayerStacking = playerStacking;
 					serverConfig.PlayerStackingSet = true;
+					serverConfig.AllowExtendedView = allowExtendedView;
+					serverConfig.AllowExtendedViewSet = true;
 					serverConfig.InitialPlayerHealth = initialPlayerHealth;
 					serverConfig.MaxGameTimeSecs = maxGameTimeSecs;
 					serverConfig.TotalKills = totalKills;
@@ -2146,6 +2183,7 @@ void GameEventHandler::ReleasePreviousHandler()
 	}
 
 	Viewport::GetChain().clear();
+	RememberSceneView();
 	_currentHandler = nullptr;
 #if defined(WITH_MULTIPLAYER)
 	RefreshNetworkLevelHandler();
@@ -2156,8 +2194,18 @@ void GameEventHandler::ReleasePreviousHandler()
 	resolver.EndLoading();
 }
 
+void GameEventHandler::RememberSceneView()
+{
+	// The next level eases its view from it, see IRootController::GetLastSceneView()
+	_lastSceneView.Height = _currentHandler->GetSceneViewSize().Y;
+	_lastSceneView.Bound = _currentHandler->GetSceneViewBound();
+}
+
 void GameEventHandler::SetStateHandler(std::shared_ptr<IStateHandler>&& handler)
 {
+	if (_currentHandler != nullptr) {
+		RememberSceneView();
+	}
 	_currentHandler = Death::move(handler);
 
 	Viewport::GetChain().clear();
@@ -2669,6 +2717,7 @@ void GameEventHandler::SaveEpisodeContinue(const LevelInitialization& levelInit)
 
 		episodeContinue->State.DifficultyAndPlayerType = ((std::int32_t)levelInit.Difficulty & 0x0f) | (((std::int32_t)firstPlayer->Type & 0x0f) << 4);
 		episodeContinue->State.Lives = firstPlayer->Lives;
+		episodeContinue->State.FireTicks = firstPlayer->FireTicks;
 		episodeContinue->State.Score = firstPlayer->Score;
 		episodeContinue->State.ElapsedMilliseconds = levelInit.ElapsedMilliseconds;
 		std::memcpy(episodeContinue->State.Gems, firstPlayer->Gems, sizeof(firstPlayer->Gems));

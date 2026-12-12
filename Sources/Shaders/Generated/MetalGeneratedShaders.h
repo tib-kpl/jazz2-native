@@ -61,6 +61,11 @@ struct FsIn
 	float2 vTexSizeInv [[user(locn1)]];
 };
 
+float3 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv).xyz;
+}
+
 float3 cubicHermite(float3 A, float3 B, float3 C, float3 D, float t)
 {
 	float t2 = t * t;
@@ -78,27 +83,125 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 	float2 frac = fract(_in.vPixelCoords);
 	float2 pixel = floor(_in.vPixelCoords) * _in.vTexSizeInv - float2(_in.vTexSizeInv * 0.5);
 	float2 vTexSizeInv2 = 2.0 * _in.vTexSizeInv;
-	float3 C00 = uTexture.sample(uTexture_smplr, pixel + float2(-_in.vTexSizeInv.x, -_in.vTexSizeInv.y)).xyz;
-	float3 C10 = uTexture.sample(uTexture_smplr, pixel + float2(0.0, -_in.vTexSizeInv.y)).xyz;
-	float3 C20 = uTexture.sample(uTexture_smplr, pixel + float2(_in.vTexSizeInv.x, -_in.vTexSizeInv.y)).xyz;
-	float3 C30 = uTexture.sample(uTexture_smplr, pixel + float2(vTexSizeInv2.x, -_in.vTexSizeInv.y)).xyz;
-	float3 C01 = uTexture.sample(uTexture_smplr, pixel + float2(-_in.vTexSizeInv.x, 0.0)).xyz;
-	float3 C11 = uTexture.sample(uTexture_smplr, pixel + float2(0.0, 0.0)).xyz;
-	float3 C21 = uTexture.sample(uTexture_smplr, pixel + float2(_in.vTexSizeInv.x, 0.0)).xyz;
-	float3 C31 = uTexture.sample(uTexture_smplr, pixel + float2(vTexSizeInv2.x, 0.0)).xyz;
-	float3 C02 = uTexture.sample(uTexture_smplr, pixel + float2(-_in.vTexSizeInv.x, _in.vTexSizeInv.y)).xyz;
-	float3 C12 = uTexture.sample(uTexture_smplr, pixel + float2(0.0, _in.vTexSizeInv.y)).xyz;
-	float3 C22 = uTexture.sample(uTexture_smplr, pixel + float2(_in.vTexSizeInv.x, _in.vTexSizeInv.y)).xyz;
-	float3 C32 = uTexture.sample(uTexture_smplr, pixel + float2(vTexSizeInv2.x, _in.vTexSizeInv.y)).xyz;
-	float3 C03 = uTexture.sample(uTexture_smplr, pixel + float2(-_in.vTexSizeInv.x, vTexSizeInv2.y)).xyz;
-	float3 C13 = uTexture.sample(uTexture_smplr, pixel + float2(0.0, vTexSizeInv2.y)).xyz;
-	float3 C23 = uTexture.sample(uTexture_smplr, pixel + float2(_in.vTexSizeInv.x, vTexSizeInv2.y)).xyz;
-	float3 C33 = uTexture.sample(uTexture_smplr, pixel + float2(vTexSizeInv2.x, vTexSizeInv2.y)).xyz;
+	float3 C00 = Fetch(pixel + float2(-_in.vTexSizeInv.x, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C10 = Fetch(pixel + float2(0.0, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C20 = Fetch(pixel + float2(_in.vTexSizeInv.x, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C30 = Fetch(pixel + float2(vTexSizeInv2.x, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C01 = Fetch(pixel + float2(-_in.vTexSizeInv.x, 0.0), uTexture, uTexture_smplr);
+	float3 C11 = Fetch(pixel + float2(0.0, 0.0), uTexture, uTexture_smplr);
+	float3 C21 = Fetch(pixel + float2(_in.vTexSizeInv.x, 0.0), uTexture, uTexture_smplr);
+	float3 C31 = Fetch(pixel + float2(vTexSizeInv2.x, 0.0), uTexture, uTexture_smplr);
+	float3 C02 = Fetch(pixel + float2(-_in.vTexSizeInv.x, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C12 = Fetch(pixel + float2(0.0, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C22 = Fetch(pixel + float2(_in.vTexSizeInv.x, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C32 = Fetch(pixel + float2(vTexSizeInv2.x, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float3 C03 = Fetch(pixel + float2(-_in.vTexSizeInv.x, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float3 C13 = Fetch(pixel + float2(0.0, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float3 C23 = Fetch(pixel + float2(_in.vTexSizeInv.x, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float3 C33 = Fetch(pixel + float2(vTexSizeInv2.x, vTexSizeInv2.y), uTexture, uTexture_smplr);
 	float3 CP0X = cubicHermite(C00, C10, C20, C30, frac.x);
 	float3 CP1X = cubicHermite(C01, C11, C21, C31, frac.x);
 	float3 CP2X = cubicHermite(C02, C12, C22, C32, frac.x);
 	float3 CP3X = cubicHermite(C03, C13, C23, C33, frac.x);
-	COLOR = float4(cubicHermite(CP0X, CP1X, CP2X, CP3X, frac.y), 1.0);
+	float3 result = cubicHermite(CP0X, CP1X, CP2X, CP3X, frac.y);
+	COLOR = float4(result, 1.0);
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char Antialiasing_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float2 vTexSizeInv [[user(locn1)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	_out.vPixelCoords = aPosition * _bInstanceBlock.texRect.xy + 0.5;
+	_out.vTexSizeInv = 1.0 / _bInstanceBlock.texRect.xy;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char Antialiasing_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float2 vTexSizeInv [[user(locn1)]];
+};
+
+float4 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv);
+}
+
+float4 cubicHermite(float4 A, float4 B, float4 C, float4 D, float t)
+{
+	float t2 = t * t;
+	float t3 = t * t * t;
+	float4 a = -A / 2.0 + 3.0 * B / 2.0 - 3.0 * C / 2.0 + D / 2.0;
+	float4 b = A - 5.0 * B / 2.0 + 2.0 * C - D / 2.0;
+	float4 c = -A / 2.0 + C / 2.0;
+	float4 d = B;
+	return a * t3 + b * t2 + c * t + d;
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	float2 frac = fract(_in.vPixelCoords);
+	float2 pixel = floor(_in.vPixelCoords) * _in.vTexSizeInv - float2(_in.vTexSizeInv * 0.5);
+	float2 vTexSizeInv2 = 2.0 * _in.vTexSizeInv;
+	float4 C00 = Fetch(pixel + float2(-_in.vTexSizeInv.x, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C10 = Fetch(pixel + float2(0.0, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C20 = Fetch(pixel + float2(_in.vTexSizeInv.x, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C30 = Fetch(pixel + float2(vTexSizeInv2.x, -_in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C01 = Fetch(pixel + float2(-_in.vTexSizeInv.x, 0.0), uTexture, uTexture_smplr);
+	float4 C11 = Fetch(pixel + float2(0.0, 0.0), uTexture, uTexture_smplr);
+	float4 C21 = Fetch(pixel + float2(_in.vTexSizeInv.x, 0.0), uTexture, uTexture_smplr);
+	float4 C31 = Fetch(pixel + float2(vTexSizeInv2.x, 0.0), uTexture, uTexture_smplr);
+	float4 C02 = Fetch(pixel + float2(-_in.vTexSizeInv.x, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C12 = Fetch(pixel + float2(0.0, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C22 = Fetch(pixel + float2(_in.vTexSizeInv.x, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C32 = Fetch(pixel + float2(vTexSizeInv2.x, _in.vTexSizeInv.y), uTexture, uTexture_smplr);
+	float4 C03 = Fetch(pixel + float2(-_in.vTexSizeInv.x, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float4 C13 = Fetch(pixel + float2(0.0, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float4 C23 = Fetch(pixel + float2(_in.vTexSizeInv.x, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float4 C33 = Fetch(pixel + float2(vTexSizeInv2.x, vTexSizeInv2.y), uTexture, uTexture_smplr);
+	float4 CP0X = cubicHermite(C00, C10, C20, C30, frac.x);
+	float4 CP1X = cubicHermite(C01, C11, C21, C31, frac.x);
+	float4 CP2X = cubicHermite(C02, C12, C22, C32, frac.x);
+	float4 CP3X = cubicHermite(C03, C13, C23, C33, frac.x);
+	float4 result = cubicHermite(CP0X, CP1X, CP2X, CP3X, frac.y);
+	COLOR = clamp(result, float4(0.0), float4(1.0));
 	return COLOR;
 }
 )__SHDR__";
@@ -159,27 +262,38 @@ struct FsIn
 	float4 gl_FragCoord [[position]];
 };
 
-float bayer2(float2 pixel)
+float ditherMatrix(float row, float column)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	float rowBit0 = (row - (2.0) * floor((row) / (2.0)));
+	float rowBit1 = (floor(row * 0.5) - (2.0) * floor((floor(row * 0.5)) / (2.0)));
+	float4 upper = mix(mix(float4(176.0, 226.0, 192.0, 243.0), float4(55.0, 106.0, 72.0, 123.0), rowBit0), mix(float4(209.0, 192.0, 226.0, 193.0), float4(89.0, 72.0, 106.0, 89.0), rowBit0), rowBit1);
+	float4 lower = mix(mix(float4(176.0, 227.0, 176.0, 227.0), float4(72.0, 106.0, 55.0, 106.0), rowBit0), mix(float4(210.0, 193.0, 210.0, 192.0), float4(105.0, 89.0, 89.0, 72.0), rowBit0), rowBit1);
+	float4 pairs = mix(upper, lower, step(4.0, row));
+	float pair = dot(pairs, step(abs(float4(floor(column * 0.5)) - float4(0.0, 1.0, 2.0, 3.0)), float4(0.5)));
+	float odd = floor(pair / 16.0);
+	return (column - (2.0) * floor((column) / (2.0))) > 0.5 ? odd : pair - odd * 16.0;
 }
 
-float bayer4(float2 pixel)
+float3 ditherOffsets(float2 pixel)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
+	pixel = floor(pixel);
+	float shiftedRow = (pixel.y + 5.0 - (8.0) * floor((pixel.y + 5.0) / (8.0)));
+	float red = (ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0) / (16.0)));
+	float green = floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0) / (16.0))) * 0.5);
+	float blue = (ditherMatrix(pixel.y, pixel.x) + 3.0 - (16.0) * floor((ditherMatrix(pixel.y, pixel.x) + 3.0) / (16.0)));
+	return float3(red / 16.0, green / 8.0, blue / 16.0);
 }
 
 float3 reduceColors(float3 rgb, float2 pixel)
 {
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return floor(rgb * float3(31.0, 63.0, 31.0) + ditherOffsets(pixel)) / float3(31.0, 63.0, 31.0);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTextureBehind [[texture(0)]], sampler uTextureBehind_smplr [[sampler(0)]])
 {
 	float4 COLOR = float4(0);
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	behind = reduceColors(behind, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	behind = reduceColors(behind, (_in.gl_FragCoord.xy - (8.0) * floor((_in.gl_FragCoord.xy) / (8.0))));
 	COLOR = float4(behind, 1.0);
 	return COLOR;
 }
@@ -842,20 +956,31 @@ float waterWave(float4 phases)
 	return dot(sinCycles(phases), float4(0.0016, 0.0032, 0.004, 0.0004));
 }
 
-float bayer2(float2 pixel)
+float ditherMatrix(float row, float column)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	float rowBit0 = (row - (2.0) * floor((row) / (2.0)));
+	float rowBit1 = (floor(row * 0.5) - (2.0) * floor((floor(row * 0.5)) / (2.0)));
+	float4 upper = mix(mix(float4(176.0, 226.0, 192.0, 243.0), float4(55.0, 106.0, 72.0, 123.0), rowBit0), mix(float4(209.0, 192.0, 226.0, 193.0), float4(89.0, 72.0, 106.0, 89.0), rowBit0), rowBit1);
+	float4 lower = mix(mix(float4(176.0, 227.0, 176.0, 227.0), float4(72.0, 106.0, 55.0, 106.0), rowBit0), mix(float4(210.0, 193.0, 210.0, 192.0), float4(105.0, 89.0, 89.0, 72.0), rowBit0), rowBit1);
+	float4 pairs = mix(upper, lower, step(4.0, row));
+	float pair = dot(pairs, step(abs(float4(floor(column * 0.5)) - float4(0.0, 1.0, 2.0, 3.0)), float4(0.5)));
+	float odd = floor(pair / 16.0);
+	return (column - (2.0) * floor((column) / (2.0))) > 0.5 ? odd : pair - odd * 16.0;
 }
 
-float bayer4(float2 pixel)
+float3 ditherOffsets(float2 pixel)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
+	pixel = floor(pixel);
+	float shiftedRow = (pixel.y + 5.0 - (8.0) * floor((pixel.y + 5.0) / (8.0)));
+	float red = (ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0) / (16.0)));
+	float green = floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0) / (16.0))) * 0.5);
+	float blue = (ditherMatrix(pixel.y, pixel.x) + 3.0 - (16.0) * floor((ditherMatrix(pixel.y, pixel.x) + 3.0) / (16.0)));
+	return float3(red / 16.0, green / 8.0, blue / 16.0);
 }
 
 float3 reduceColors(float3 rgb, float2 pixel)
 {
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return floor(rgb * float3(31.0, 63.0, 31.0) + ditherOffsets(pixel)) / float3(31.0, 63.0, 31.0);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]], texture2d<float> uTextureLighting [[texture(1)]], sampler uTextureLighting_smplr [[sampler(1)]], texture2d<float> uTextureBlurHalf [[texture(2)]], sampler uTextureBlurHalf_smplr [[sampler(2)]], texture2d<float> uTextureBlurQuarter [[texture(3)]], sampler uTextureBlurQuarter_smplr [[sampler(3)]])
@@ -876,7 +1001,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	}
 	COLOR = mix(mix(main_ * (1.0 + 0.607 * light.y) + (0.2 * light.y + max(light.y - 0.7, 0.0)) * float4(1.0), blur, float4(clamp((1.0 - light.x) / sqrt(max(_globals.uAmbientColor.w, 0.35)), 0.0, 1.0))), _globals.uAmbientColor, float4(darknessStrength));
 	COLOR.w = 1.0;
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (8.0) * floor((_in.gl_FragCoord.xy) / (8.0))));
 	return COLOR;
 }
 )__SHDR__";
@@ -1270,20 +1395,31 @@ float3 waterScene(float2 uvLocal, float waveHeight, float rowSlope, float rowSiz
 	return main_ + float3(0.2 * isVeryNearTop);
 }
 
-float bayer2(float2 pixel)
+float ditherMatrix(float row, float column)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	float rowBit0 = (row - (2.0) * floor((row) / (2.0)));
+	float rowBit1 = (floor(row * 0.5) - (2.0) * floor((floor(row * 0.5)) / (2.0)));
+	float4 upper = mix(mix(float4(176.0, 226.0, 192.0, 243.0), float4(55.0, 106.0, 72.0, 123.0), rowBit0), mix(float4(209.0, 192.0, 226.0, 193.0), float4(89.0, 72.0, 106.0, 89.0), rowBit0), rowBit1);
+	float4 lower = mix(mix(float4(176.0, 227.0, 176.0, 227.0), float4(72.0, 106.0, 55.0, 106.0), rowBit0), mix(float4(210.0, 193.0, 210.0, 192.0), float4(105.0, 89.0, 89.0, 72.0), rowBit0), rowBit1);
+	float4 pairs = mix(upper, lower, step(4.0, row));
+	float pair = dot(pairs, step(abs(float4(floor(column * 0.5)) - float4(0.0, 1.0, 2.0, 3.0)), float4(0.5)));
+	float odd = floor(pair / 16.0);
+	return (column - (2.0) * floor((column) / (2.0))) > 0.5 ? odd : pair - odd * 16.0;
 }
 
-float bayer4(float2 pixel)
+float3 ditherOffsets(float2 pixel)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
+	pixel = floor(pixel);
+	float shiftedRow = (pixel.y + 5.0 - (8.0) * floor((pixel.y + 5.0) / (8.0)));
+	float red = (ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0) / (16.0)));
+	float green = floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0) / (16.0))) * 0.5);
+	float blue = (ditherMatrix(pixel.y, pixel.x) + 3.0 - (16.0) * floor((ditherMatrix(pixel.y, pixel.x) + 3.0) / (16.0)));
+	return float3(red / 16.0, green / 8.0, blue / 16.0);
 }
 
 float3 reduceColors(float3 rgb, float2 pixel)
 {
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return floor(rgb * float3(31.0, 63.0, 31.0) + ditherOffsets(pixel)) / float3(31.0, 63.0, 31.0);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]], texture2d<float> uTextureLighting [[texture(1)]], sampler uTextureLighting_smplr [[sampler(1)]], texture2d<float> uTextureBlurHalf [[texture(2)]], sampler uTextureBlurHalf_smplr [[sampler(2)]], texture2d<float> uTextureBlurQuarter [[texture(3)]], sampler uTextureBlurQuarter_smplr [[sampler(3)]], texture2d<float> uTextureNoise [[texture(4)]], sampler uTextureNoise_smplr [[sampler(4)]])
@@ -1303,7 +1439,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	float darknessStrength = min(1.0, 1.0 - light.x + (1.0 - isTexelBelow) * max(0.4 - _globals.uWaterLevel, 0.0));
 	COLOR = mix(mix(float4(main_, 1.0) * (1.0 + 0.607 * light.y) + (0.2 * light.y + max(light.y - 0.7, 0.0)) * float4(1.0), blur, float4(clamp((1.0 - light.x) * blurScale, 0.0, 1.0))), _globals.uAmbientColor, float4(darknessStrength));
 	COLOR.w = 1.0;
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (8.0) * floor((_in.gl_FragCoord.xy) / (8.0))));
 	return COLOR;
 }
 )__SHDR__";
@@ -1590,20 +1726,31 @@ float3 waterSceneLow(float2 uvLocal, float waveHeight, float rowSlope, float row
 	return mix(main_, waterColorAt(uvLocal.y, _globals), float3(isTexelBelow * 0.4)) + float3((isNearTop + 0.2 * isVeryNearTop) * isTexelBelow);
 }
 
-float bayer2(float2 pixel)
+float ditherMatrix(float row, float column)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	float rowBit0 = (row - (2.0) * floor((row) / (2.0)));
+	float rowBit1 = (floor(row * 0.5) - (2.0) * floor((floor(row * 0.5)) / (2.0)));
+	float4 upper = mix(mix(float4(176.0, 226.0, 192.0, 243.0), float4(55.0, 106.0, 72.0, 123.0), rowBit0), mix(float4(209.0, 192.0, 226.0, 193.0), float4(89.0, 72.0, 106.0, 89.0), rowBit0), rowBit1);
+	float4 lower = mix(mix(float4(176.0, 227.0, 176.0, 227.0), float4(72.0, 106.0, 55.0, 106.0), rowBit0), mix(float4(210.0, 193.0, 210.0, 192.0), float4(105.0, 89.0, 89.0, 72.0), rowBit0), rowBit1);
+	float4 pairs = mix(upper, lower, step(4.0, row));
+	float pair = dot(pairs, step(abs(float4(floor(column * 0.5)) - float4(0.0, 1.0, 2.0, 3.0)), float4(0.5)));
+	float odd = floor(pair / 16.0);
+	return (column - (2.0) * floor((column) / (2.0))) > 0.5 ? odd : pair - odd * 16.0;
 }
 
-float bayer4(float2 pixel)
+float3 ditherOffsets(float2 pixel)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
+	pixel = floor(pixel);
+	float shiftedRow = (pixel.y + 5.0 - (8.0) * floor((pixel.y + 5.0) / (8.0)));
+	float red = (ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0) / (16.0)));
+	float green = floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0) / (16.0))) * 0.5);
+	float blue = (ditherMatrix(pixel.y, pixel.x) + 3.0 - (16.0) * floor((ditherMatrix(pixel.y, pixel.x) + 3.0) / (16.0)));
+	return float3(red / 16.0, green / 8.0, blue / 16.0);
 }
 
 float3 reduceColors(float3 rgb, float2 pixel)
 {
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return floor(rgb * float3(31.0, 63.0, 31.0) + ditherOffsets(pixel)) / float3(31.0, 63.0, 31.0);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]], texture2d<float> uTextureLighting [[texture(1)]], sampler uTextureLighting_smplr [[sampler(1)]], texture2d<float> uTextureBlurHalf [[texture(2)]], sampler uTextureBlurHalf_smplr [[sampler(2)]], texture2d<float> uTextureBlurQuarter [[texture(3)]], sampler uTextureBlurQuarter_smplr [[sampler(3)]])
@@ -1622,7 +1769,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	float darknessStrength = min(1.0, 1.0 - light.x + (1.0 - isTexelBelow) * max(0.4 - _globals.uWaterLevel, 0.0));
 	COLOR = mix(mix(float4(main_, 1.0) * (1.0 + 0.607 * light.y) + (0.2 * light.y + max(light.y - 0.7, 0.0)) * float4(1.0), blur, float4(clamp((1.0 - light.x) / sqrt(max(_globals.uAmbientColor.w, 0.35)), 0.0, 1.0))), _globals.uAmbientColor, float4(darknessStrength));
 	COLOR.w = 1.0;
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (8.0) * floor((_in.gl_FragCoord.xy) / (8.0))));
 	return COLOR;
 }
 )__SHDR__";
@@ -2267,6 +2414,148 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	color += uTexture.sample(uTexture_smplr, _in.vTexCoords + float2(_globals.uPixelOffset.x, 0.0));
 	color += uTexture.sample(uTexture_smplr, _in.vTexCoords + _globals.uPixelOffset);
 	COLOR = float4(0.25) * color;
+	return COLOR;
+}
+)__SHDR__";
+
+}
+
+namespace Jazz2::ShadersGen
+{
+	inline constexpr char EffectsMesh_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsIn
+{
+	float2 aPosition [[attribute(0)]];
+	float2 aTexCoords [[attribute(1)]];
+	float4 aColor [[attribute(2)]];
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vShape [[user(locn0)]];
+	float4 vColor [[user(locn1)]];
+};
+
+vertex VsOut VSMain(VsIn _vin [[stage_in]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * float4(_vin.aPosition.x, _vin.aPosition.y, 0.0, 1.0);
+	_out.vShape = _vin.aTexCoords;
+	_out.vColor = _vin.aColor;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char EffectsMesh_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vShape [[user(locn0)]];
+	float4 vColor [[user(locn1)]];
+};
+
+fragment float4 FSMain(FsIn _in [[stage_in]])
+{
+	float4 COLOR = float4(0);
+	float falloff = clamp(1.0 - dot(_in.vShape, _in.vShape), 0.0, 1.0);
+	float alpha = _in.vColor.w * falloff * falloff;
+	COLOR = float4(_in.vColor.xyz, alpha);
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char EffectsMesh_DITHER_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsIn
+{
+	float2 aPosition [[attribute(0)]];
+	float2 aTexCoords [[attribute(1)]];
+	float4 aColor [[attribute(2)]];
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vShape [[user(locn0)]];
+	float4 vColor [[user(locn1)]];
+};
+
+vertex VsOut VSMain(VsIn _vin [[stage_in]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * float4(_vin.aPosition.x, _vin.aPosition.y, 0.0, 1.0);
+	_out.vShape = _vin.aTexCoords;
+	_out.vColor = _vin.aColor;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char EffectsMesh_DITHER_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vShape [[user(locn0)]];
+	float4 vColor [[user(locn1)]];
+};
+
+float bayer2(float2 pixel)
+{
+	pixel = floor(pixel);
+	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+}
+
+float bayer4(float2 pixel)
+{
+	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]])
+{
+	float4 COLOR = float4(0);
+	float falloff = clamp(1.0 - dot(_in.vShape, _in.vShape), 0.0, 1.0);
+	float alpha = _in.vColor.w * falloff * falloff;
+	float3 rgb = floor(_in.vColor.xyz * 12.0 + bayer4((_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))))) * (1.0 / 12.0);
+	COLOR = float4(min(rgb, float3(1.0)), alpha);
 	return COLOR;
 }
 )__SHDR__";
@@ -3682,16 +3971,26 @@ struct FsIn
 	float4 vTexCoords7 [[user(locn7)]];
 };
 
+float3 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv).xyz;
+}
+
 float DistYCbCr(float3 pixA, float3 pixB)
 {
 	const float3 w = float3(0.2627, 0.6780, 0.0593);
 	const float scaleB = 0.5 / (1.0 - w.z);
 	const float scaleR = 0.5 / (1.0 - w.x);
-	float3 diff = pixA - pixB;
+	float3 diff = pixA.xyz - pixB.xyz;
 	float Y = dot(diff, w);
 	float Cb = scaleB * (diff.z - Y);
 	float Cr = scaleR * (diff.x - Y);
 	return sqrt(1.0 * Y * (1.0 * Y) + Cb * Cb + Cr * Cr);
+}
+
+float PixelKey(float3 pix)
+{
+	return dot(pix.xyz, ReduceWeights);
 }
 
 bool IsPixEqual(float3 pixA, float3 pixB)
@@ -3706,11 +4005,11 @@ bool IsBlendingNeeded(int4 blend)
 
 void ScalePixel(int4 blend, thread float3 (&k)[9], thread float3 (&dst)[9])
 {
-	float v0 = dot(k[0], ReduceWeights);
-	float v4 = dot(k[4], ReduceWeights);
-	float v5 = dot(k[5], ReduceWeights);
-	float v7 = dot(k[7], ReduceWeights);
-	float v8 = dot(k[8], ReduceWeights);
+	float v0 = PixelKey(k[0]);
+	float v4 = PixelKey(k[4]);
+	float v5 = PixelKey(k[5]);
+	float v7 = PixelKey(k[7]);
+	float v8 = PixelKey(k[8]);
 	float dist_01_04 = DistYCbCr(k[1], k[4]);
 	float dist_03_08 = DistYCbCr(k[3], k[8]);
 	bool haveShallowLine = 2.2 * dist_01_04 <= dist_03_08 && v0 != v4 && v5 != v4;
@@ -3730,37 +4029,37 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 	float4 COLOR = float4(0);
 	float2 f = fract(_in.vPixelCoords);
 	float3 src[25];
-	src[21] = uTexture.sample(uTexture_smplr, _in.vTexCoords1.xw).xyz;
-	src[22] = uTexture.sample(uTexture_smplr, _in.vTexCoords1.yw).xyz;
-	src[23] = uTexture.sample(uTexture_smplr, _in.vTexCoords1.zw).xyz;
-	src[6] = uTexture.sample(uTexture_smplr, _in.vTexCoords2.xw).xyz;
-	src[7] = uTexture.sample(uTexture_smplr, _in.vTexCoords2.yw).xyz;
-	src[8] = uTexture.sample(uTexture_smplr, _in.vTexCoords2.zw).xyz;
-	src[5] = uTexture.sample(uTexture_smplr, _in.vTexCoords3.xw).xyz;
-	src[0] = uTexture.sample(uTexture_smplr, _in.vTexCoords3.yw).xyz;
-	src[1] = uTexture.sample(uTexture_smplr, _in.vTexCoords3.zw).xyz;
-	src[4] = uTexture.sample(uTexture_smplr, _in.vTexCoords4.xw).xyz;
-	src[3] = uTexture.sample(uTexture_smplr, _in.vTexCoords4.yw).xyz;
-	src[2] = uTexture.sample(uTexture_smplr, _in.vTexCoords4.zw).xyz;
-	src[15] = uTexture.sample(uTexture_smplr, _in.vTexCoords5.xw).xyz;
-	src[14] = uTexture.sample(uTexture_smplr, _in.vTexCoords5.yw).xyz;
-	src[13] = uTexture.sample(uTexture_smplr, _in.vTexCoords5.zw).xyz;
-	src[19] = uTexture.sample(uTexture_smplr, _in.vTexCoords6.xy).xyz;
-	src[18] = uTexture.sample(uTexture_smplr, _in.vTexCoords6.xz).xyz;
-	src[17] = uTexture.sample(uTexture_smplr, _in.vTexCoords6.xw).xyz;
-	src[9] = uTexture.sample(uTexture_smplr, _in.vTexCoords7.xy).xyz;
-	src[10] = uTexture.sample(uTexture_smplr, _in.vTexCoords7.xz).xyz;
-	src[11] = uTexture.sample(uTexture_smplr, _in.vTexCoords7.xw).xyz;
+	src[21] = Fetch(_in.vTexCoords1.xw, uTexture, uTexture_smplr);
+	src[22] = Fetch(_in.vTexCoords1.yw, uTexture, uTexture_smplr);
+	src[23] = Fetch(_in.vTexCoords1.zw, uTexture, uTexture_smplr);
+	src[6] = Fetch(_in.vTexCoords2.xw, uTexture, uTexture_smplr);
+	src[7] = Fetch(_in.vTexCoords2.yw, uTexture, uTexture_smplr);
+	src[8] = Fetch(_in.vTexCoords2.zw, uTexture, uTexture_smplr);
+	src[5] = Fetch(_in.vTexCoords3.xw, uTexture, uTexture_smplr);
+	src[0] = Fetch(_in.vTexCoords3.yw, uTexture, uTexture_smplr);
+	src[1] = Fetch(_in.vTexCoords3.zw, uTexture, uTexture_smplr);
+	src[4] = Fetch(_in.vTexCoords4.xw, uTexture, uTexture_smplr);
+	src[3] = Fetch(_in.vTexCoords4.yw, uTexture, uTexture_smplr);
+	src[2] = Fetch(_in.vTexCoords4.zw, uTexture, uTexture_smplr);
+	src[15] = Fetch(_in.vTexCoords5.xw, uTexture, uTexture_smplr);
+	src[14] = Fetch(_in.vTexCoords5.yw, uTexture, uTexture_smplr);
+	src[13] = Fetch(_in.vTexCoords5.zw, uTexture, uTexture_smplr);
+	src[19] = Fetch(_in.vTexCoords6.xy, uTexture, uTexture_smplr);
+	src[18] = Fetch(_in.vTexCoords6.xz, uTexture, uTexture_smplr);
+	src[17] = Fetch(_in.vTexCoords6.xw, uTexture, uTexture_smplr);
+	src[9] = Fetch(_in.vTexCoords7.xy, uTexture, uTexture_smplr);
+	src[10] = Fetch(_in.vTexCoords7.xz, uTexture, uTexture_smplr);
+	src[11] = Fetch(_in.vTexCoords7.xw, uTexture, uTexture_smplr);
 	float v[9];
-	v[0] = dot(src[0], ReduceWeights);
-	v[1] = dot(src[1], ReduceWeights);
-	v[2] = dot(src[2], ReduceWeights);
-	v[3] = dot(src[3], ReduceWeights);
-	v[4] = dot(src[4], ReduceWeights);
-	v[5] = dot(src[5], ReduceWeights);
-	v[6] = dot(src[6], ReduceWeights);
-	v[7] = dot(src[7], ReduceWeights);
-	v[8] = dot(src[8], ReduceWeights);
+	v[0] = PixelKey(src[0]);
+	v[1] = PixelKey(src[1]);
+	v[2] = PixelKey(src[2]);
+	v[3] = PixelKey(src[3]);
+	v[4] = PixelKey(src[4]);
+	v[5] = PixelKey(src[5]);
+	v[6] = PixelKey(src[6]);
+	v[7] = PixelKey(src[7]);
+	v[8] = PixelKey(src[8]);
 	int4 blendResult = int4(0);
 	if (!(v[0] == v[1] && v[3] == v[2] || v[0] == v[3] && v[1] == v[2])) {
 		float dist_03_01 = DistYCbCr(src[4], src[0]) + DistYCbCr(src[0], src[8]) + DistYCbCr(src[14], src[2]) + DistYCbCr(src[2], src[10]) + 4.0 * DistYCbCr(src[3], src[1]);
@@ -3879,7 +4178,299 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 		dst[1] = tempDst7;
 	}
 	float3 res = mix(mix(dst[6], mix(dst[7], dst[8], step(two_third, f.x)), step(one_third, f.x)), mix(mix(dst[5], mix(dst[0], dst[1], step(two_third, f.x)), step(one_third, f.x)), mix(dst[4], mix(dst[3], dst[2], step(two_third, f.x)), step(one_third, f.x)), step(two_third, f.y)), step(one_third, f.y));
-	COLOR = float4(res, 1.0);
+	COLOR = float4(res.xyz, 1.0);
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char Resize3xBrz_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+constant float one_third = 1.0 / 3.0;
+constant float two_third = 2.0 / 3.0;
+constant float3 ReduceWeights = float3(65536.0, 256.0, 1.0);
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float4 vTexCoords1 [[user(locn1)]];
+	float4 vTexCoords2 [[user(locn2)]];
+	float4 vTexCoords3 [[user(locn3)]];
+	float4 vTexCoords4 [[user(locn4)]];
+	float4 vTexCoords5 [[user(locn5)]];
+	float4 vTexCoords6 [[user(locn6)]];
+	float4 vTexCoords7 [[user(locn7)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	float dx = 1.0 / _bInstanceBlock.texRect.x;
+	float dy = 1.0 / _bInstanceBlock.texRect.y;
+	float2 texCoord = aPosition + float2(0.0000001, 0.0000001);
+	_out.vPixelCoords = texCoord * _bInstanceBlock.texRect.xy;
+	_out.vTexCoords1 = texCoord.xxxy + float4(-dx, 0, dx, -2.0 * dy);
+	_out.vTexCoords2 = texCoord.xxxy + float4(-dx, 0, dx, -dy);
+	_out.vTexCoords3 = texCoord.xxxy + float4(-dx, 0, dx, 0);
+	_out.vTexCoords4 = texCoord.xxxy + float4(-dx, 0, dx, dy);
+	_out.vTexCoords5 = texCoord.xxxy + float4(-dx, 0, dx, 2.0 * dy);
+	_out.vTexCoords6 = texCoord.xyyy + float4(-2.0 * dx, -dy, 0, dy);
+	_out.vTexCoords7 = texCoord.xyyy + float4(2.0 * dx, -dy, 0, dy);
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char Resize3xBrz_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+constant float one_third = 1.0 / 3.0;
+constant float two_third = 2.0 / 3.0;
+constant float3 ReduceWeights = float3(65536.0, 256.0, 1.0);
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float4 vTexCoords1 [[user(locn1)]];
+	float4 vTexCoords2 [[user(locn2)]];
+	float4 vTexCoords3 [[user(locn3)]];
+	float4 vTexCoords4 [[user(locn4)]];
+	float4 vTexCoords5 [[user(locn5)]];
+	float4 vTexCoords6 [[user(locn6)]];
+	float4 vTexCoords7 [[user(locn7)]];
+};
+
+float4 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv);
+}
+
+float DistYCbCr(float4 pixA, float4 pixB)
+{
+	const float3 w = float3(0.2627, 0.6780, 0.0593);
+	const float scaleB = 0.5 / (1.0 - w.z);
+	const float scaleR = 0.5 / (1.0 - w.x);
+	float3 diff = pixA.xyz - pixB.xyz;
+	float Y = dot(diff, w);
+	float Cb = scaleB * (diff.z - Y);
+	float Cr = scaleR * (diff.x - Y);
+	float A = pixA.w - pixB.w;
+	return sqrt(1.0 * Y * (1.0 * Y) + Cb * Cb + Cr * Cr + A * A);
+}
+
+float PixelKey(float4 pix)
+{
+	float4 q = floor(pix * 63.0 + 0.5);
+	return dot(q, float4(262144.0, 4096.0, 64.0, 1.0));
+}
+
+bool IsPixEqual(float4 pixA, float4 pixB)
+{
+	return DistYCbCr(pixA, pixB) < 30.0 / 255.0;
+}
+
+bool IsBlendingNeeded(int4 blend)
+{
+	return any((blend != int4(0)));
+}
+
+void ScalePixel(int4 blend, thread float4 (&k)[9], thread float4 (&dst)[9])
+{
+	float v0 = PixelKey(k[0]);
+	float v4 = PixelKey(k[4]);
+	float v5 = PixelKey(k[5]);
+	float v7 = PixelKey(k[7]);
+	float v8 = PixelKey(k[8]);
+	float dist_01_04 = DistYCbCr(k[1], k[4]);
+	float dist_03_08 = DistYCbCr(k[3], k[8]);
+	bool haveShallowLine = 2.2 * dist_01_04 <= dist_03_08 && v0 != v4 && v5 != v4;
+	bool haveSteepLine = 2.2 * dist_03_08 <= dist_01_04 && v0 != v8 && v7 != v8;
+	bool needBlend = blend[2] != 0;
+	bool doLineBlend = blend[2] >= 2 || !(blend[1] != 0 && !IsPixEqual(k[0], k[4]) || blend[3] != 0 && !IsPixEqual(k[0], k[8]) || IsPixEqual(k[4], k[3]) && IsPixEqual(k[3], k[2]) && IsPixEqual(k[2], k[1]) && IsPixEqual(k[1], k[8]) && !IsPixEqual(k[0], k[2]));
+	float4 blendPix = DistYCbCr(k[0], k[1]) <= DistYCbCr(k[0], k[3]) ? k[1] : k[3];
+	dst[1] = mix(dst[1], blendPix, needBlend && doLineBlend ? (haveSteepLine ? 0.750 : haveShallowLine ? 0.250 : 0.125) : 0.000);
+	dst[2] = mix(dst[2], blendPix, needBlend ? (doLineBlend ? (!haveShallowLine && !haveSteepLine ? 0.875 : 1.000) : 0.4545939598) : 0.000);
+	dst[3] = mix(dst[3], blendPix, needBlend && doLineBlend ? (haveShallowLine ? 0.750 : haveSteepLine ? 0.250 : 0.125) : 0.000);
+	dst[4] = mix(dst[4], blendPix, needBlend && doLineBlend && haveShallowLine ? 0.250 : 0.000);
+	dst[8] = mix(dst[8], blendPix, needBlend && doLineBlend && haveSteepLine ? 0.250 : 0.000);
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	float2 f = fract(_in.vPixelCoords);
+	float4 src[25];
+	src[21] = Fetch(_in.vTexCoords1.xw, uTexture, uTexture_smplr);
+	src[22] = Fetch(_in.vTexCoords1.yw, uTexture, uTexture_smplr);
+	src[23] = Fetch(_in.vTexCoords1.zw, uTexture, uTexture_smplr);
+	src[6] = Fetch(_in.vTexCoords2.xw, uTexture, uTexture_smplr);
+	src[7] = Fetch(_in.vTexCoords2.yw, uTexture, uTexture_smplr);
+	src[8] = Fetch(_in.vTexCoords2.zw, uTexture, uTexture_smplr);
+	src[5] = Fetch(_in.vTexCoords3.xw, uTexture, uTexture_smplr);
+	src[0] = Fetch(_in.vTexCoords3.yw, uTexture, uTexture_smplr);
+	src[1] = Fetch(_in.vTexCoords3.zw, uTexture, uTexture_smplr);
+	src[4] = Fetch(_in.vTexCoords4.xw, uTexture, uTexture_smplr);
+	src[3] = Fetch(_in.vTexCoords4.yw, uTexture, uTexture_smplr);
+	src[2] = Fetch(_in.vTexCoords4.zw, uTexture, uTexture_smplr);
+	src[15] = Fetch(_in.vTexCoords5.xw, uTexture, uTexture_smplr);
+	src[14] = Fetch(_in.vTexCoords5.yw, uTexture, uTexture_smplr);
+	src[13] = Fetch(_in.vTexCoords5.zw, uTexture, uTexture_smplr);
+	src[19] = Fetch(_in.vTexCoords6.xy, uTexture, uTexture_smplr);
+	src[18] = Fetch(_in.vTexCoords6.xz, uTexture, uTexture_smplr);
+	src[17] = Fetch(_in.vTexCoords6.xw, uTexture, uTexture_smplr);
+	src[9] = Fetch(_in.vTexCoords7.xy, uTexture, uTexture_smplr);
+	src[10] = Fetch(_in.vTexCoords7.xz, uTexture, uTexture_smplr);
+	src[11] = Fetch(_in.vTexCoords7.xw, uTexture, uTexture_smplr);
+	float v[9];
+	v[0] = PixelKey(src[0]);
+	v[1] = PixelKey(src[1]);
+	v[2] = PixelKey(src[2]);
+	v[3] = PixelKey(src[3]);
+	v[4] = PixelKey(src[4]);
+	v[5] = PixelKey(src[5]);
+	v[6] = PixelKey(src[6]);
+	v[7] = PixelKey(src[7]);
+	v[8] = PixelKey(src[8]);
+	int4 blendResult = int4(0);
+	if (!(v[0] == v[1] && v[3] == v[2] || v[0] == v[3] && v[1] == v[2])) {
+		float dist_03_01 = DistYCbCr(src[4], src[0]) + DistYCbCr(src[0], src[8]) + DistYCbCr(src[14], src[2]) + DistYCbCr(src[2], src[10]) + 4.0 * DistYCbCr(src[3], src[1]);
+		float dist_00_02 = DistYCbCr(src[5], src[3]) + DistYCbCr(src[3], src[13]) + DistYCbCr(src[7], src[1]) + DistYCbCr(src[1], src[11]) + 4.0 * DistYCbCr(src[0], src[2]);
+		bool dominantGradient = 3.6 * dist_03_01 < dist_00_02;
+		blendResult[2] = dist_03_01 < dist_00_02 && v[0] != v[1] && v[0] != v[3] ? (dominantGradient ? 2 : 1) : 0;
+	}
+	if (!(v[5] == v[0] && v[4] == v[3] || v[5] == v[4] && v[0] == v[3])) {
+		float dist_04_00 = DistYCbCr(src[17], src[5]) + DistYCbCr(src[5], src[7]) + DistYCbCr(src[15], src[3]) + DistYCbCr(src[3], src[1]) + 4.0 * DistYCbCr(src[4], src[0]);
+		float dist_05_03 = DistYCbCr(src[18], src[4]) + DistYCbCr(src[4], src[14]) + DistYCbCr(src[6], src[0]) + DistYCbCr(src[0], src[2]) + 4.0 * DistYCbCr(src[5], src[3]);
+		bool dominantGradient = 3.6 * dist_05_03 < dist_04_00;
+		blendResult[3] = dist_04_00 > dist_05_03 && v[0] != v[5] && v[0] != v[3] ? (dominantGradient ? 2 : 1) : 0;
+	}
+	if (!(v[7] == v[8] && v[0] == v[1] || v[7] == v[0] && v[8] == v[1])) {
+		float dist_00_08 = DistYCbCr(src[5], src[7]) + DistYCbCr(src[7], src[23]) + DistYCbCr(src[3], src[1]) + DistYCbCr(src[1], src[9]) + 4.0 * DistYCbCr(src[0], src[8]);
+		float dist_07_01 = DistYCbCr(src[6], src[0]) + DistYCbCr(src[0], src[2]) + DistYCbCr(src[22], src[8]) + DistYCbCr(src[8], src[10]) + 4.0 * DistYCbCr(src[7], src[1]);
+		bool dominantGradient = 3.6 * dist_07_01 < dist_00_08;
+		blendResult[1] = dist_00_08 > dist_07_01 && v[0] != v[7] && v[0] != v[1] ? (dominantGradient ? 2 : 1) : 0;
+	}
+	if (!(v[6] == v[7] && v[5] == v[0] || v[6] == v[5] && v[7] == v[0])) {
+		float dist_05_07 = DistYCbCr(src[18], src[6]) + DistYCbCr(src[6], src[22]) + DistYCbCr(src[4], src[0]) + DistYCbCr(src[0], src[8]) + 4.0 * DistYCbCr(src[5], src[7]);
+		float dist_06_00 = DistYCbCr(src[19], src[5]) + DistYCbCr(src[5], src[3]) + DistYCbCr(src[21], src[7]) + DistYCbCr(src[7], src[1]) + 4.0 * DistYCbCr(src[6], src[0]);
+		bool dominantGradient = 3.6 * dist_05_07 < dist_06_00;
+		blendResult[0] = dist_05_07 < dist_06_00 && v[0] != v[5] && v[0] != v[7] ? (dominantGradient ? 2 : 1) : 0;
+	}
+	float4 dst[9];
+	dst[0] = src[0];
+	dst[1] = src[0];
+	dst[2] = src[0];
+	dst[3] = src[0];
+	dst[4] = src[0];
+	dst[5] = src[0];
+	dst[6] = src[0];
+	dst[7] = src[0];
+	dst[8] = src[0];
+	if (IsBlendingNeeded(blendResult)) {
+		float4 k[9];
+		float4 tempDst8;
+		float4 tempDst7;
+		k[8] = src[8];
+		k[7] = src[7];
+		k[6] = src[6];
+		k[5] = src[5];
+		k[4] = src[4];
+		k[3] = src[3];
+		k[2] = src[2];
+		k[1] = src[1];
+		k[0] = src[0];
+		ScalePixel(blendResult.xyzw, k, dst);
+		k[8] = src[6];
+		k[7] = src[5];
+		k[6] = src[4];
+		k[5] = src[3];
+		k[4] = src[2];
+		k[3] = src[1];
+		k[2] = src[8];
+		k[1] = src[7];
+		tempDst8 = dst[8];
+		tempDst7 = dst[7];
+		dst[8] = dst[6];
+		dst[7] = dst[5];
+		dst[6] = dst[4];
+		dst[5] = dst[3];
+		dst[4] = dst[2];
+		dst[3] = dst[1];
+		dst[2] = tempDst8;
+		dst[1] = tempDst7;
+		ScalePixel(blendResult.wxyz, k, dst);
+		k[8] = src[4];
+		k[7] = src[3];
+		k[6] = src[2];
+		k[5] = src[1];
+		k[4] = src[8];
+		k[3] = src[7];
+		k[2] = src[6];
+		k[1] = src[5];
+		tempDst8 = dst[8];
+		tempDst7 = dst[7];
+		dst[8] = dst[6];
+		dst[7] = dst[5];
+		dst[6] = dst[4];
+		dst[5] = dst[3];
+		dst[4] = dst[2];
+		dst[3] = dst[1];
+		dst[2] = tempDst8;
+		dst[1] = tempDst7;
+		ScalePixel(blendResult.zwxy, k, dst);
+		k[8] = src[2];
+		k[7] = src[1];
+		k[6] = src[8];
+		k[5] = src[7];
+		k[4] = src[6];
+		k[3] = src[5];
+		k[2] = src[4];
+		k[1] = src[3];
+		tempDst8 = dst[8];
+		tempDst7 = dst[7];
+		dst[8] = dst[6];
+		dst[7] = dst[5];
+		dst[6] = dst[4];
+		dst[5] = dst[3];
+		dst[4] = dst[2];
+		dst[3] = dst[1];
+		dst[2] = tempDst8;
+		dst[1] = tempDst7;
+		ScalePixel(blendResult.yzwx, k, dst);
+		tempDst8 = dst[8];
+		tempDst7 = dst[7];
+		dst[8] = dst[6];
+		dst[7] = dst[5];
+		dst[6] = dst[4];
+		dst[5] = dst[3];
+		dst[4] = dst[2];
+		dst[3] = dst[1];
+		dst[2] = tempDst8;
+		dst[1] = tempDst7;
+	}
+	float4 res = mix(mix(dst[6], mix(dst[7], dst[8], step(two_third, f.x)), step(one_third, f.x)), mix(mix(dst[5], mix(dst[0], dst[1], step(two_third, f.x)), step(one_third, f.x)), mix(dst[4], mix(dst[3], dst[2], step(two_third, f.x)), step(one_third, f.x)), step(two_third, f.y)), step(one_third, f.y));
+	COLOR = clamp(res, float4(0.0), float4(1.0));
 	return COLOR;
 }
 )__SHDR__";
@@ -4262,7 +4853,8 @@ float3 ToSrgb(float3 c)
 float3 Fetch(float2 pos, float2 off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr)
 {
 	pos = (floor(pos * texture_size.xy + off) + float2(0.5, 0.5)) / texture_size.xy;
-	return ToLinear(float3(1.1) * uTexture.sample(uTexture_smplr, pos.xy).xyz);
+	float3 rgb = uTexture.sample(uTexture_smplr, pos.xy).xyz;
+	return ToLinear(float3(1.1) * rgb);
 }
 
 float2 Dist(float2 pos, float2 texture_size)
@@ -4405,6 +4997,238 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 }
 )__SHDR__";
 
+	inline constexpr char ResizeCrtApertureGrille_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vTexCoords [[user(locn0)]];
+	float2 vTexSize [[user(locn1)]];
+	float2 vViewSize [[user(locn2)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	_out.vTexCoords = aPosition;
+	_out.vTexSize = _bInstanceBlock.texRect.xy;
+	_out.vViewSize = _bInstanceBlock.spriteSize;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeCrtApertureGrille_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vTexCoords [[user(locn0)]];
+	float2 vTexSize [[user(locn1)]];
+	float2 vViewSize [[user(locn2)]];
+};
+
+float ToLinear1(float c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float3 ToLinear(float3 c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return float3(ToLinear1(c.x), ToLinear1(c.y), ToLinear1(c.z));
+}
+
+float ToSrgb1(float c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return c < 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666) - 0.055;
+}
+
+float3 ToSrgb(float3 c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return float3(ToSrgb1(c.x), ToSrgb1(c.y), ToSrgb1(c.z));
+}
+
+float3 Fetch(float2 pos, float2 off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	pos = (floor(pos * texture_size.xy + off) + float2(0.5, 0.5)) / texture_size.xy;
+	float4 overlay = uTextureOverlay.sample(uTextureOverlay_smplr, pos.xy);
+	float3 rgb = overlay.xyz + uTexture.sample(uTexture_smplr, pos.xy).xyz * (1.0 - overlay.w);
+	return ToLinear(float3(1.1) * rgb);
+}
+
+float2 Dist(float2 pos, float2 texture_size)
+{
+	pos = pos * texture_size.xy;
+	return -(pos - floor(pos) - float2(0.5, 0.5));
+}
+
+float Gaus(float pos, float scale)
+{
+	return exp2(scale * pow(abs(pos), 2.0));
+}
+
+float3 Horz3(float2 pos, float off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 b = Fetch(pos, float2(-1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Fetch(pos, float2(0.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Fetch(pos, float2(1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float dst = Dist(pos, texture_size).x;
+	float scale = -3.0;
+	float wb = Gaus(dst - 1.0, scale);
+	float wc = Gaus(dst + 0.0, scale);
+	float wd = Gaus(dst + 1.0, scale);
+	return (b * wb + c * wc + d * wd) / (wb + wc + wd);
+}
+
+float3 Horz5(float2 pos, float off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Fetch(pos, float2(-2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Fetch(pos, float2(-1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Fetch(pos, float2(0.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Fetch(pos, float2(1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 e = Fetch(pos, float2(2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float dst = Dist(pos, texture_size).x;
+	float scale = -3.0;
+	float wa = Gaus(dst - 2.0, scale);
+	float wb = Gaus(dst - 1.0, scale);
+	float wc = Gaus(dst + 0.0, scale);
+	float wd = Gaus(dst + 1.0, scale);
+	float we = Gaus(dst + 2.0, scale);
+	return (a * wa + b * wb + c * wc + d * wd + e * we) / (wa + wb + wc + wd + we);
+}
+
+float3 Horz7(float2 pos, float off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Fetch(pos, float2(-3.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Fetch(pos, float2(-2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Fetch(pos, float2(-1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Fetch(pos, float2(0.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 e = Fetch(pos, float2(1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 f = Fetch(pos, float2(2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 g = Fetch(pos, float2(3.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float dst = Dist(pos, texture_size).x;
+	float scale = -1.5;
+	float wa = Gaus(dst - 3.0, scale);
+	float wb = Gaus(dst - 2.0, scale);
+	float wc = Gaus(dst - 1.0, scale);
+	float wd = Gaus(dst + 0.0, scale);
+	float we = Gaus(dst + 1.0, scale);
+	float wf = Gaus(dst + 2.0, scale);
+	float wg = Gaus(dst + 3.0, scale);
+	return (a * wa + b * wb + c * wc + d * wd + e * we + f * wf + g * wg) / (wa + wb + wc + wd + we + wf + wg);
+}
+
+float Scan(float2 pos, float off, float2 texture_size)
+{
+	float dst = Dist(pos, texture_size).y;
+	return Gaus(dst + off, -8.0);
+}
+
+float BloomScan(float2 pos, float off, float2 texture_size)
+{
+	float dst = Dist(pos, texture_size).y;
+	return Gaus(dst + off, -2.0);
+}
+
+float3 Tri(float2 pos, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Horz3(pos, -1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Horz5(pos, 0.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Horz3(pos, 1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float wa = Scan(pos, -1.0, texture_size);
+	float wb = Scan(pos, 0.0, texture_size);
+	float wc = Scan(pos, 1.0, texture_size);
+	return a * wa + b * wb + c * wc;
+}
+
+float3 Bloom(float2 pos, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Horz5(pos, -2.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Horz7(pos, -1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Horz7(pos, 0.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Horz7(pos, 1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 e = Horz5(pos, 2.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float wa = BloomScan(pos, -2.0, texture_size);
+	float wb = BloomScan(pos, -1.0, texture_size);
+	float wc = BloomScan(pos, 0.0, texture_size);
+	float wd = BloomScan(pos, 1.0, texture_size);
+	float we = BloomScan(pos, 2.0, texture_size);
+	return a * wa + b * wb + c * wc + d * wd + e * we;
+}
+
+float2 Warp(float2 pos)
+{
+	pos = pos * 2.0 - 1.0;
+	pos *= float2(1.0 + pos.y * pos.y * 0.0155, 1.0 + pos.x * pos.x * 0.0205);
+	return pos * 0.5 + 0.5;
+}
+
+float3 Mask(float2 pos)
+{
+	float3 mask = float3(0.7, 0.7, 0.7);
+	pos.x = fract(pos.x / 3.0);
+	if (pos.x < 0.333) {
+		mask.x = 1.5;
+	} else {
+		if (pos.x < 0.666) {
+			mask.y = 1.5;
+		} else {
+			mask.z = 1.5;
+		}
+	}
+	return mask;
+}
+
+float4 crt_lottes(float2 texture_size, float2 video_size, float2 output_size, float2 tex, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float2 pos = Warp(tex.xy * (texture_size.xy / video_size.xy)) * (video_size.xy / texture_size.xy);
+	float3 outColor = Tri(pos, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	outColor.xyz += Bloom(pos, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr) * 1.0 / 16.0;
+	outColor.xyz *= Mask(floor(tex.xy * (texture_size.xy / video_size.xy) * output_size.xy) + float2(0.5, 0.5));
+	return float4(ToSrgb(outColor.xyz), 1.0);
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(1)]], sampler uTexture_smplr [[sampler(1)]], texture2d<float> uTextureOverlay [[texture(0)]], sampler uTextureOverlay_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	COLOR = crt_lottes(_in.vTexSize, _in.vTexSize, _in.vViewSize, _in.vTexCoords, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	return COLOR;
+}
+)__SHDR__";
+
 }
 
 namespace Jazz2::ShadersGen
@@ -4461,6 +5285,11 @@ struct FsIn
 	float2 vOutputSize [[user(locn2)]];
 };
 
+float3 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv).xyz;
+}
+
 float3 toYiq(float3 value)
 {
 	const float3x3 yiqmat = float3x3(0.2989, 0.5870, 0.1140, 0.5959, -0.2744, -0.3216, 0.2115, -0.5229, 0.3114);
@@ -4478,11 +5307,103 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 	float4 COLOR = float4(0);
 	float y = _in.vPixelCoords.y;
 	float2 uv0 = float2(_in.vTexCoords.x, y / _in.vOutputSize.y);
-	float3 t0 = uTexture.sample(uTexture_smplr, uv0).xyz;
+	float3 t0 = Fetch(uv0, uTexture, uTexture_smplr);
 	float ymod = (_in.vPixelCoords.y - (3.0) * floor((_in.vPixelCoords.y) / (3.0)));
 	if (ymod > 2.0) {
 		float2 uv1 = float2(_in.vTexCoords.x, (y + 1.0) / _in.vOutputSize.y);
-		float3 t1 = uTexture.sample(uTexture_smplr, uv1).xyz;
+		float3 t1 = Fetch(uv1, uTexture, uTexture_smplr);
+		COLOR.xyz = (t0 + t1) * 0.25;
+	} else {
+		t0 = toYiq(t0);
+		t0.x *= 1.1;
+		t0 = fromYiq(t0);
+		COLOR.xyz = t0;
+	}
+	COLOR.w = 1.0;
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeCrtScanlines_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float2 vTexCoords [[user(locn1)]];
+	float2 vOutputSize [[user(locn2)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	_out.vPixelCoords = aPosition * _bInstanceBlock.spriteSize.xy;
+	_out.vTexCoords = aPosition;
+	_out.vOutputSize = _bInstanceBlock.spriteSize.xy;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeCrtScanlines_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float2 vTexCoords [[user(locn1)]];
+	float2 vOutputSize [[user(locn2)]];
+};
+
+float3 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float4 overlay = uTextureOverlay.sample(uTextureOverlay_smplr, uv);
+	return overlay.xyz + uTexture.sample(uTexture_smplr, uv).xyz * (1.0 - overlay.w);
+}
+
+float3 toYiq(float3 value)
+{
+	const float3x3 yiqmat = float3x3(0.2989, 0.5870, 0.1140, 0.5959, -0.2744, -0.3216, 0.2115, -0.5229, 0.3114);
+	return value * yiqmat;
+}
+
+float3 fromYiq(float3 value)
+{
+	const float3x3 rgbmat = float3x3(1.0, 0.956, 0.6210, 1.0, -0.272, -0.6474, 1.0, -1.106, 1.7046);
+	return value * rgbmat;
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(1)]], sampler uTexture_smplr [[sampler(1)]], texture2d<float> uTextureOverlay [[texture(0)]], sampler uTextureOverlay_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	float y = _in.vPixelCoords.y;
+	float2 uv0 = float2(_in.vTexCoords.x, y / _in.vOutputSize.y);
+	float3 t0 = Fetch(uv0, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float ymod = (_in.vPixelCoords.y - (3.0) * floor((_in.vPixelCoords.y) / (3.0)));
+	if (ymod > 2.0) {
+		float2 uv1 = float2(_in.vTexCoords.x, (y + 1.0) / _in.vOutputSize.y);
+		float3 t1 = Fetch(uv1, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
 		COLOR.xyz = (t0 + t1) * 0.25;
 	} else {
 		t0 = toYiq(t0);
@@ -4586,7 +5507,8 @@ float3 ToSrgb(float3 c)
 float3 Fetch(float2 pos, float2 off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr)
 {
 	pos = (floor(pos * texture_size.xy + off) + float2(0.5, 0.5)) / texture_size.xy;
-	return ToLinear(float3(1.0) * uTexture.sample(uTexture_smplr, pos.xy).xyz);
+	float3 rgb = uTexture.sample(uTexture_smplr, pos.xy).xyz;
+	return ToLinear(float3(1.0) * rgb);
 }
 
 float2 Dist(float2 pos, float2 texture_size)
@@ -4731,6 +5653,240 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 }
 )__SHDR__";
 
+	inline constexpr char ResizeCrtShadowMask_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vTexCoords [[user(locn0)]];
+	float2 vTexSize [[user(locn1)]];
+	float2 vViewSize [[user(locn2)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	_out.vTexCoords = aPosition;
+	_out.vTexSize = _bInstanceBlock.texRect.xy;
+	_out.vViewSize = _bInstanceBlock.spriteSize;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeCrtShadowMask_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vTexCoords [[user(locn0)]];
+	float2 vTexSize [[user(locn1)]];
+	float2 vViewSize [[user(locn2)]];
+};
+
+float ToLinear1(float c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float3 ToLinear(float3 c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return float3(ToLinear1(c.x), ToLinear1(c.y), ToLinear1(c.z));
+}
+
+float ToSrgb1(float c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return c < 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666) - 0.055;
+}
+
+float3 ToSrgb(float3 c)
+{
+	if (1 == 0) {
+		return c;
+	}
+	return float3(ToSrgb1(c.x), ToSrgb1(c.y), ToSrgb1(c.z));
+}
+
+float3 Fetch(float2 pos, float2 off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	pos = (floor(pos * texture_size.xy + off) + float2(0.5, 0.5)) / texture_size.xy;
+	float4 overlay = uTextureOverlay.sample(uTextureOverlay_smplr, pos.xy);
+	float3 rgb = overlay.xyz + uTexture.sample(uTexture_smplr, pos.xy).xyz * (1.0 - overlay.w);
+	return ToLinear(float3(1.0) * rgb);
+}
+
+float2 Dist(float2 pos, float2 texture_size)
+{
+	pos = pos * texture_size.xy;
+	return -(pos - floor(pos) - float2(0.5, 0.5));
+}
+
+float Gaus(float pos, float scale)
+{
+	return exp2(scale * pow(abs(pos), 2.0));
+}
+
+float3 Horz3(float2 pos, float off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 b = Fetch(pos, float2(-1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Fetch(pos, float2(0.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Fetch(pos, float2(1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float dst = Dist(pos, texture_size).x;
+	float scale = -3.0;
+	float wb = Gaus(dst - 1.0, scale);
+	float wc = Gaus(dst + 0.0, scale);
+	float wd = Gaus(dst + 1.0, scale);
+	return (b * wb + c * wc + d * wd) / (wb + wc + wd);
+}
+
+float3 Horz5(float2 pos, float off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Fetch(pos, float2(-2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Fetch(pos, float2(-1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Fetch(pos, float2(0.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Fetch(pos, float2(1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 e = Fetch(pos, float2(2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float dst = Dist(pos, texture_size).x;
+	float scale = -3.0;
+	float wa = Gaus(dst - 2.0, scale);
+	float wb = Gaus(dst - 1.0, scale);
+	float wc = Gaus(dst + 0.0, scale);
+	float wd = Gaus(dst + 1.0, scale);
+	float we = Gaus(dst + 2.0, scale);
+	return (a * wa + b * wb + c * wc + d * wd + e * we) / (wa + wb + wc + wd + we);
+}
+
+float3 Horz7(float2 pos, float off, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Fetch(pos, float2(-3.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Fetch(pos, float2(-2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Fetch(pos, float2(-1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Fetch(pos, float2(0.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 e = Fetch(pos, float2(1.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 f = Fetch(pos, float2(2.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 g = Fetch(pos, float2(3.0, off), texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float dst = Dist(pos, texture_size).x;
+	float scale = -1.5;
+	float wa = Gaus(dst - 3.0, scale);
+	float wb = Gaus(dst - 2.0, scale);
+	float wc = Gaus(dst - 1.0, scale);
+	float wd = Gaus(dst + 0.0, scale);
+	float we = Gaus(dst + 1.0, scale);
+	float wf = Gaus(dst + 2.0, scale);
+	float wg = Gaus(dst + 3.0, scale);
+	return (a * wa + b * wb + c * wc + d * wd + e * we + f * wf + g * wg) / (wa + wb + wc + wd + we + wf + wg);
+}
+
+float Scan(float2 pos, float off, float2 texture_size)
+{
+	float dst = Dist(pos, texture_size).y;
+	return Gaus(dst + off, -6.0);
+}
+
+float BloomScan(float2 pos, float off, float2 texture_size)
+{
+	float dst = Dist(pos, texture_size).y;
+	return Gaus(dst + off, -2.0);
+}
+
+float3 Tri(float2 pos, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Horz3(pos, -1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Horz5(pos, 0.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Horz3(pos, 1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float wa = Scan(pos, -1.0, texture_size);
+	float wb = Scan(pos, 0.0, texture_size);
+	float wc = Scan(pos, 1.0, texture_size);
+	return a * wa + b * wb + c * wc;
+}
+
+float3 Bloom(float2 pos, float2 texture_size, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float3 a = Horz5(pos, -2.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 b = Horz7(pos, -1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 c = Horz7(pos, 0.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 d = Horz7(pos, 1.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float3 e = Horz5(pos, 2.0, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	float wa = BloomScan(pos, -2.0, texture_size);
+	float wb = BloomScan(pos, -1.0, texture_size);
+	float wc = BloomScan(pos, 0.0, texture_size);
+	float wd = BloomScan(pos, 1.0, texture_size);
+	float we = BloomScan(pos, 2.0, texture_size);
+	return a * wa + b * wb + c * wc + d * wd + e * we;
+}
+
+float2 Warp(float2 pos)
+{
+	pos = pos * 2.0 - 1.0;
+	pos *= float2(1.0 + pos.y * pos.y * 0.031, 1.0 + pos.x * pos.x * 0.041);
+	return pos * 0.5 + 0.5;
+}
+
+float3 Mask(float2 pos)
+{
+	float3 mask = float3(0.55, 0.55, 0.55);
+	pos.xy = floor(pos.xy * float2(1.0, 0.5));
+	pos.x += pos.y * 3.0;
+	pos.x = fract(pos.x / 6.0);
+	if (pos.x < 0.333) {
+		mask.x = 1.5;
+	} else {
+		if (pos.x < 0.666) {
+			mask.y = 1.5;
+		} else {
+			mask.z = 1.5;
+		}
+	}
+	return mask;
+}
+
+float4 crt_lottes(float2 texture_size, float2 video_size, float2 output_size, float2 tex, texture2d<float> uTexture, sampler uTexture_smplr, texture2d<float> uTextureOverlay, sampler uTextureOverlay_smplr)
+{
+	float2 pos = Warp(tex.xy * (texture_size.xy / video_size.xy)) * (video_size.xy / texture_size.xy);
+	float3 outColor = Tri(pos, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	outColor.xyz += Bloom(pos, texture_size, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr) * 1.0 / 12.0;
+	outColor.xyz *= Mask(floor(tex.xy * (texture_size.xy / video_size.xy) * output_size.xy) + float2(0.5, 0.5));
+	return float4(ToSrgb(outColor.xyz), 1.0);
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(1)]], sampler uTexture_smplr [[sampler(1)]], texture2d<float> uTextureOverlay [[texture(0)]], sampler uTextureOverlay_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	COLOR = crt_lottes(_in.vTexSize, _in.vTexSize, _in.vViewSize, _in.vTexCoords, uTexture, uTexture_smplr, uTextureOverlay, uTextureOverlay_smplr);
+	return COLOR;
+}
+)__SHDR__";
+
 }
 
 namespace Jazz2::ShadersGen
@@ -4828,6 +5984,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 	float3 c12 = uTexture.sample(uTexture_smplr, _in.vTexCoords3.zw).xyz;
 	float3 c22 = uTexture.sample(uTexture_smplr, _in.vTexCoords3.xy).xyz;
 	float3 dt = float3(1.0, 1.0, 1.0);
+	float3 dl = dt;
 	float md1 = dot(abs(c00 - c22), dt);
 	float md2 = dot(abs(c02 - c20), dt);
 	float w1 = dot(abs(c22 - c11), dt) * md2;
@@ -4838,14 +5995,130 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 	float t2 = w2 + w4;
 	float ww = max(t1, t2) + 0.0001;
 	float3 cx = (w1 * c00 + w2 * c20 + w3 * c22 + w4 * c02 + ww * c11) / (t1 + t2 + ww);
-	float lc1 = k / (0.12 * dot(c10 + c12 + cx, dt) + lum_add);
-	float lc2 = k / (0.12 * dot(c01 + c21 + cx, dt) + lum_add);
+	float lc1 = k / (0.12 * dot(c10 + c12 + cx, dl) + lum_add);
+	float lc2 = k / (0.12 * dot(c01 + c21 + cx, dl) + lum_add);
 	w1 = clamp(lc1 * dot(abs(cx - c10), dt) + mx, min_w, max_w);
 	w2 = clamp(lc2 * dot(abs(cx - c21), dt) + mx, min_w, max_w);
 	w3 = clamp(lc1 * dot(abs(cx - c12), dt) + mx, min_w, max_w);
 	w4 = clamp(lc2 * dot(abs(cx - c01), dt) + mx, min_w, max_w);
 	COLOR.xyz = w1 * c10 + w2 * c21 + w3 * c12 + w4 * c01 + (1.0 - w1 - w2 - w3 - w4) * cx;
 	COLOR.w = 1.0;
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeHQ2x_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+constant float mx = 0.325;
+constant float k = -0.250;
+constant float max_w = 0.25;
+constant float min_w = -0.05;
+constant float lum_add = 0.25;
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vTexCoords0 [[user(locn0)]];
+	float4 vTexCoords1 [[user(locn1)]];
+	float4 vTexCoords2 [[user(locn2)]];
+	float4 vTexCoords3 [[user(locn3)]];
+	float4 vTexCoords4 [[user(locn4)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	float x = 0.5 / _bInstanceBlock.texRect.x;
+	float y = 0.5 / _bInstanceBlock.texRect.y;
+	float2 dg1 = float2(x, y);
+	float2 dg2 = float2(-x, y);
+	float2 dx = float2(x, 0.0);
+	float2 dy = float2(0.0, y);
+	_out.vTexCoords0.xy = aPosition;
+	_out.vTexCoords1.xy = aPosition - dg1;
+	_out.vTexCoords1.zw = aPosition - dy;
+	_out.vTexCoords2.xy = aPosition - dg2;
+	_out.vTexCoords2.zw = aPosition + dx;
+	_out.vTexCoords3.xy = aPosition + dg1;
+	_out.vTexCoords3.zw = aPosition + dy;
+	_out.vTexCoords4.xy = aPosition + dg2;
+	_out.vTexCoords4.zw = aPosition - dx;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeHQ2x_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+constant float mx = 0.325;
+constant float k = -0.250;
+constant float max_w = 0.25;
+constant float min_w = -0.05;
+constant float lum_add = 0.25;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vTexCoords0 [[user(locn0)]];
+	float4 vTexCoords1 [[user(locn1)]];
+	float4 vTexCoords2 [[user(locn2)]];
+	float4 vTexCoords3 [[user(locn3)]];
+	float4 vTexCoords4 [[user(locn4)]];
+};
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	float4 c00 = uTexture.sample(uTexture_smplr, _in.vTexCoords1.xy);
+	float4 c10 = uTexture.sample(uTexture_smplr, _in.vTexCoords1.zw);
+	float4 c20 = uTexture.sample(uTexture_smplr, _in.vTexCoords2.xy);
+	float4 c01 = uTexture.sample(uTexture_smplr, _in.vTexCoords4.zw);
+	float4 c11 = uTexture.sample(uTexture_smplr, _in.vTexCoords0.xy);
+	float4 c21 = uTexture.sample(uTexture_smplr, _in.vTexCoords2.zw);
+	float4 c02 = uTexture.sample(uTexture_smplr, _in.vTexCoords4.xy);
+	float4 c12 = uTexture.sample(uTexture_smplr, _in.vTexCoords3.zw);
+	float4 c22 = uTexture.sample(uTexture_smplr, _in.vTexCoords3.xy);
+	float4 dt = float4(1.0, 1.0, 1.0, 1.0);
+	float4 dl = float4(1.0, 1.0, 1.0, 0.0);
+	float md1 = dot(abs(c00 - c22), dt);
+	float md2 = dot(abs(c02 - c20), dt);
+	float w1 = dot(abs(c22 - c11), dt) * md2;
+	float w2 = dot(abs(c02 - c11), dt) * md1;
+	float w3 = dot(abs(c00 - c11), dt) * md2;
+	float w4 = dot(abs(c20 - c11), dt) * md1;
+	float t1 = w1 + w3;
+	float t2 = w2 + w4;
+	float ww = max(t1, t2) + 0.0001;
+	float4 cx = (w1 * c00 + w2 * c20 + w3 * c22 + w4 * c02 + ww * c11) / (t1 + t2 + ww);
+	float lc1 = k / (0.12 * dot(c10 + c12 + cx, dl) + lum_add);
+	float lc2 = k / (0.12 * dot(c01 + c21 + cx, dl) + lum_add);
+	w1 = clamp(lc1 * dot(abs(cx - c10), dt) + mx, min_w, max_w);
+	w2 = clamp(lc2 * dot(abs(cx - c21), dt) + mx, min_w, max_w);
+	w3 = clamp(lc1 * dot(abs(cx - c12), dt) + mx, min_w, max_w);
+	w4 = clamp(lc2 * dot(abs(cx - c01), dt) + mx, min_w, max_w);
+	float4 result = w1 * c10 + w2 * c21 + w3 * c12 + w4 * c01 + (1.0 - w1 - w2 - w3 - w4) * cx;
+	COLOR = clamp(result, float4(0.0), float4(1.0));
 	return COLOR;
 }
 )__SHDR__";
@@ -4915,6 +6188,89 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 {
 	float4 COLOR = float4(0);
 	float3 rgb = uTexture.sample(uTexture_smplr, _in.vTexCoords).xyz;
+	float gray = dot((rgb - float3(0.5)) * float3(1.4, 1.2, 1.0) + float3(0.5), float3(0.3, 0.7, 0.1));
+	gray = dither4x4((_in.vPixelCoords - (4.0) * floor((_in.vPixelCoords) / (4.0))), gray);
+	float palette = abs(1.0 - gray) * 0.75 + 0.125;
+	if (palette < 0.25) {
+		rgb = float3(0.675, 0.710, 0.420);
+	} else {
+		if (palette < 0.5) {
+			rgb = float3(0.463, 0.518, 0.283);
+		} else {
+			if (palette < 0.75) {
+				rgb = float3(0.247, 0.314, 0.247);
+			} else {
+				rgb = float3(0.1, 0.134, 0.151);
+			}
+		}
+	}
+	COLOR = float4(rgb, 1.0);
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeMonochrome_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float2 vTexCoords [[user(locn1)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	_out.vPixelCoords = aPosition * _bInstanceBlock.texRect.xy;
+	_out.vTexCoords = aPosition;
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeMonochrome_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vPixelCoords [[user(locn0)]];
+	float2 vTexCoords [[user(locn1)]];
+};
+
+float dither4x4(float2 cell, float brightness)
+{
+	float2 fine = floor(cell);
+	float2 coarse = floor(fine * 0.5);
+	float bayerValue = fract(fine.y * 0.5 + fine.x * fine.x * 0.75) + fract(coarse.y * 0.5 + coarse.x * coarse.x * 0.75) * 0.25 + 0.0625;
+	return brightness + (brightness < bayerValue ? -0.05 : 0.1);
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(1)]], sampler uTexture_smplr [[sampler(1)]], texture2d<float> uTextureOverlay [[texture(0)]], sampler uTextureOverlay_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	float4 overlay = uTextureOverlay.sample(uTextureOverlay_smplr, _in.vTexCoords);
+	float3 rgb = overlay.xyz + uTexture.sample(uTexture_smplr, _in.vTexCoords).xyz * (1.0 - overlay.w);
 	float gray = dot((rgb - float3(0.5)) * float3(1.4, 1.2, 1.0) + float3(0.5), float3(0.3, 0.7, 0.1));
 	gray = dither4x4((_in.vPixelCoords - (4.0) * floor((_in.vPixelCoords) / (4.0))), gray);
 	float palette = abs(1.0 - gray) * 0.75 + 0.125;
@@ -5042,6 +6398,11 @@ struct FsIn
 	float4 xyp_21_22_23 [[user(locn8)]];
 };
 
+float3 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv).xyz;
+}
+
 bool4 _and_(bool4 A, bool4 B)
 {
 	return bool4(A.x && B.x, A.y && B.y, A.z && B.z, A.w && B.w);
@@ -5054,7 +6415,7 @@ bool4 _or_(bool4 A, bool4 B)
 
 float4 lum_to(float3 v0, float3 v1, float3 v2, float3 v3)
 {
-	return float4(dot(lum, v0), dot(lum, v1), dot(lum, v2), dot(lum, v3));
+	return float4(dot(lum, v0.xyz), dot(lum, v1.xyz), dot(lum, v2.xyz), dot(lum, v3.xyz));
 }
 
 float4 lum_df(float4 A, float4 B)
@@ -5074,34 +6435,34 @@ float4 lum_wd(float4 a, float4 b, float4 c, float4 d, float4 e, float4 f, float4
 
 float c_df(float3 c1, float3 c2)
 {
-	float3 df = abs(c1 - c2);
+	float3 df = abs(c1.xyz - c2.xyz);
 	return df.x + df.y + df.z;
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
 {
 	float4 COLOR = float4(0);
-	float3 P1 = uTexture.sample(uTexture_smplr, _in.xyp_1_2_3.xw).xyz;
-	float3 P2 = uTexture.sample(uTexture_smplr, _in.xyp_1_2_3.yw).xyz;
-	float3 P3 = uTexture.sample(uTexture_smplr, _in.xyp_1_2_3.zw).xyz;
-	float3 P6 = uTexture.sample(uTexture_smplr, _in.xyp_6_7_8.xw).xyz;
-	float3 P7 = uTexture.sample(uTexture_smplr, _in.xyp_6_7_8.yw).xyz;
-	float3 P8 = uTexture.sample(uTexture_smplr, _in.xyp_6_7_8.zw).xyz;
-	float3 P11 = uTexture.sample(uTexture_smplr, _in.xyp_11_12_13.xw).xyz;
-	float3 P12 = uTexture.sample(uTexture_smplr, _in.xyp_11_12_13.yw).xyz;
-	float3 P13 = uTexture.sample(uTexture_smplr, _in.xyp_11_12_13.zw).xyz;
-	float3 P16 = uTexture.sample(uTexture_smplr, _in.xyp_16_17_18.xw).xyz;
-	float3 P17 = uTexture.sample(uTexture_smplr, _in.xyp_16_17_18.yw).xyz;
-	float3 P18 = uTexture.sample(uTexture_smplr, _in.xyp_16_17_18.zw).xyz;
-	float3 P21 = uTexture.sample(uTexture_smplr, _in.xyp_21_22_23.xw).xyz;
-	float3 P22 = uTexture.sample(uTexture_smplr, _in.xyp_21_22_23.yw).xyz;
-	float3 P23 = uTexture.sample(uTexture_smplr, _in.xyp_21_22_23.zw).xyz;
-	float3 P5 = uTexture.sample(uTexture_smplr, _in.xyp_5_10_15.xy).xyz;
-	float3 P10 = uTexture.sample(uTexture_smplr, _in.xyp_5_10_15.xz).xyz;
-	float3 P15 = uTexture.sample(uTexture_smplr, _in.xyp_5_10_15.xw).xyz;
-	float3 P9 = uTexture.sample(uTexture_smplr, _in.xyp_9_14_9.xy).xyz;
-	float3 P14 = uTexture.sample(uTexture_smplr, _in.xyp_9_14_9.xz).xyz;
-	float3 P19 = uTexture.sample(uTexture_smplr, _in.xyp_9_14_9.xw).xyz;
+	float3 P1 = Fetch(_in.xyp_1_2_3.xw, uTexture, uTexture_smplr);
+	float3 P2 = Fetch(_in.xyp_1_2_3.yw, uTexture, uTexture_smplr);
+	float3 P3 = Fetch(_in.xyp_1_2_3.zw, uTexture, uTexture_smplr);
+	float3 P6 = Fetch(_in.xyp_6_7_8.xw, uTexture, uTexture_smplr);
+	float3 P7 = Fetch(_in.xyp_6_7_8.yw, uTexture, uTexture_smplr);
+	float3 P8 = Fetch(_in.xyp_6_7_8.zw, uTexture, uTexture_smplr);
+	float3 P11 = Fetch(_in.xyp_11_12_13.xw, uTexture, uTexture_smplr);
+	float3 P12 = Fetch(_in.xyp_11_12_13.yw, uTexture, uTexture_smplr);
+	float3 P13 = Fetch(_in.xyp_11_12_13.zw, uTexture, uTexture_smplr);
+	float3 P16 = Fetch(_in.xyp_16_17_18.xw, uTexture, uTexture_smplr);
+	float3 P17 = Fetch(_in.xyp_16_17_18.yw, uTexture, uTexture_smplr);
+	float3 P18 = Fetch(_in.xyp_16_17_18.zw, uTexture, uTexture_smplr);
+	float3 P21 = Fetch(_in.xyp_21_22_23.xw, uTexture, uTexture_smplr);
+	float3 P22 = Fetch(_in.xyp_21_22_23.yw, uTexture, uTexture_smplr);
+	float3 P23 = Fetch(_in.xyp_21_22_23.zw, uTexture, uTexture_smplr);
+	float3 P5 = Fetch(_in.xyp_5_10_15.xy, uTexture, uTexture_smplr);
+	float3 P10 = Fetch(_in.xyp_5_10_15.xz, uTexture, uTexture_smplr);
+	float3 P15 = Fetch(_in.xyp_5_10_15.xw, uTexture, uTexture_smplr);
+	float3 P9 = Fetch(_in.xyp_9_14_9.xy, uTexture, uTexture_smplr);
+	float3 P14 = Fetch(_in.xyp_9_14_9.xz, uTexture, uTexture_smplr);
+	float3 P19 = Fetch(_in.xyp_9_14_9.xw, uTexture, uTexture_smplr);
 	float4 p7 = lum_to(P7, P11, P17, P13);
 	float4 p8 = lum_to(P8, P6, P16, P18);
 	float4 p11 = p7.yzwx;
@@ -5154,7 +6515,233 @@ fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[textur
 	res2 = mix(res2, mix(P11, P7, px.z), mac.z);
 	res2 = mix(res2, mix(P7, P13, px.y), mac.y);
 	res2 = mix(res2, mix(P13, P17, px.x), mac.x);
-	COLOR = float4(mix(res1, res2, step(c_df(P12, res1), c_df(P12, res2))), 1.0);
+	float3 res = mix(res1, res2, step(c_df(P12, res1), c_df(P12, res2)));
+	COLOR = float4(res.xyz, 1.0);
+	return COLOR;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeSabr_OVERLAY_VsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+struct _Globals
+{
+	float4x4 uProjectionMatrix;
+	float4x4 uViewMatrix;
+};
+
+struct InstanceBlock
+{
+	float4x4 modelMatrix;
+	float4 color;
+	float4 texRect;
+	float2 spriteSize;
+};
+
+constant float4 Ai = float4(1.0, -1.0, -1.0, 1.0);
+constant float4 B45 = float4(1.0, 1.0, -1.0, -1.0);
+constant float4 C45 = float4(1.5, 0.5, -0.5, 0.5);
+constant float4 B30 = float4(0.5, 2.0, -0.5, -2.0);
+constant float4 C30 = float4(1.0, 1.0, -0.5, 0.0);
+constant float4 B60 = float4(2.0, 0.5, -2.0, -0.5);
+constant float4 C60 = float4(2.0, 0.0, -1.0, 0.5);
+constant float4 M45 = float4(0.4, 0.4, 0.4, 0.4);
+constant float4 M30 = float4(0.2, 0.4, 0.2, 0.4);
+constant float4 M60 = M30.yxwz;
+constant float4 Mshift = float4(0.2);
+constant float coef = 2.0;
+constant float4 threshold = float4(0.32);
+constant float3 lum = float3(0.21, 0.72, 0.07);
+
+struct VsOut
+{
+	float4 gl_Position [[position]];
+	float2 vTexSize [[user(locn0)]];
+	float2 tc [[user(locn1)]];
+	float4 xyp_1_2_3 [[user(locn2)]];
+	float4 xyp_5_10_15 [[user(locn3)]];
+	float4 xyp_6_7_8 [[user(locn4)]];
+	float4 xyp_9_14_9 [[user(locn5)]];
+	float4 xyp_11_12_13 [[user(locn6)]];
+	float4 xyp_16_17_18 [[user(locn7)]];
+	float4 xyp_21_22_23 [[user(locn8)]];
+};
+
+vertex VsOut VSMain(uint _vid [[vertex_id]], constant _Globals& _globals [[buffer(0)]], constant InstanceBlock& _bInstanceBlock [[buffer(1)]])
+{
+	VsOut _out = {};
+	int gl_VertexID = int(_vid);
+	float2 aPosition = float2(1.0 - float(gl_VertexID >> 1), float(gl_VertexID % 2));
+	float4 position = float4(aPosition.x * _bInstanceBlock.spriteSize.x, aPosition.y * _bInstanceBlock.spriteSize.y, 0.0, 1.0);
+	_out.gl_Position = _globals.uProjectionMatrix * _globals.uViewMatrix * _bInstanceBlock.modelMatrix * position;
+	_out.vTexSize = _bInstanceBlock.texRect.xy;
+	_out.tc = aPosition * float2(1.0004, 1.0);
+	float x = 1.0 / _out.vTexSize.x;
+	float y = 1.0 / _out.vTexSize.y;
+	_out.xyp_1_2_3 = _out.tc.xxxy + float4(-x, 0.0, x, -2.0 * y);
+	_out.xyp_6_7_8 = _out.tc.xxxy + float4(-x, 0.0, x, -y);
+	_out.xyp_11_12_13 = _out.tc.xxxy + float4(-x, 0.0, x, 0.0);
+	_out.xyp_16_17_18 = _out.tc.xxxy + float4(-x, 0.0, x, y);
+	_out.xyp_21_22_23 = _out.tc.xxxy + float4(-x, 0.0, x, 2.0 * y);
+	_out.xyp_5_10_15 = _out.tc.xyyy + float4(-2.0 * x, -y, 0.0, y);
+	_out.xyp_9_14_9 = _out.tc.xyyy + float4(2.0 * x, -y, 0.0, y);
+	return _out;
+}
+)__SHDR__";
+
+	inline constexpr char ResizeSabr_OVERLAY_FsMsl[] =
+R"__SHDR__(#include <metal_stdlib>
+using namespace metal;
+
+constant float4 Ai = float4(1.0, -1.0, -1.0, 1.0);
+constant float4 B45 = float4(1.0, 1.0, -1.0, -1.0);
+constant float4 C45 = float4(1.5, 0.5, -0.5, 0.5);
+constant float4 B30 = float4(0.5, 2.0, -0.5, -2.0);
+constant float4 C30 = float4(1.0, 1.0, -0.5, 0.0);
+constant float4 B60 = float4(2.0, 0.5, -2.0, -0.5);
+constant float4 C60 = float4(2.0, 0.0, -1.0, 0.5);
+constant float4 M45 = float4(0.4, 0.4, 0.4, 0.4);
+constant float4 M30 = float4(0.2, 0.4, 0.2, 0.4);
+constant float4 M60 = M30.yxwz;
+constant float4 Mshift = float4(0.2);
+constant float coef = 2.0;
+constant float4 threshold = float4(0.32);
+constant float3 lum = float3(0.21, 0.72, 0.07);
+
+struct FsIn
+{
+	float4 gl_FragCoord [[position]];
+	float2 vTexSize [[user(locn0)]];
+	float2 tc [[user(locn1)]];
+	float4 xyp_1_2_3 [[user(locn2)]];
+	float4 xyp_5_10_15 [[user(locn3)]];
+	float4 xyp_6_7_8 [[user(locn4)]];
+	float4 xyp_9_14_9 [[user(locn5)]];
+	float4 xyp_11_12_13 [[user(locn6)]];
+	float4 xyp_16_17_18 [[user(locn7)]];
+	float4 xyp_21_22_23 [[user(locn8)]];
+};
+
+float4 Fetch(float2 uv, texture2d<float> uTexture, sampler uTexture_smplr)
+{
+	return uTexture.sample(uTexture_smplr, uv);
+}
+
+bool4 _and_(bool4 A, bool4 B)
+{
+	return bool4(A.x && B.x, A.y && B.y, A.z && B.z, A.w && B.w);
+}
+
+bool4 _or_(bool4 A, bool4 B)
+{
+	return bool4(A.x || B.x, A.y || B.y, A.z || B.z, A.w || B.w);
+}
+
+float4 lum_to(float4 v0, float4 v1, float4 v2, float4 v3)
+{
+	return float4(dot(lum, v0.xyz) + v0.w, dot(lum, v1.xyz) + v1.w, dot(lum, v2.xyz) + v2.w, dot(lum, v3.xyz) + v3.w);
+}
+
+float4 lum_df(float4 A, float4 B)
+{
+	return abs(A - B);
+}
+
+bool4 lum_eq(float4 A, float4 B)
+{
+	return (lum_df(A, B) < threshold);
+}
+
+float4 lum_wd(float4 a, float4 b, float4 c, float4 d, float4 e, float4 f, float4 g, float4 h)
+{
+	return lum_df(a, b) + lum_df(a, c) + lum_df(d, e) + lum_df(d, f) + 4.0 * lum_df(g, h);
+}
+
+float c_df(float4 c1, float4 c2)
+{
+	float4 df = abs(c1 - c2);
+	return df.x + df.y + df.z + df.w;
+}
+
+fragment float4 FSMain(FsIn _in [[stage_in]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
+{
+	float4 COLOR = float4(0);
+	float4 P1 = Fetch(_in.xyp_1_2_3.xw, uTexture, uTexture_smplr);
+	float4 P2 = Fetch(_in.xyp_1_2_3.yw, uTexture, uTexture_smplr);
+	float4 P3 = Fetch(_in.xyp_1_2_3.zw, uTexture, uTexture_smplr);
+	float4 P6 = Fetch(_in.xyp_6_7_8.xw, uTexture, uTexture_smplr);
+	float4 P7 = Fetch(_in.xyp_6_7_8.yw, uTexture, uTexture_smplr);
+	float4 P8 = Fetch(_in.xyp_6_7_8.zw, uTexture, uTexture_smplr);
+	float4 P11 = Fetch(_in.xyp_11_12_13.xw, uTexture, uTexture_smplr);
+	float4 P12 = Fetch(_in.xyp_11_12_13.yw, uTexture, uTexture_smplr);
+	float4 P13 = Fetch(_in.xyp_11_12_13.zw, uTexture, uTexture_smplr);
+	float4 P16 = Fetch(_in.xyp_16_17_18.xw, uTexture, uTexture_smplr);
+	float4 P17 = Fetch(_in.xyp_16_17_18.yw, uTexture, uTexture_smplr);
+	float4 P18 = Fetch(_in.xyp_16_17_18.zw, uTexture, uTexture_smplr);
+	float4 P21 = Fetch(_in.xyp_21_22_23.xw, uTexture, uTexture_smplr);
+	float4 P22 = Fetch(_in.xyp_21_22_23.yw, uTexture, uTexture_smplr);
+	float4 P23 = Fetch(_in.xyp_21_22_23.zw, uTexture, uTexture_smplr);
+	float4 P5 = Fetch(_in.xyp_5_10_15.xy, uTexture, uTexture_smplr);
+	float4 P10 = Fetch(_in.xyp_5_10_15.xz, uTexture, uTexture_smplr);
+	float4 P15 = Fetch(_in.xyp_5_10_15.xw, uTexture, uTexture_smplr);
+	float4 P9 = Fetch(_in.xyp_9_14_9.xy, uTexture, uTexture_smplr);
+	float4 P14 = Fetch(_in.xyp_9_14_9.xz, uTexture, uTexture_smplr);
+	float4 P19 = Fetch(_in.xyp_9_14_9.xw, uTexture, uTexture_smplr);
+	float4 p7 = lum_to(P7, P11, P17, P13);
+	float4 p8 = lum_to(P8, P6, P16, P18);
+	float4 p11 = p7.yzwx;
+	float4 p12 = lum_to(P12, P12, P12, P12);
+	float4 p13 = p7.wxyz;
+	float4 p14 = lum_to(P14, P2, P10, P22);
+	float4 p16 = p8.zwxy;
+	float4 p17 = p7.zwxy;
+	float4 p18 = p8.wxyz;
+	float4 p19 = lum_to(P19, P3, P5, P21);
+	float4 p22 = p14.wxyz;
+	float4 p23 = lum_to(P23, P9, P1, P15);
+	float2 fp = fract(_in.tc * _in.vTexSize);
+	float4 ma45 = smoothstep(C45 - M45, C45 + M45, Ai * fp.y + B45 * fp.x);
+	float4 ma30 = smoothstep(C30 - M30, C30 + M30, Ai * fp.y + B30 * fp.x);
+	float4 ma60 = smoothstep(C60 - M60, C60 + M60, Ai * fp.y + B60 * fp.x);
+	float4 marn = smoothstep(C45 - M45 + Mshift, C45 + M45 + Mshift, Ai * fp.y + B45 * fp.x);
+	float4 e45 = lum_wd(p12, p8, p16, p18, p22, p14, p17, p13);
+	float4 econt = lum_wd(p17, p11, p23, p13, p7, p19, p12, p18);
+	float4 e30 = lum_df(p13, p16);
+	float4 e60 = lum_df(p8, p17);
+	bool4 r45_1 = _and_((p12 != p13), (p12 != p17));
+	bool4 r45_2 = _and_((!lum_eq(p13, p7)), (!lum_eq(p13, p8)));
+	bool4 r45_3 = _and_((!lum_eq(p17, p11)), (!lum_eq(p17, p16)));
+	bool4 r45_4_1 = _and_((!lum_eq(p13, p14)), (!lum_eq(p13, p19)));
+	bool4 r45_4_2 = _and_((!lum_eq(p17, p22)), (!lum_eq(p17, p23)));
+	bool4 r45_4 = _and_(lum_eq(p12, p18), _or_(r45_4_1, r45_4_2));
+	bool4 r45_5 = _or_(lum_eq(p12, p16), lum_eq(p12, p8));
+	bool4 r45 = _and_(r45_1, _or_(_or_(_or_(r45_2, r45_3), r45_4), r45_5));
+	bool4 r30 = _and_((p12 != p16), (p11 != p16));
+	bool4 r60 = _and_((p12 != p8), (p7 != p8));
+	bool4 edr45 = _and_((e45 < econt), r45);
+	bool4 edrrn = (e45 <= econt);
+	bool4 edr30 = _and_((coef * e30 <= e60), r30);
+	bool4 edr60 = _and_((coef * e60 <= e30), r60);
+	float4 final45 = float4(_and_(_and_((!edr30), (!edr60)), edr45));
+	float4 final30 = float4(_and_(_and_(edr45, (!edr60)), edr30));
+	float4 final60 = float4(_and_(_and_(edr45, (!edr30)), edr60));
+	float4 final36 = float4(_and_(_and_(edr60, edr30), edr45));
+	float4 finalrn = float4(_and_((!edr45), edrrn));
+	float4 px = step(lum_df(p12, p17), lum_df(p12, p13));
+	float4 mac = final36 * max(ma30, ma60) + final30 * ma30 + final60 * ma60 + final45 * ma45 + finalrn * marn;
+	float4 res1 = P12;
+	res1 = mix(res1, mix(P13, P17, px.x), mac.x);
+	res1 = mix(res1, mix(P7, P13, px.y), mac.y);
+	res1 = mix(res1, mix(P11, P7, px.z), mac.z);
+	res1 = mix(res1, mix(P17, P11, px.w), mac.w);
+	float4 res2 = P12;
+	res2 = mix(res2, mix(P17, P11, px.w), mac.w);
+	res2 = mix(res2, mix(P11, P7, px.z), mac.z);
+	res2 = mix(res2, mix(P7, P13, px.y), mac.y);
+	res2 = mix(res2, mix(P13, P17, px.x), mac.x);
+	float4 res = mix(res1, res2, step(c_df(P12, res1), c_df(P12, res2)));
+	COLOR = clamp(res, float4(0.0), float4(1.0));
 	return COLOR;
 }
 )__SHDR__";
@@ -6064,8 +7651,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	COLOR = _in.vColor;
 	float opacity = COLOR.w;
 	float3 warp = legacyWarp(_in.vTexCoords, _globals);
-	float2 texturePos = warp.xy;
-	float4 texColor = uTexture.sample(uTexture_smplr, texturePos);
+	float4 texColor = uTexture.sample(uTexture_smplr, warp.xy);
 	float horizonOpacity = warp.z;
 	float4 horizonColorWithStars = float4(_globals.uHorizonColor.xyz, 1.0);
 	if (_globals.uHorizonColor.w > 0.0) {
@@ -6146,25 +7732,41 @@ struct FsIn
 	float4 vColor [[user(locn1)]];
 };
 
-float bayer2(float2 pixel)
+float ditherMatrix(float row, float column)
+{
+	float rowBit0 = (row - (2.0) * floor((row) / (2.0)));
+	float rowBit1 = (floor(row * 0.5) - (2.0) * floor((floor(row * 0.5)) / (2.0)));
+	float4 upper = mix(mix(float4(176.0, 226.0, 192.0, 243.0), float4(55.0, 106.0, 72.0, 123.0), rowBit0), mix(float4(209.0, 192.0, 226.0, 193.0), float4(89.0, 72.0, 106.0, 89.0), rowBit0), rowBit1);
+	float4 lower = mix(mix(float4(176.0, 227.0, 176.0, 227.0), float4(72.0, 106.0, 55.0, 106.0), rowBit0), mix(float4(210.0, 193.0, 210.0, 192.0), float4(105.0, 89.0, 89.0, 72.0), rowBit0), rowBit1);
+	float4 pairs = mix(upper, lower, step(4.0, row));
+	float pair = dot(pairs, step(abs(float4(floor(column * 0.5)) - float4(0.0, 1.0, 2.0, 3.0)), float4(0.5)));
+	float odd = floor(pair / 16.0);
+	return (column - (2.0) * floor((column) / (2.0))) > 0.5 ? odd : pair - odd * 16.0;
+}
+
+float3 ditherOffsets(float2 pixel)
 {
 	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	float shiftedRow = (pixel.y + 5.0 - (8.0) * floor((pixel.y + 5.0) / (8.0)));
+	float red = (ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0) / (16.0)));
+	float green = floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0) / (16.0))) * 0.5);
+	float blue = (ditherMatrix(pixel.y, pixel.x) + 3.0 - (16.0) * floor((ditherMatrix(pixel.y, pixel.x) + 3.0) / (16.0)));
+	return float3(red / 16.0, green / 8.0, blue / 16.0);
 }
 
-float bayer4(float2 pixel)
+float3 ditherToSteps(float3 rgb, float2 pixel)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
-}
-
-float3 reduceColors(float3 rgb, float2 pixel)
-{
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return min(floor(floor(rgb * 255.0 + float3(0.5)) / float3(8.0, 4.0, 8.0) + ditherOffsets(pixel)), float3(31.0, 63.0, 31.0));
 }
 
 float4 textureTexel(float2 texturePos, texture2d<float> uTexture, sampler uTexture_smplr)
 {
-	return uTexture.sample(uTexture_smplr, float2(texturePos.x, (floor(texturePos.y * 256.0) + 0.5) / 256.0));
+	return uTexture.sample(uTexture_smplr, (floor(texturePos * 256.0) + float2(0.5)) / 256.0);
+}
+
+float3 reduceTexelColors(float3 rgb, float2 pixel)
+{
+	return ditherToSteps(min(rgb, float3(247.0 / 255.0)), pixel) / float3(31.0, 63.0, 31.0);
 }
 
 float2 hash2D(float2 p)
@@ -6226,8 +7828,11 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	COLOR = _in.vColor;
 	float opacity = COLOR.w;
 	float3 warp = legacyWarp(_in.vTexCoords, _globals);
-	float2 texturePos = warp.xy;
-	float4 texColor = textureTexel(texturePos, uTexture, uTexture_smplr);
+	float pixelX = _in.vTexCoords.x * _globals.uViewSize.x - 0.5;
+	float sampleX = floor(pixelX * 0.25) * 4.0;
+	float2 sampleUV = float2((sampleX + 0.5) / _globals.uViewSize.x, _in.vTexCoords.y);
+	float2 nextSampleUV = float2((sampleX + 4.5) / _globals.uViewSize.x, _in.vTexCoords.y);
+	float4 texColor = mix(textureTexel(legacyWarp(sampleUV, _globals).xy, uTexture, uTexture_smplr), textureTexel(legacyWarp(nextSampleUV, _globals).xy, uTexture, uTexture_smplr), (pixelX - sampleX) * 0.25);
 	float horizonOpacity = warp.z;
 	float4 horizonColorWithStars = float4(_globals.uHorizonColor.xyz, 1.0);
 	if (_globals.uHorizonColor.w > 0.0) {
@@ -6237,7 +7842,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 		horizonColorWithStars += float4(addStarField(samplePosition * 7.0, 0.00008));
 	}
 	COLOR = mix(texColor, horizonColorWithStars, horizonOpacity * (1.0 - _globals.uHorizonOffset.z));
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = reduceTexelColors(COLOR.xyz, (_in.gl_FragCoord.xy - (8.0) * floor((_in.gl_FragCoord.xy) / (8.0))));
 	COLOR = float4(COLOR.xyz * opacity, opacity);
 	return COLOR;
 }
@@ -6259,7 +7864,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -6307,7 +7912,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -6401,10 +8006,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -6433,31 +8038,19 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 float4 keyedColor(float3 color, constant _Globals& _globals, texture2d<float> uTextureBehind, sampler uTextureBehind_smplr, thread FsIn& _in)
 {
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		return blendModeResult(_globals.uBlendMode, color, _globals.uOpacity, behind, _in.gl_FragCoord.xy);
 	}
 	float3 difference = abs(behind - _globals.uKeyColor.xyz);
@@ -6523,8 +8116,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	COLOR = _in.vColor;
 	float opacity = COLOR.w;
 	float3 warp = legacyWarp(_in.vTexCoords, _globals);
-	float2 texturePos = warp.xy;
-	float4 texColor = uTexture.sample(uTexture_smplr, texturePos);
+	float4 texColor = uTexture.sample(uTexture_smplr, warp.xy);
 	float horizonOpacity = warp.z;
 	float4 horizonColorWithStars = float4(_globals.uHorizonColor.xyz, 1.0);
 	if (_globals.uHorizonColor.w > 0.0) {
@@ -6662,8 +8254,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	COLOR = _in.vColor;
 	float opacity = COLOR.w;
 	float3 warp = plusWarp(_in.vTexCoords, _globals);
-	float2 texturePos = warp.xy;
-	float4 texColor = uTexture.sample(uTexture_smplr, texturePos);
+	float4 texColor = uTexture.sample(uTexture_smplr, warp.xy);
 	float horizonOpacity = warp.z;
 	float4 horizonColorWithStars = float4(_globals.uHorizonColor.xyz, 1.0);
 	if (_globals.uHorizonColor.w > 0.0) {
@@ -6744,25 +8335,41 @@ struct FsIn
 	float4 vColor [[user(locn1)]];
 };
 
-float bayer2(float2 pixel)
+float ditherMatrix(float row, float column)
+{
+	float rowBit0 = (row - (2.0) * floor((row) / (2.0)));
+	float rowBit1 = (floor(row * 0.5) - (2.0) * floor((floor(row * 0.5)) / (2.0)));
+	float4 upper = mix(mix(float4(176.0, 226.0, 192.0, 243.0), float4(55.0, 106.0, 72.0, 123.0), rowBit0), mix(float4(209.0, 192.0, 226.0, 193.0), float4(89.0, 72.0, 106.0, 89.0), rowBit0), rowBit1);
+	float4 lower = mix(mix(float4(176.0, 227.0, 176.0, 227.0), float4(72.0, 106.0, 55.0, 106.0), rowBit0), mix(float4(210.0, 193.0, 210.0, 192.0), float4(105.0, 89.0, 89.0, 72.0), rowBit0), rowBit1);
+	float4 pairs = mix(upper, lower, step(4.0, row));
+	float pair = dot(pairs, step(abs(float4(floor(column * 0.5)) - float4(0.0, 1.0, 2.0, 3.0)), float4(0.5)));
+	float odd = floor(pair / 16.0);
+	return (column - (2.0) * floor((column) / (2.0))) > 0.5 ? odd : pair - odd * 16.0;
+}
+
+float3 ditherOffsets(float2 pixel)
 {
 	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	float shiftedRow = (pixel.y + 5.0 - (8.0) * floor((pixel.y + 5.0) / (8.0)));
+	float red = (ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 3.0 - (8.0) * floor((pixel.x + 3.0) / (8.0)))) + 12.0) / (16.0)));
+	float green = floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0 - (16.0) * floor((ditherMatrix(shiftedRow, (pixel.x + 1.0 - (8.0) * floor((pixel.x + 1.0) / (8.0)))) + 9.0) / (16.0))) * 0.5);
+	float blue = (ditherMatrix(pixel.y, pixel.x) + 3.0 - (16.0) * floor((ditherMatrix(pixel.y, pixel.x) + 3.0) / (16.0)));
+	return float3(red / 16.0, green / 8.0, blue / 16.0);
 }
 
-float bayer4(float2 pixel)
+float3 ditherToSteps(float3 rgb, float2 pixel)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
-}
-
-float3 reduceColors(float3 rgb, float2 pixel)
-{
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return min(floor(floor(rgb * 255.0 + float3(0.5)) / float3(8.0, 4.0, 8.0) + ditherOffsets(pixel)), float3(31.0, 63.0, 31.0));
 }
 
 float4 textureTexel(float2 texturePos, texture2d<float> uTexture, sampler uTexture_smplr)
 {
-	return uTexture.sample(uTexture_smplr, float2(texturePos.x, (floor(texturePos.y * 256.0) + 0.5) / 256.0));
+	return uTexture.sample(uTexture_smplr, (floor(texturePos * 256.0) + float2(0.5)) / 256.0);
+}
+
+float3 reduceTexelColors(float3 rgb, float2 pixel)
+{
+	return ditherToSteps(min(rgb, float3(247.0 / 255.0)), pixel) / float3(31.0, 63.0, 31.0);
 }
 
 float2 hash2D(float2 p)
@@ -6822,8 +8429,11 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	COLOR = _in.vColor;
 	float opacity = COLOR.w;
 	float3 warp = plusWarp(_in.vTexCoords, _globals);
-	float2 texturePos = warp.xy;
-	float4 texColor = textureTexel(texturePos, uTexture, uTexture_smplr);
+	float pixelX = _in.vTexCoords.x * _globals.uViewSize.x - 0.5;
+	float sampleX = floor(pixelX * 0.25) * 4.0;
+	float2 sampleUV = float2((sampleX + 0.5) / _globals.uViewSize.x, _in.vTexCoords.y);
+	float2 nextSampleUV = float2((sampleX + 4.5) / _globals.uViewSize.x, _in.vTexCoords.y);
+	float4 texColor = mix(textureTexel(plusWarp(sampleUV, _globals).xy, uTexture, uTexture_smplr), textureTexel(plusWarp(nextSampleUV, _globals).xy, uTexture, uTexture_smplr), (pixelX - sampleX) * 0.25);
 	float horizonOpacity = warp.z;
 	float4 horizonColorWithStars = float4(_globals.uHorizonColor.xyz, 1.0);
 	if (_globals.uHorizonColor.w > 0.0) {
@@ -6833,7 +8443,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 		horizonColorWithStars += float4(addStarField(samplePosition * 7.0, 0.00008));
 	}
 	COLOR = mix(texColor, horizonColorWithStars, horizonOpacity * (1.0 - _globals.uHorizonOffset.z));
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = reduceTexelColors(COLOR.xyz, (_in.gl_FragCoord.xy - (8.0) * floor((_in.gl_FragCoord.xy) / (8.0))));
 	COLOR = float4(COLOR.xyz * opacity, opacity);
 	return COLOR;
 }
@@ -6855,7 +8465,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -6903,7 +8513,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -6997,10 +8607,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -7029,31 +8639,19 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 float4 keyedColor(float3 color, constant _Globals& _globals, texture2d<float> uTextureBehind, sampler uTextureBehind_smplr, thread FsIn& _in)
 {
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		return blendModeResult(_globals.uBlendMode, color, _globals.uOpacity, behind, _in.gl_FragCoord.xy);
 	}
 	float3 difference = abs(behind - _globals.uKeyColor.xyz);
@@ -7117,8 +8715,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	COLOR = _in.vColor;
 	float opacity = COLOR.w;
 	float3 warp = plusWarp(_in.vTexCoords, _globals);
-	float2 texturePos = warp.xy;
-	float4 texColor = uTexture.sample(uTexture_smplr, texturePos);
+	float4 texColor = uTexture.sample(uTexture_smplr, warp.xy);
 	float horizonOpacity = warp.z;
 	float4 horizonColorWithStars = float4(_globals.uHorizonColor.xyz, 1.0);
 	if (_globals.uHorizonColor.w > 0.0) {
@@ -7289,25 +8886,19 @@ struct FsIn
 	float4 vColor [[user(locn1)]];
 };
 
-float bayer2(float2 pixel)
+float3 truncateToSteps(float3 rgb)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	return floor(floor(rgb * 255.0 + float3(0.5)) / float3(8.0, 4.0, 8.0));
 }
 
-float bayer4(float2 pixel)
+float3 truncateColorBytes(float3 rgb)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
-}
-
-float3 reduceColors(float3 rgb, float2 pixel)
-{
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return truncateToSteps(rgb) / float3(31.0, 63.0, 31.0);
 }
 
 float4 textureTexel(float2 texturePos, texture2d<float> uTexture, sampler uTexture_smplr)
 {
-	return uTexture.sample(uTexture_smplr, float2(texturePos.x, (floor(texturePos.y * 256.0) + 0.5) / 256.0));
+	return uTexture.sample(uTexture_smplr, (floor(texturePos * 256.0) + float2(0.5)) / 256.0);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
@@ -7325,7 +8916,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	float2 texturePos = float2(texel.x / 256.0, 1.0 - texel.y / 256.0);
 	float4 texColor = textureTexel(texturePos, uTexture, uTexture_smplr);
 	COLOR = mix(texColor, float4(_globals.uHorizonColor.xyz, 1.0), fade * _globals.uCylinder.z);
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = truncateColorBytes(COLOR.xyz);
 	COLOR = float4(COLOR.xyz * opacity, opacity);
 	return COLOR;
 }
@@ -7347,7 +8938,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -7395,7 +8986,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -7489,10 +9080,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -7521,31 +9112,19 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 float4 keyedColor(float3 color, constant _Globals& _globals, texture2d<float> uTextureBehind, sampler uTextureBehind_smplr, thread FsIn& _in)
 {
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		return blendModeResult(_globals.uBlendMode, color, _globals.uOpacity, behind, _in.gl_FragCoord.xy);
 	}
 	float3 difference = abs(behind - _globals.uKeyColor.xyz);
@@ -7900,25 +9479,19 @@ struct FsIn
 	float4 vColor [[user(locn1)]];
 };
 
-float bayer2(float2 pixel)
+float3 truncateToSteps(float3 rgb)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	return floor(floor(rgb * 255.0 + float3(0.5)) / float3(8.0, 4.0, 8.0));
 }
 
-float bayer4(float2 pixel)
+float3 truncateColorBytes(float3 rgb)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
-}
-
-float3 reduceColors(float3 rgb, float2 pixel)
-{
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return truncateToSteps(rgb) / float3(31.0, 63.0, 31.0);
 }
 
 float4 textureTexel(float2 texturePos, texture2d<float> uTexture, sampler uTexture_smplr)
 {
-	return uTexture.sample(uTexture_smplr, float2(texturePos.x, (floor(texturePos.y * 256.0) + 0.5) / 256.0));
+	return uTexture.sample(uTexture_smplr, (floor(texturePos * 256.0) + float2(0.5)) / 256.0);
 }
 
 float2 hash2D(float2 p)
@@ -7990,7 +9563,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 		horizonColorWithStars += float4(addStarField(samplePosition * 7.0, 0.00008));
 	}
 	COLOR = mix(texColor, horizonColorWithStars, horizonOpacity * _globals.uTunnel.z);
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = truncateColorBytes(COLOR.xyz);
 	COLOR = float4(COLOR.xyz * opacity, opacity);
 	return COLOR;
 }
@@ -8012,7 +9585,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -8060,7 +9633,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -8154,10 +9727,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -8186,31 +9759,19 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 float4 keyedColor(float3 color, constant _Globals& _globals, texture2d<float> uTextureBehind, sampler uTextureBehind_smplr, thread FsIn& _in)
 {
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		return blendModeResult(_globals.uBlendMode, color, _globals.uOpacity, behind, _in.gl_FragCoord.xy);
 	}
 	float3 difference = abs(behind - _globals.uKeyColor.xyz);
@@ -8496,25 +10057,19 @@ struct FsIn
 	float4 vColor [[user(locn1)]];
 };
 
-float bayer2(float2 pixel)
+float3 truncateToSteps(float3 rgb)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	return floor(floor(rgb * 255.0 + float3(0.5)) / float3(8.0, 4.0, 8.0));
 }
 
-float bayer4(float2 pixel)
+float3 truncateColorBytes(float3 rgb)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
-}
-
-float3 reduceColors(float3 rgb, float2 pixel)
-{
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return truncateToSteps(rgb) / float3(31.0, 63.0, 31.0);
 }
 
 float4 textureTexel(float2 texturePos, texture2d<float> uTexture, sampler uTexture_smplr)
 {
-	return uTexture.sample(uTexture_smplr, float2(texturePos.x, (floor(texturePos.y * 256.0) + 0.5) / 256.0));
+	return uTexture.sample(uTexture_smplr, (floor(texturePos * 256.0) + float2(0.5)) / 256.0);
 }
 
 float2 hash2D(float2 p)
@@ -8585,7 +10140,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 		horizonColorWithStars += float4(addStarField(samplePosition * 7.0, 0.00008));
 	}
 	COLOR = mix(texColor, horizonColorWithStars, horizonOpacity * _globals.uTunnel.z);
-	COLOR.xyz = reduceColors(COLOR.xyz, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	COLOR.xyz = truncateColorBytes(COLOR.xyz);
 	COLOR = float4(COLOR.xyz * opacity, opacity);
 	return COLOR;
 }
@@ -8607,7 +10162,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -8655,7 +10210,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -8749,10 +10304,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -8781,31 +10336,19 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 float4 keyedColor(float3 color, constant _Globals& _globals, texture2d<float> uTextureBehind, sampler uTextureBehind_smplr, thread FsIn& _in)
 {
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		return blendModeResult(_globals.uBlendMode, color, _globals.uOpacity, behind, _in.gl_FragCoord.xy);
 	}
 	float3 difference = abs(behind - _globals.uKeyColor.xyz);
@@ -9032,20 +10575,14 @@ struct FsIn
 	float4 vColor [[user(locn1)]];
 };
 
-float bayer2(float2 pixel)
+float3 truncateToSteps(float3 rgb)
 {
-	pixel = floor(pixel);
-	return fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
+	return floor(floor(rgb * 255.0 + float3(0.5)) / float3(8.0, 4.0, 8.0));
 }
 
-float bayer4(float2 pixel)
+float3 truncateColorBytes(float3 rgb)
 {
-	return bayer2(pixel * 0.5) * 0.25 + bayer2(pixel);
-}
-
-float3 reduceColors(float3 rgb, float2 pixel)
-{
-	return floor(rgb * float3(31.0, 63.0, 31.0) + float3(bayer4(pixel))) / float3(31.0, 63.0, 31.0);
+	return truncateToSteps(rgb) / float3(31.0, 63.0, 31.0);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]])
@@ -9058,7 +10595,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	float2 texel = (pos + moved - (256.0) * floor((pos + moved) / (256.0)));
 	float2 texturePos = float2((texel.x + 0.5) / 256.0, 1.0 - (texel.y + 0.5) / 256.0);
 	float3 color = uTexture.sample(uTexture_smplr, texturePos).xyz;
-	color = reduceColors(color, (_in.gl_FragCoord.xy - (4.0) * floor((_in.gl_FragCoord.xy) / (4.0))));
+	color = truncateColorBytes(color);
 	COLOR = float4(color * opacity, opacity);
 	return COLOR;
 }
@@ -9079,7 +10616,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -9126,7 +10663,7 @@ struct _Globals
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
 	float uOpacity;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -9220,10 +10757,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -9252,31 +10789,19 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 float4 keyedColor(float3 color, constant _Globals& _globals, texture2d<float> uTextureBehind, sampler uTextureBehind_smplr, thread FsIn& _in)
 {
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		return blendModeResult(_globals.uBlendMode, color, _globals.uOpacity, behind, _in.gl_FragCoord.xy);
 	}
 	float3 difference = abs(behind - _globals.uKeyColor.xyz);
@@ -9588,7 +11113,7 @@ struct _Globals
 	float4x4 uViewMatrix;
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -9636,7 +11161,7 @@ struct _Globals
 	float4x4 uViewMatrix;
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -9731,10 +11256,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -9763,25 +11288,13 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(0)]], sampler uTexture_smplr [[sampler(0)]], texture2d<float> uTextureBehind [[texture(1)]], sampler uTextureBehind_smplr [[sampler(1)]])
@@ -9790,7 +11303,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	float4 src = uTexture.sample(uTexture_smplr, _in.vTexCoords);
 	float4 tile = src;
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		float4 tinted = tile * _in.vColor;
 		COLOR = blendModeResult(_globals.uBlendMode, tinted.xyz, tinted.w, behind, _in.gl_FragCoord.xy);
 	} else {
@@ -9812,7 +11325,7 @@ struct _Globals
 	float4x4 uViewMatrix;
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct InstanceBlock
@@ -9860,7 +11373,7 @@ struct _Globals
 	float4x4 uViewMatrix;
 	float2 uTargetSizeInv;
 	float4 uKeyColor;
-	float2 uBlendMode;
+	float uBlendMode;
 };
 
 struct FsIn
@@ -9955,10 +11468,10 @@ float3 blendModeColor(float mode, float3 s, float3 d)
 														return abs(s - d);
 													} else {
 														if (mode < 16.5) {
-															return min(d / max(float3(1.0) - s, float3(0.0001)), float3(1.0));
+															return min(s + d, float3(1.0));
 														} else {
 															if (mode < 17.5) {
-																return float3(1.0) - min((float3(1.0) - d) / max(s, float3(0.0001)), float3(1.0));
+																return max(s + d - float3(256.0 / 255.0), float3(0.0));
 															} else {
 																return s + d - 2.0 * s * d;
 															}
@@ -9987,25 +11500,13 @@ float blendModeAlpha(float mode, float alpha, float2 pixel)
 	return alpha;
 }
 
-float blendBayer4(float2 pixel)
+float4 blendModeResult(float mode, float3 s, float a, float3 d, float2 pixel)
 {
-	pixel = floor(pixel);
-	float2 coarsePixel = floor(pixel * 0.5);
-	float coarse = fract(coarsePixel.x * 0.5 + coarsePixel.y * coarsePixel.y * 0.75);
-	float fine = fract(pixel.x * 0.5 + pixel.y * pixel.y * 0.75);
-	return coarse * 0.25 + fine;
-}
-
-float4 blendModeResult(float2 mode, float3 s, float a, float3 d, float2 pixel)
-{
-	a = blendModeAlpha(mode.x, a, pixel);
-	if (mode.y > 0.5) {
-		a = step(blendBayer4(pixel) + 0.03125, a);
-	}
-	if (mode.x < 4.5) {
+	a = blendModeAlpha(mode, a, pixel);
+	if (mode < 4.5) {
 		return float4(s * a, a);
 	}
-	return float4(blendModeColor(mode.x, s, d), a);
+	return float4(blendModeColor(mode, s, d), a);
 }
 
 fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buffer(0)]], texture2d<float> uTexture [[texture(1)]], sampler uTexture_smplr [[sampler(1)]], texture2d<float> uTexturePalette [[texture(0)]], sampler uTexturePalette_smplr [[sampler(0)]], texture2d<float> uTextureBehind [[texture(2)]], sampler uTextureBehind_smplr [[sampler(2)]])
@@ -10018,7 +11519,7 @@ fragment float4 FSMain(FsIn _in [[stage_in]], constant _Globals& _globals [[buff
 	float4 paletteColor = uTexturePalette.sample(uTexturePalette_smplr, float2(palX, palY));
 	float4 tile = float4(paletteColor.xyz, paletteColor.w * src.w);
 	float3 behind = uTextureBehind.sample(uTextureBehind_smplr, _in.gl_FragCoord.xy * _globals.uTargetSizeInv).xyz;
-	if (_globals.uBlendMode.x > 0.5) {
+	if (_globals.uBlendMode > 0.5) {
 		float4 tinted = tile * _in.vColor;
 		COLOR = blendModeResult(_globals.uBlendMode, tinted.xyz, tinted.w, behind, _in.gl_FragCoord.xy);
 	} else {

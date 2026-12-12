@@ -57,7 +57,7 @@ namespace Jazz2::Scripting
 	}
 	std::uint32_t LevelScriptLoader::GetActiveGameTicks() {
 		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
-		return std::uint32_t(std::max(_this->_onLevelUpdateLastFrame, 0));
+		return std::uint32_t(std::max<std::int32_t>(_this->_onLevelUpdateLastFrame, 0));
 	}
 
 	String getLevelFileName() {
@@ -258,8 +258,7 @@ namespace Jazz2::Scripting
 				}
 			}
 		} else if (command == "maxresolution"_s) {
-			// Only reported back by jjResolutionMaxWidth/Height, the view of the game is never larger than a script expects
-			// and has no trails to avoid - a script shrinking it would ask again after every change
+			// Reported back by jjResolutionMaxWidth/Height, it limits a larger view but never shrinks the default one
 			auto size = argument.partition('x');
 			char* endW = nullptr;
 			char* endH = nullptr;
@@ -271,6 +270,7 @@ namespace Jazz2::Scripting
 				_maxResolution = Vector2i(std::int32_t(w), std::int32_t(h));
 				checkedMaxSubVideoWidth = _maxResolution.X;
 				checkedMaxSubVideoHeight = _maxResolution.Y;
+				_levelHandler->SetMaxViewSize(_maxResolution);
 			}
 		} else if (command == "difficulty"_s) {
 			std::int32_t value = -1;
@@ -474,16 +474,22 @@ namespace Jazz2::Scripting
 		return (mapped != Keys::Unknown && input.GetKeyboardState().IsKeyDown(mapped));
 	}
 
-	// The position of the mouse in the view of the game, which the window shows scaled
+	// The position of the mouse in the view of the game, in the coordinates of the HUD while it's drawn
 	static Vector2i GetCursorInView() {
 		auto owner = ScriptLoader::FromActiveContext<LevelScriptLoader>();
 		auto& mouse = theApplication().GetInputManager().GetMouseState();
 		Vector2i windowSize = theApplication().GetResolution();
-		Vector2i viewSize = owner->GetLevelHandler()->GetViewSize();
+		LevelHandler* levelHandler = owner->GetLevelHandler();
+		bool inHud = owner->IsDrawingHud();
+		Vector2i viewSize = (inHud ? levelHandler->GetViewSize() : levelHandler->GetSceneViewSize());
 		if (windowSize.X <= 0 || windowSize.Y <= 0 || viewSize.X <= 0 || viewSize.Y <= 0) {
 			return Vector2i(mouse.X, mouse.Y);
 		}
-		return Vector2i(mouse.X * viewSize.X / windowSize.X, mouse.Y * viewSize.Y / windowSize.Y);
+		Vector2i pos = Vector2i(mouse.X * viewSize.X / windowSize.X, mouse.Y * viewSize.Y / windowSize.Y);
+		if (!inHud) {
+			pos.X -= levelHandler->GetGameArea().X;
+		}
+		return pos;
 	}
 
 	std::int32_t getCursorX() {
@@ -782,14 +788,27 @@ namespace Jazz2::Scripting
 		engine->RegisterGlobalFunction("bool get_jjVerticalSplitscreen()", asFUNCTION(getSplitscreenType), asCALL_CDECL);
 		engine->RegisterGlobalFunction("bool set_jjVerticalSplitscreen(bool)", asFUNCTION(setSplitscreenType), asCALL_CDECL);
 
+		// There's no aiming by the mouse, scripts aim by the keys then (SE weapons ask for both)
+		static bool allowsMouseAim = true, mouseAim = false;
+		/**
+		 * @brief Whether the server allows aiming by the mouse
+		 *
+		 * Always `true`, as JJ2+ has it by default.
+		 */
+		engine->RegisterGlobalProperty("const bool jjAllowsMouseAim", &allowsMouseAim);
+		/**
+		 * @brief Whether the local player aims by the mouse
+		 *
+		 * Always `false`, the game has no aiming by the mouse.
+		 */
+		engine->RegisterGlobalProperty("const bool jjMouseAim", &mouseAim);
+
 		// TODO
-		/*engine->RegisterGlobalProperty("const bool jjAllowsMouseAim", &checkedAllowMouseAim);
-		engine->RegisterGlobalProperty("const bool jjAllowsReady", &checkedAllowReady);
+		/*engine->RegisterGlobalProperty("const bool jjAllowsReady", &checkedAllowReady);
 		engine->RegisterGlobalProperty("const bool jjAllowsWalljump", &checkedAllowWalljump);
 		engine->RegisterGlobalProperty("const bool jjAlwaysRunning", &alwaysRunning);
 		engine->RegisterGlobalProperty("const bool jjAutoWeaponChange", &weaponChange);
 		engine->RegisterGlobalProperty("const bool jjFriendlyFire", &checkedFriendlyFire);
-		engine->RegisterGlobalProperty("const bool jjMouseAim", &mouseAim);
 		engine->RegisterGlobalProperty("const bool jjNoBlink", &checkedNoBlink);
 		engine->RegisterGlobalProperty("const bool jjNoMovement", &checkedNoMovement);
 		engine->RegisterGlobalProperty("const bool jjQuirks", &testQuirksMode);

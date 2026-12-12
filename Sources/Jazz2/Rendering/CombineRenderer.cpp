@@ -274,8 +274,10 @@ namespace Jazz2::Rendering
 		// this viewport has water - on the console tiers that is not cosmetic bookkeeping but the mechanism: the
 		// water is a fixed_function block of the water program, and the plain Combine has none. The software
 		// backend keeps its own richer per-row water from the queued light either way.
-		const float viewWaterLevel = (_owner->_levelHandler->_waterLevel - _owner->_cameraPos.Y) * _owner->_cameraScale + _bounds.H * 0.5f;
-		const bool viewHasWater = (viewWaterLevel < _bounds.H && !_owner->_levelHandler->_waterHidden);
+		// In the pixels the camera draws in, see PlayerViewport::GetWaterView()
+		const float viewH = _owner->GetWaterViewSize().Y;
+		const float viewWaterLevel = _owner->GetViewWaterLevel();
+		const bool viewHasWater = (viewWaterLevel < viewH && !_owner->_levelHandler->_waterHidden);
 		const bool waterProgramReady = (_owner->_levelHandler->_combineWithWaterShader != nullptr);
 		// The water drawn mid-scene (see PlayerViewport::DrawWater()) leaves only the darkness above it to the plain Combine
 		const bool waterInScene = _owner->IsWaterInScene();
@@ -292,7 +294,7 @@ namespace Jazz2::Rendering
 		// The plain Combine has the darkness above deep water too, a waterline below the view leaves it out
 		auto* waterLevelUniform = command.GetMaterial().Uniform("uWaterLevel");
 		if (waterLevelUniform != nullptr) {
-			waterLevelUniform->SetFloatValue(viewHasWater ? viewWaterLevel / _bounds.H : 1.0f);
+			waterLevelUniform->SetFloatValue(viewHasWater ? viewWaterLevel / viewH : 1.0f);
 		}
 		if (viewHasWater) {
 			// Read back by NAME on the console tiers (uniform_float(uWaterLevel) / uniform_vec4(uAmbientColor)),
@@ -316,8 +318,10 @@ namespace Jazz2::Rendering
 		renderQueue.AddCommand(&command);
 		return true;
 #else
-		float viewWaterLevel = (_owner->_levelHandler->_waterLevel - _owner->_cameraPos.Y) * _owner->_cameraScale + _bounds.H * 0.5f;
-		bool viewHasWater = (viewWaterLevel < _bounds.H && !_owner->_levelHandler->_waterHidden);
+		// In the pixels the camera draws in, see PlayerViewport::GetWaterView()
+		const float viewH = _owner->GetWaterViewSize().Y;
+		float viewWaterLevel = _owner->GetViewWaterLevel();
+		bool viewHasWater = (viewWaterLevel < viewH && !_owner->_levelHandler->_waterHidden);
 		// The water drawn mid-scene (see PlayerViewport::DrawWater()) leaves only the darkness above it to the plain Combine
 		const bool waterInScene = (viewHasWater && _owner->IsWaterInScene());
 		auto& command = (viewHasWater && !waterInScene ? _renderCommandWithWater : _renderCommand);
@@ -353,7 +357,7 @@ namespace Jazz2::Rendering
 		command.GetMaterial().Uniform("uTime")->SetFloatValue(_owner->_levelHandler->_elapsedFrames * 0.0018f);
 
 		if (&command == &_renderCommand) {
-			command.GetMaterial().Uniform("uWaterLevel")->SetFloatValue(waterInScene ? viewWaterLevel / _bounds.H : 1.0f);
+			command.GetMaterial().Uniform("uWaterLevel")->SetFloatValue(waterInScene ? viewWaterLevel / viewH : 1.0f);
 			if (waterInScene) {
 				command.GetMaterial().Uniform("uWavePhase")->SetFloatVector(_owner->GetWaterView().WavePhase.Data());
 			}
@@ -361,7 +365,7 @@ namespace Jazz2::Rendering
 			const PlayerViewport::WaterView water = _owner->GetWaterView();
 			const Vector3f& top = _owner->_levelHandler->_waterColorTop;
 			const Vector3f& bottom = _owner->_levelHandler->_waterColorBottom;
-			command.GetMaterial().Uniform("uWaterLevel")->SetFloatValue(viewWaterLevel / _bounds.H);
+			command.GetMaterial().Uniform("uWaterLevel")->SetFloatValue(viewWaterLevel / viewH);
 			command.GetMaterial().Uniform("uCameraPos")->SetFloatValue(water.CameraPos.X, water.CameraPos.Y);
 			command.GetMaterial().Uniform("uWavePhase")->SetFloatVector(water.WavePhase.Data());
 			command.GetMaterial().Uniform("uWaterBase")->SetFloatVector(water.Base.Data());
@@ -499,9 +503,9 @@ namespace Jazz2::Rendering
 		// themselves are smooth cubic falloffs with nothing sharp to lose.
 		constexpr std::int32_t Scale = 4;
 #elif defined(RHI_SOFTWARE_REDUCED_DETAIL)
-		// Reduced detail of the software renderer (see NCINE_RHI_SOFTWARE_REDUCED_DETAIL): a quarter of the
-		// texels. Its combine samples the map point-wise, so lights show the coarser texels as steps.
-		constexpr std::int32_t Scale = 4;
+		// Reduced detail of the software renderer (see NCINE_RHI_SOFTWARE_REDUCED_DETAIL): a texel for 8x8 pixels, as the
+		// original game's cells, a sixteenth of the texels. Its combine interpolates between their centers both ways.
+		constexpr std::int32_t Scale = 8;
 #else
 		constexpr std::int32_t Scale = 2;
 #endif
@@ -745,8 +749,9 @@ namespace Jazz2::Rendering
 		);
 #if defined(RHI_LIGHTING_LIT_SPANS)
 		// Outside the spans the lights reached this frame every texel holds exactly the reset value, which a device
-		// that keeps its converted lightmap between frames does not have to convert again (see RhiFwd.h)
-		RHI::Device::SetPendingLightmapSpans(_swLitSpans.data(), ambientLevel);
+		// that keeps its converted lightmap between frames does not have to convert again, and which the software
+		// combine doesn't have to look at when it changes nothing (see RhiFwd.h)
+		RHI::Device::SetPendingLightmapSpans(_swLitSpans.data(), ambientLevel, ambientBrightness);
 #endif
 		return true;
 	}

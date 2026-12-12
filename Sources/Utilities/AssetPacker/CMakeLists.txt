@@ -29,8 +29,10 @@ target_include_directories(AssetPacker PRIVATE
 
 # The packer does no networking, and WebRequest would drag in libcurl for nothing. Nor does it open files picked in a
 # browser, which is what EmscriptenFileStream is for - and that one needs the asynchronous runtime the game is linked with.
+# Thread is added back below where the tool runs threads.
 set(ASSET_PACKER_SHARED_SOURCES ${SHARED_SOURCES})
-list(REMOVE_ITEM ASSET_PACKER_SHARED_SOURCES ${NCINE_SOURCE_DIR}/Shared/IO/WebRequest.cpp ${NCINE_SOURCE_DIR}/Shared/IO/EmscriptenFileStream.cpp)
+list(REMOVE_ITEM ASSET_PACKER_SHARED_SOURCES ${NCINE_SOURCE_DIR}/Shared/IO/WebRequest.cpp ${NCINE_SOURCE_DIR}/Shared/IO/EmscriptenFileStream.cpp
+	${NCINE_SOURCE_DIR}/Shared/Threading/Thread.cpp)
 
 set(SOURCES
 	Main.cpp
@@ -40,6 +42,8 @@ set(SOURCES
 	ContentFilter.h
 	DiscImage.cpp
 	DiscImage.h
+	DosArchive.cpp
+	DosArchive.h
 	FontPacker.cpp
 	FontPacker.h
 	Iso9660.cpp
@@ -149,6 +153,16 @@ if(TARGET ZLIB::ZLIB)
 	target_link_libraries(AssetPacker PRIVATE ZLIB::ZLIB)
 	target_compile_definitions(AssetPacker PRIVATE "WITH_ZLIB")
 
+	# The ZIP archive the MS-DOS build is handed out in, which "swap-content" rewrites (see DosArchive.h)
+	target_sources(AssetPacker PRIVATE
+		${NCINE_SOURCE_DIR}/Jazz2/Utils/ZipArchive.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Utils/ZipArchive.h
+		${NCINE_SOURCE_DIR}/Jazz2/Utils/ZipFormat.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Utils/ZipFormat.h
+		${NCINE_SOURCE_DIR}/Jazz2/Utils/ZipWriter.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Utils/ZipWriter.h)
+	target_compile_definitions(AssetPacker PRIVATE "WITH_ZIP_ARCHIVES")
+
 	# The prebuilt Windows zlib is a DLL, and the deployment step in "ncine_extra_sources.cmake" copies the
 	# runtime dependencies next to the game only, so the tool has to bring its own copy - without it the
 	# executable doesn't even start. The imported target is a static library or an interface on every other
@@ -163,17 +177,19 @@ if(TARGET ZLIB::ZLIB)
 endif()
 if(TARGET Threads::Threads)
 	target_link_libraries(AssetPacker PRIVATE Threads::Threads)
-	# The levels and tilesets are converted several at once (see AssetConverter::ConvertLevels()), the web version
-	# stays single-threaded, see below
-	if(NOT EMSCRIPTEN)
-		target_compile_definitions(AssetPacker PRIVATE "WITH_THREADS")
-		target_sources(AssetPacker PRIVATE ${NCINE_SOURCE_DIR}/nCine/Threading/Thread.cpp)
-		if(WIN32)
-			target_sources(AssetPacker PRIVATE ${NCINE_SOURCE_DIR}/nCine/Threading/WindowsThreadSync.cpp)
-		else()
-			target_sources(AssetPacker PRIVATE ${NCINE_SOURCE_DIR}/nCine/Threading/PosixThreadSync.cpp)
-		endif()
+endif()
+# The levels and tilesets are converted several at once (see AssetConverter::ConvertLevels()), the web version
+# stays single-threaded, see below
+if(TARGET Threads::Threads AND NOT EMSCRIPTEN)
+	target_compile_definitions(AssetPacker PRIVATE "WITH_THREADS")
+	target_sources(AssetPacker PRIVATE ${NCINE_SOURCE_DIR}/Shared/Threading/Thread.cpp)
+	if(WIN32)
+		target_sources(AssetPacker PRIVATE ${NCINE_SOURCE_DIR}/nCine/Threading/WindowsThreadSync.cpp)
+	else()
+		target_sources(AssetPacker PRIVATE ${NCINE_SOURCE_DIR}/nCine/Threading/PosixThreadSync.cpp)
 	endif()
+else()
+	target_compile_definitions(AssetPacker PRIVATE "DEATH_SUPPRESS_THREADS")
 endif()
 
 # LZ4 writes the sprite sheets and tilesets of the trees for the consoles that read them that way (see

@@ -26,6 +26,11 @@ namespace Jazz2::Actors::Multiplayer
 namespace Jazz2::Scripting
 {
 	struct ScriptedFire;
+
+	namespace Legacy
+	{
+		class jjPLAYER;
+	}
 }
 
 namespace Jazz2::UI::Multiplayer
@@ -84,6 +89,7 @@ namespace Jazz2::Multiplayer
 
 #if defined(WITH_ANGELSCRIPT)
 		friend class Scripting::LevelScriptLoader;
+		friend class Scripting::Legacy::jjPLAYER;
 #endif
 		friend class Actors::Multiplayer::MpPlayer;
 		friend class Actors::Multiplayer::PlayerOnServer;
@@ -141,6 +147,7 @@ namespace Jazz2::Multiplayer
 		bool CanEventDisappear(EventType eventType) const override;
 		bool CanFreezeActor(Actors::ActorBase* actor, Actors::ActorBase* shooter) override;
 		float GetHurtInvulnerableTime() const override;
+		float GetShieldDurationScale() const override;
 		bool GetActiveBossHealth(std::int32_t& health, std::int32_t& maxHealth) const override;
 
 		float GetDefaultAmbientLight() const override;
@@ -180,6 +187,7 @@ namespace Jazz2::Multiplayer
 		void HandleActivateSugarRush(Actors::Player* player) override;
 		void HandleCreateParticleDebrisOnPerish(const Actors::ActorBase* self, Actors::ParticleDebrisEffect effect, Vector2f speed) override;
 		void HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity) override;
+		void HandleCreateEffect(const Effects::EffectEvent& e) override;
 		void ShowLevelText(StringView text, Actors::ActorBase* initiator = nullptr) override;
 		StringView GetLevelText(std::uint32_t textId, std::int32_t index = -1, std::uint32_t delimiter = 0) override;
 		void OverrideLevelText(std::uint32_t textId, StringView value) override;
@@ -480,6 +488,9 @@ namespace Jazz2::Multiplayer
 		/** @brief Loads the scripts of the level, a client the script the server offered */
 		void LoadLevelScripts(StringView fullPath) override;
 		std::unique_ptr<UI::HUD> CreateHUD() override;
+		ViewportSetup GetViewportSetup(std::int32_t width, std::int32_t height) override;
+		bool CanReleaseViewTransition() const override;
+		Vector2i CalculateMaxWorldViewSize() const override;
 		void SpawnPlayers(const LevelInitialization& levelInit) override;
 		std::shared_ptr<Actors::Player> CreateResumablePlayer(std::int32_t index) override;
 		void PrepareNextLevelInitialization(LevelInitialization& levelInit) override;
@@ -535,6 +546,16 @@ namespace Jazz2::Multiplayer
 		 * Meaningful only on the server, a client learns the outcome from whether the track is synchronized to it.
 		 */
 		bool IsMinimapAllowed() const;
+		/** @brief Returns `true` if players may be shown more of the level (per-level @ref ServerConfiguration::AllowExtendedView) */
+		bool IsExtendedViewAllowed() const;
+		/**
+		 * @brief Returns the largest view the world may be shown at to any player of the level
+		 *
+		 * The default view, or up to @ref Rendering::UpscaleRenderPass::ExtendedViewWidth x
+		 * @ref Rendering::UpscaleRenderPass::ExtendedViewHeight if @ref ServerConfiguration::AllowExtendedView, and the
+		 * level script doesn't limit it. Whether a client can show it doesn't matter, the server sizes what it sends by it.
+		 */
+		Vector2i GetWorldViewBound() const;
 		/** @brief Returns the player actor the given player is standing/landing on (one-way platform check), or `nullptr` */
 		Actors::ActorBase* FindPlayerToStandOn(Actors::Player* player, float timeMult) override;
 		/** @brief Called when a player requests to synchronize weapon ammo */
@@ -732,8 +753,9 @@ namespace Jazz2::Multiplayer
 		static constexpr std::uint64_t AntiCheatClockWindowMs = 10000;
 		static constexpr std::int64_t AntiCheatClockDriftToleranceMs = 1000;	// Per window, i.e. a client clock 10% faster
 
-		// Half extents of the box around a peer's player that is relevant to it, well over the largest view (720x405)
-		// to cover latency and the camera look-ahead, and left only through the larger one, so nothing flickers on the edge
+		// Half extents of the box around a peer's player that is relevant to it, well over the default view (720x405)
+		// to cover latency and the camera look-ahead, and left only through the larger one, so nothing flickers on the edge;
+		// grown with the view, see GetWorldViewBound()
 		static constexpr float RelevanceEnterHalfWidth = 720.0f;
 		static constexpr float RelevanceEnterHalfHeight = 480.0f;
 		static constexpr float RelevanceLeaveHalfWidth = 880.0f;
@@ -750,10 +772,26 @@ namespace Jazz2::Multiplayer
 		LevelState _levelState;
 		bool _isServer;
 		bool _isLocalSession;	// Local splitscreen session - there are no peers, so no packets are ever built
+		Vector2i _appliedWorldViewBound;	// GetWorldViewBound() the viewports were laid out for, see OnEndFrame()
+		Vector2f _relevanceScale;			// GetWorldViewBound() over the default view, updated once per frame (IsWithinRelevance())
 		bool _forceResyncPending;
 		bool _enableSpawning;
 		bool _enqueuedPlaylistChange; // Server: apply the next playlist entry once the end-of-level transition finishes
 		HashMap<std::uint32_t, std::shared_ptr<Actors::ActorBase>> _remoteActors; // Client: Actor ID -> Remote Actor created by server
+		// Client: the last update of an actor that came before the actor was made on the main thread (guarded by _lock)
+		struct PendingActorUpdate {
+			std::uint32_t Update;
+			std::uint8_t Flags;
+			bool HasPosition;
+			bool HasAnimation;
+			Vector2f Pos;
+			AnimState Animation;
+			float Rotation;
+			float ScaleX;
+			float ScaleY;
+			Actors::ActorRendererType RendererType;
+		};
+		HashMap<std::uint32_t, PendingActorUpdate> _pendingActorUpdates;
 		HashMap<Actors::ActorBase*, RemotingActorInfo> _remotingActors; // Server: Local Actor created by server -> Info
 		HashMap<Peer, PeerReplication> _peerReplication;	// Server: per-peer relevance and the state last sent (main thread only)
 		SmallVector<Peer, 0> _forceResyncPeers;			// Server: peers that requested a full update (guarded by _lock)
@@ -855,8 +893,8 @@ namespace Jazz2::Multiplayer
 		/** @brief Collects the remote peers that receive actor updates */
 		void CollectReplicationPeers(SmallVectorImpl<ReplicationPeer>& peers);
 		/** @brief Returns `true` if @p pos is close enough to the player of @p peerDesc */
-		static bool IsRelevantToPeer(const PeerDescriptor& peerDesc, Vector2f pos);
-		static bool IsWithinRelevance(Vector2f center, Vector2f pos, bool wasRelevant);
+		bool IsRelevantToPeer(const PeerDescriptor& peerDesc, Vector2f pos) const;
+		bool IsWithinRelevance(Vector2f center, Vector2f pos, bool wasRelevant) const;
 		/** @brief Returns `true` if a non-player actor at @p pos should exist and be updated on the peer */
 		bool IsActorRelevantToPeer(const ReplicationPeer& rp, Vector2f pos, bool wasRelevant) const;
 		/** @brief Returns `false` if creation of the actor is deferred for the peer, so it doesn't exist there */
@@ -1094,6 +1132,7 @@ namespace Jazz2::Multiplayer
 		bool HandleServerPacketSetTrigger(const Peer& peer, ArrayView<const std::uint8_t> data);
 		bool HandleServerPacketAdvanceTileAnimation(const Peer& peer, ArrayView<const std::uint8_t> data);
 		bool HandleServerPacketCreateDebris(const Peer& peer, ArrayView<const std::uint8_t> data);
+		bool HandleServerPacketCreateEffect(const Peer& peer, ArrayView<const std::uint8_t> data);
 		bool HandleServerPacketCreateControllablePlayer(const Peer& peer, ArrayView<const std::uint8_t> data);
 		bool HandleServerPacketCreateRemoteActor(const Peer& peer, ArrayView<const std::uint8_t> data);
 		bool HandleServerPacketCreateMirroredActor(const Peer& peer, ArrayView<const std::uint8_t> data);

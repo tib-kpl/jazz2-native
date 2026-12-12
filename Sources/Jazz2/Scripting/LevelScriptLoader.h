@@ -267,6 +267,8 @@ namespace Jazz2::Scripting
 		LevelHandler* GetLevelHandler() const {
 			return _levelHandler;
 		}
+		/** @brief Returns `true` while a hook of the HUD runs, which draws in the coordinates of the HUD rather than of the level */
+		bool IsDrawingHud() const;
 
 		/**
 		 * @brief Plays a sound sample by its original sample index (see `SOUND::Sample`)
@@ -311,6 +313,8 @@ namespace Jazz2::Scripting
 		std::uint32_t GetOriginalEvent(std::int32_t x, std::int32_t y);
 		/** @brief Changes the event of a tile to one of the original, as `jjEventSet()` and `jjParameterSet()` do */
 		void SetOriginalEvent(std::int32_t x, std::int32_t y, std::uint32_t eventWord);
+		/** @brief Returns `true` if a script made the template of the objects of an event `BEHAVIOR::INACTIVE`, its tiles make none then */
+		bool IsEventTemplateInactive(EventType type, const std::uint8_t* params);
 
 		/**
 		 * @brief Spawns an object from an original JJ2 event ID at the given pixel position
@@ -368,6 +372,8 @@ namespace Jazz2::Scripting
 		bool ApplyClientHit(Actors::Player* player, std::uint16_t sequence, std::int8_t slot, Actors::ActorBase* target, float maxDistance);
 		/** @brief Forgets a bullet that is gone, see @ref ReportBulletHits() */
 		void ForgetBullet(const Actors::ActorBase* bullet);
+		/** @brief Called right before an object is removed from the level, its view sees what became of it once more */
+		void OnActorDestroyed(Actors::ActorBase* actor);
 		/** @brief Has a shot hit an object only the scripts have, which finds the shots itself otherwise, `false` if @p target isn't one */
 		bool HitScriptOnlyObject(Actors::ActorBase* target, Actors::ActorBase* shot);
 		/** @brief Fires a weapon of the game for a player of a client as its `jjPLAYER::fireBullet()` did there, `true` if a shot left */
@@ -481,7 +487,15 @@ namespace Jazz2::Scripting
 		/** @brief Tells the clients of a sample a script of an object played, see @ref IsReplicatingEffects() */
 		void ReplicateSample(Vector2f pos, std::int32_t sampleId, std::int32_t volume, std::int32_t frequency);
 		/** @brief Tells the clients of a frame a script of an object burst into particles, see @ref IsReplicatingEffects() */
-		void ReplicatePixelExplosion(float x, float y, std::uint32_t frame, std::int32_t direction);
+		void ReplicatePixelExplosion(float x, float y, std::uint32_t frame, std::int32_t direction, std::int32_t style);
+		/**
+		 * @brief Makes the death of an object of a script out of the frame it shows, as the objects of the game die
+		 *
+		 * For the deaths the game makes (a bullet kills the object), not the particles a script asks for. @p pos is where
+		 * the hotspot of the frame is, @p direction flips it when negative. The clients see it too, see @ref IsReplicatingEffects().
+		 */
+		void CreateFrameDeathEffect(Vector2f pos, std::uint32_t frame, std::int32_t direction, Actors::ParticleDebrisEffect effect, Vector2f speed,
+			std::uint16_t depth);
 		/** @brief On a client, plays a sample or bursts a frame the scripts of the server did */
 		void PlayRemoteEffect(Stream& src);
 		/**
@@ -531,6 +545,19 @@ namespace Jazz2::Scripting
 		void OnWeaponSprite(std::uint32_t slot, bool powered, std::uint32_t firstFrame, std::uint32_t frameCount);
 		/** @brief Returns the frames of the sprite a weapon of the script shows on the screen, see @ref OnWeaponSprite(), `false` if it has none */
 		bool GetWeaponSprite(std::uint32_t slot, bool powered, std::uint32_t& firstFrame, std::uint32_t& frameCount) const;
+		/**
+		 * @brief Called by the hook of the weapons of a script while it draws the ammo, returns `true` if the game draws its own HUD
+		 *		of the weapon instead, with the sprite of the weapon as the icon (see @ref DrawWeaponIcon())
+		 */
+		bool OnGameDrawsWeaponHud(Legacy::jjPLAYER* player);
+		/**
+		 * @brief Draws the sprite a weapon of the script shows on the screen as its icon in the HUD, returns `false` if it has none
+		 *
+		 * The icon is scaled down to the size of the icons of the game. It's centered at @p pos, or it ends at @p pos to the right
+		 * and at the bottom, as the icon next to the ammo is. A shadow is drawn below it only if @p shadowZ isn't negative.
+		 */
+		bool DrawWeaponIcon(UI::Canvas* canvas, Actors::Player* player, WeaponType weapon, Vector2f pos, bool centered, std::uint16_t z,
+			std::int32_t shadowZ, float alpha, float scale);
 
 		/** @brief Returns what the script draws in the level (`jjDrawSprite()` and the like), attached to the level on first use */
 		Legacy::ScriptWorldCanvas& GetWorldCanvas();
@@ -781,6 +808,8 @@ namespace Jazz2::Scripting
 		bool SetTileColors(std::int32_t tileId, const Legacy::jjPALCOLOR* colors);
 		/** @brief Returns whether a tile that isn't animated is a true color tile, `jjTileIs32Bit[]` of JJ2+ */
 		bool IsTileTrueColor(std::int32_t tileId);
+		/** @brief Overwrites the mask of a tile that isn't animated by 32 × 32 values, 1 where it's solid */
+		bool SetTileMask(std::int32_t tileId, const std::uint8_t* mask);
 
 		/**
 		 * @brief Returns the properties of a weapon by its number of JJ2+ (`WEAPON::BLASTER` is 1), `jjWeapons[]`
@@ -825,6 +854,8 @@ namespace Jazz2::Scripting
 		ArrayView<const RequiredFile> GetRequiredFiles() const {
 			return arrayView(_requiredFiles.data(), _requiredFiles.size());
 		}
+		/** @brief Returns `true` if the script includes, requires or offers the file, see @ref GetRequiredFiles() */
+		bool IsRequiredFile(StringView fileName) const;
 		/**
 		 * @brief On a client of an online game, returns full path of a file the script names as the server offered it, empty otherwise
 		 *
@@ -843,6 +874,8 @@ namespace Jazz2::Scripting
 
 		/** @brief Returns script backing store for specified player */
 		jjPLAYER* GetPlayerBackingStore(Actors::Player* player);
+		/** @brief Returns script backing store for specified player if it has one, without syncing it */
+		jjPLAYER* FindPlayerBackingStore(Actors::Player* player) const;
 		/** @brief Detaches the backing store of a player whose actor is gone, before it's destroyed */
 		void OnPlayerRemoved(Actors::Player* player);
 		/** @brief Returns script backing store for the player scripts know by the number (see @ref GetScriptPlayerID()) */
@@ -891,6 +924,13 @@ namespace Jazz2::Scripting
 		void OnLevelUpdate(float timeMult);
 		/** @brief Returns the number of the current tick of the scripts of JJ2+, 70 of them in a second (`jjGameTicks`) */
 		std::int32_t GetGameTick() const;
+		/**
+		 * @brief Returns how many frames ago the tick whose callbacks are running began, 0 outside of them
+		 *
+		 * The callbacks of the ticks run at the start of the first frame after the tick began, a speed of a player they set
+		 * should move the player from the start of the tick.
+		 */
+		float GetTickLagFrames() const;
 		/** @brief Returns the difficulty of the next level (`jjDifficultyNext`), or @p current if it's not a valid one */
 		GameDifficulty GetNextLevelDifficulty(GameDifficulty current) const;
 		/** @brief Changes the speed or the auto speed of a layer on one axis, keeping it in place in the view of the first player */
@@ -950,6 +990,8 @@ namespace Jazz2::Scripting
 		asIScriptFunction* _onDrawPlayerTimer;
 		asIScriptFunction* _onDrawScore;
 		asIScriptFunction* _onDrawGameModeHUD;
+		// A hook of the HUD is running, the view sizes and the cursor are then in the coordinates of the HUD
+		bool _drawingHud;
 		// `onDrawLayer1()` to `onDrawLayer8()`, and where they draw, made in the first update if the script has any of them
 		asIScriptFunction* _onDrawLayer[8] = {};
 		std::unique_ptr<Legacy::ScriptLayerCanvas> _layerCanvas;
@@ -981,6 +1023,10 @@ namespace Jazz2::Scripting
 		std::int32_t _objectBehaviorDepth = 0;
 		// How many callbacks of a local player are running (`onPlayer()`, `onPlayerInput()`), see CanAddObjects()
 		std::int32_t _localPlayerHookDepth;
+		// The callbacks of a tick are running in OnLevelUpdate(), see GetTickLagFrames()
+		bool _inLevelTick;
+		// A frame that took longer is a hitch, the ticks of it aren't caught up further
+		static constexpr float MaxTickLagFrames = 2.0f;
 		// See IsAddingScriptObject()
 		bool _addingScriptObject;
 		// The controls of each local player the scripts set in the last tick and what to, see OverridePlayerInput()
@@ -1052,7 +1098,7 @@ namespace Jazz2::Scripting
 		// those tiles go
 		void ReapplyEventWrites();
 
-		// What scripts changed of the animated tiles, the tile types and the images of tiles, kept with the state of the script
+		// What scripts changed of the animated tiles, the tile types, the images and the masks of tiles, kept with the state of the script
 		HashMap<std::int32_t, bool> _animatedTileWrites;
 		HashMap<std::int32_t, bool> _tileTypeWrites;
 		struct TileImageWrite {
@@ -1060,6 +1106,7 @@ namespace Jazz2::Scripting
 			std::unique_ptr<std::uint8_t[]> Pixels;
 		};
 		HashMap<std::int32_t, TileImageWrite> _tileImageWrites;
+		HashMap<std::int32_t, std::unique_ptr<std::uint8_t[]>> _tileMaskWrites;
 		// What a script loaded after onLevelLoad(), loaded again in the same order with a restored state
 		enum class ScriptLoadKind : std::uint8_t {
 			AnimSet,
@@ -1163,7 +1210,8 @@ namespace Jazz2::Scripting
 		// Effects the server sends to the clients, see PlayRemoteEffect()
 		enum class RemoteEffect : std::uint8_t {
 			Sample,
-			PixelExplosion
+			PixelExplosion,
+			DeathEffect
 		};
 		FiringBullet _firingBullet = {};
 		// The object ID of each object of the level that has one, an entry of an object that's gone stays until its ID is
@@ -1177,6 +1225,8 @@ namespace Jazz2::Scripting
 		Legacy::jjOBJ* _objectPresets[256] = {};
 		// The first frame and the frame count of the sprite of each weapon of the script, usual and powered up, see OnWeaponSprite()
 		std::uint32_t _weaponSprites[9][2][2] = {};
+		// The hook of the weapons left the HUD of the weapon to the game in the call of `onDrawAmmo()`, see OnGameDrawsWeaponHud()
+		bool _gameDrawsWeaponHud;
 		// The copy GetStartingLook() runs the behavior of, and the frame drawn where it is
 		Legacy::jjOBJ* _lookObject = nullptr;
 		std::uint32_t _lookDrawnFrame = 0;

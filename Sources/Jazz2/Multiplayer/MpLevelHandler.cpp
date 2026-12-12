@@ -18,7 +18,7 @@
 
 #if defined(WITH_LEVEL_PACKS)
 #	include "../LevelPacks/LevelPackLibrary.h"
-#	include "../../nCine/Threading/Thread.h"
+#	include <Threading/Thread.h>
 #endif
 
 #include "../../nCine/Application.h"
@@ -63,6 +63,7 @@
 #include <Utf8.h>
 
 using namespace Death::IO::Compression;
+using namespace Death::Threading;
 using namespace nCine;
 using namespace Jazz2::Actors::Multiplayer;
 using namespace Jazz2::Multiplayer::GameModes;
@@ -83,8 +84,9 @@ namespace Jazz2::Multiplayer
 	static void WriteCarryOver(MemoryStream& packet, const PlayerCarryOver& c)
 	{
 		packet.WriteValue<std::uint8_t>((std::uint8_t)c.CurrentWeapon);
-		packet.WriteValue<std::uint8_t>(c.Lives);
+		packet.WriteValueAsLE<std::uint16_t>(c.Lives);
 		packet.WriteValue<std::uint8_t>(c.FoodEaten);
+		packet.WriteValue<std::uint8_t>(c.FireTicks);
 		packet.WriteVariableInt32(c.Score);
 		for (std::int32_t i = 0; i < 4; i++) {
 			packet.WriteVariableInt32(c.Gems[i]);
@@ -102,8 +104,9 @@ namespace Jazz2::Multiplayer
 		PlayerCarryOver c;
 		c.Type = type;
 		c.CurrentWeapon = (WeaponType)packet.ReadValue<std::uint8_t>();
-		c.Lives = packet.ReadValue<std::uint8_t>();
+		c.Lives = packet.ReadValueAsLE<std::uint16_t>();
 		c.FoodEaten = packet.ReadValue<std::uint8_t>();
+		c.FireTicks = packet.ReadValue<std::uint8_t>();
 		c.Score = packet.ReadVariableInt32();
 		for (std::int32_t i = 0; i < 4; i++) {
 			c.Gems[i] = packet.ReadVariableInt32();
@@ -208,7 +211,7 @@ namespace Jazz2::Multiplayer
 	// TODO: levelState is unused, it needs to be set after LevelState::InitialUpdatePending is processed
 	MpLevelHandler::MpLevelHandler(IRootController* root, NetworkManager* networkManager, MpLevelHandler::LevelState levelState)
 		: LevelHandler(root), _networkManager(networkManager), _updateTimeLeft(1.0f), _gameTimeLeft(0.0f),
-			_levelState(LevelState::InitialUpdatePending), _forceResyncPending(true), _enableSpawning(true), _enqueuedPlaylistChange(false), _lastSpawnedActorId(-1), _spectateFollowActorId(SpectateFreeCamera), _spectateFocusActorId(SpectateFreeCamera), _waitingForPlayerCount(0),
+			_levelState(LevelState::InitialUpdatePending), _relevanceScale(1.0f, 1.0f), _forceResyncPending(true), _enableSpawning(true), _enqueuedPlaylistChange(false), _lastSpawnedActorId(-1), _spectateFollowActorId(SpectateFreeCamera), _spectateFocusActorId(SpectateFreeCamera), _waitingForPlayerCount(0),
 			_lastUpdated(0), _lastObjectDrawsUpdate(0), _seqNumWarped(0), _lastSentPressedActions(0), _suppressRemoting(false), _ignorePackets(false), _changingCharacterInLobby(false),
 			_controllableExternal(true), _autoWeightTreasure(false), _activePoll(VoteType::None), _activePollTimeLeft(0.0f), _recalcPositionInRoundTime(0.0f),
 			_overtimeTimeLeft(0.0f), _overtimeStarted(false), _raceFinishedCount(0), _roundStartedFrames(0.0f),
@@ -418,6 +421,13 @@ namespace Jazz2::Multiplayer
 		return (serverConfig.GameMode == MpGameMode::Cooperation ? 180.0f : 80.0f);
 	}
 
+	float MpLevelHandler::GetShieldDurationScale() const
+	{
+		// As in the original, shields last half as long outside cooperation
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		return (serverConfig.GameMode == MpGameMode::Cooperation ? 1.0f : 0.5f);
+	}
+
 	bool MpLevelHandler::GetActiveBossHealth(std::int32_t& health, std::int32_t& maxHealth) const
 	{
 		if (_isServer) {
@@ -464,6 +474,10 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::OnBeginFrame()
 	{
+		// Once per frame, every relevance test of the frame grows its box by it
+		Vector2i worldViewBound = GetWorldViewBound();
+		_relevanceScale = Vector2f((float)worldViewBound.X / (float)DefaultWidth, (float)worldViewBound.Y / (float)DefaultHeight);
+
 		LevelHandler::OnBeginFrame();
 
 		if (_isServer) {
@@ -517,6 +531,11 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::OnEndFrame()
 	{
+		// The server allowed or forbade the larger view (a playlist entry, `/set`, a level script), it eases to the new size
+		if (_sceneSize.Y > 0 && !_assignedViewports.empty() && _appliedWorldViewBound != GetWorldViewBound()) {
+			CommitViewports();
+		}
+
 		LevelHandler::OnEndFrame();
 
 		if (_isServer && !_pendingScriptPlayerChanges.empty()) {
@@ -1446,13 +1465,16 @@ namespace Jazz2::Multiplayer
 		}
 
 		// The active game mode decides what reaching the level exit means; the host carries out that decision.
-		switch (_gameMode->OnLevelExitReached(*this, static_cast<MpPlayer*>(initiator))) {
+		auto* mpPlayer = runtime_cast<MpPlayer>(initiator);	// nullptr for a defeated boss or a level script
+		switch (_gameMode->OnLevelExitReached(*this, mpPlayer)) {
 			case LevelExitAction::Ignore:
 				// Competitive modes with no level-exit win condition (Battle / TeamBattle / Capture The Flag)
 				return;
 			case LevelExitAction::WarpToStartIncrementLap: {
 				// Race / TeamRace: warp the finisher back to the start line and count a lap (unless already warping)
-				auto* mpPlayer = static_cast<MpPlayer*>(initiator);
+				if (mpPlayer == nullptr) {
+					return;
+				}
 				if (mpPlayer->_currentTransition == nullptr ||
 					(mpPlayer->_currentTransition->State != AnimState::TransitionWarpIn && mpPlayer->_currentTransition->State != AnimState::TransitionWarpOut &&
 						mpPlayer->_currentTransition->State != AnimState::TransitionWarpInFreefall && mpPlayer->_currentTransition->State != AnimState::TransitionWarpOutFreefall)) {
@@ -1464,7 +1486,7 @@ namespace Jazz2::Multiplayer
 			case LevelExitAction::EndGameForInitiator:
 				// Treasure Hunt / Team Treasure Hunt: the escaping player (with enough treasure) wins the round
 				CalculatePositionInRound();
-				EndGame(static_cast<MpPlayer*>(initiator));
+				EndGame(mpPlayer);
 				return;
 			case LevelExitAction::ChangeToNextLevel:
 				break;	// Cooperation: proceed to the shared level-change code below
@@ -2083,6 +2105,65 @@ namespace Jazz2::Multiplayer
 				LOGW("Remote actor not found");
 			}
 		}
+	}
+
+	void MpLevelHandler::HandleCreateEffect(const Effects::EffectEvent& e)
+	{
+		LevelHandler::HandleCreateEffect(e);
+
+		if (!_isServer || _isLocalSession) {
+			return;
+		}
+
+		// A flash stays on the weapon of its player, so it's sent relative to the player. The player who fired gets it
+		// with PlayerEmitWeaponFlare instead.
+		std::uint32_t anchorActorId = 0;
+		Peer excludedPeer;
+		Vector2f pos = e.Pos;
+		if (e.Anchor != nullptr) {
+			{
+				std::unique_lock lock(_lock);
+				auto it = _remotingActors.find(e.Anchor);
+				if (it != _remotingActors.end()) {
+					anchorActorId = it->second.ActorID;
+				}
+			}
+			if (anchorActorId == 0) {
+				return;
+			}
+			pos = e.Pos - e.Anchor->GetPos();
+			if (auto* mpPlayer = runtime_cast<MpPlayer>(e.Anchor)) {
+				if (auto peerDesc = mpPlayer->GetPeerDescriptor()) {
+					excludedPeer = peerDesc->RemotePeer;
+				}
+			}
+		}
+
+		auto quantizeAngle = [](float angle) {
+			float turns = angle / fTwoPi;
+			turns -= std::floor(turns);
+			return (std::uint16_t)(turns * 65535.0f + 0.5f);
+		};
+
+		MemoryStream packet(20);
+		packet.WriteValue<std::uint8_t>((std::uint8_t)e.Kind);
+		packet.WriteValue<std::uint8_t>((std::uint8_t)e.Look);
+		packet.WriteVariableUint32(e.Depth);
+		packet.WriteVariableInt32((std::int32_t)(pos.X * 10.0f));
+		packet.WriteVariableInt32((std::int32_t)(pos.Y * 10.0f));
+		packet.WriteValueAsLE<std::uint16_t>(quantizeAngle(e.AngleIn));
+		packet.WriteValueAsLE<std::uint16_t>(quantizeAngle(e.AngleOut));
+		packet.WriteValue<std::uint8_t>((std::uint8_t)std::clamp(e.Scale * 64.0f, 0.0f, 255.0f));
+		packet.WriteVariableUint32(anchorActorId);
+
+		Vector2f sourcePos = e.Pos;
+		_networkManager->SendTo([this, sourcePos, excludedPeer](const Peer& peer) {
+			if (excludedPeer && peer == excludedPeer) {
+				return false;
+			}
+			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+			return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelSynchronized && IsRelevantToPeer(*peerDesc, sourcePos));
+		}, NetworkChannel::UnreliableUpdates, (std::uint8_t)ServerPacketType::CreateEffect, packet);
 	}
 
 	void MpLevelHandler::ShowLevelText(StringView text, Actors::ActorBase* initiator)
@@ -3029,6 +3110,11 @@ namespace Jazz2::Multiplayer
 		if (serverConfig.AutoBalanceTeams) {
 			flags |= 0x80;
 		}
+		// Appended after the rest, a client that doesn't know them stops reading before; resolved as the stacking
+		std::uint8_t flags2 = 0;
+		if (IsExtendedViewAllowed()) {
+			flags2 |= 0x01;
+		}
 
 		for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
 			// Local splitscreen players read the game mode straight from the server configuration
@@ -3036,7 +3122,7 @@ namespace Jazz2::Multiplayer
 				continue;
 			}
 
-			MemoryStream packet(27);
+			MemoryStream packet(28);
 			packet.WriteValue<std::uint8_t>((std::uint8_t)LevelPropertyType::GameMode);
 			packet.WriteValue<std::uint8_t>(flags);
 			packet.WriteValue<std::uint8_t>((std::uint8_t)serverConfig.GameMode);
@@ -3049,6 +3135,7 @@ namespace Jazz2::Multiplayer
 			packet.WriteVariableUint32(serverConfig.TotalLaps);
 			packet.WriteVariableUint32(serverConfig.TotalTreasureCollected);
 			packet.WriteValue<std::uint8_t>(serverConfig.ColorizePlayersByTeam ? 1 : 0);
+			packet.WriteValue<std::uint8_t>(flags2);
 
 			_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::LevelSetProperty, packet);
 		}
@@ -3437,6 +3524,25 @@ namespace Jazz2::Multiplayer
 
 					SynchronizeGameMode();
 					std::size_t length = formatInto(infoBuffer, "Team selection set to \f[w:80]\f[c:#707070]{}\f[/c]\f[/w]", serverConfig.AllowTeamSelection ? "Enabled"_s : "Disabled"_s);
+					SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
+					return true;
+				} else if (variableName == "extendedview"_s) {
+					auto boolValue = StringUtils::lowercase(value.trimmed());
+					auto& serverConfig = _networkManager->GetServerConfiguration();
+					if (boolValue == "false"_s || boolValue == "off"_s || boolValue == "0"_s) {
+						serverConfig.AllowExtendedView = false;
+						serverConfig.AllowExtendedViewSet = true;
+					} else if (boolValue == "true"_s || boolValue == "on"_s || boolValue == "1"_s) {
+						serverConfig.AllowExtendedView = true;
+						serverConfig.AllowExtendedViewSet = true;
+					} else if (boolValue == "default"_s) {
+						serverConfig.AllowExtendedViewSet = false;
+					} else {
+						return false;
+					}
+
+					SynchronizeGameMode();
+					std::size_t length = formatInto(infoBuffer, "Extended view set to \f[w:80]\f[c:#707070]{}\f[/c]\f[/w]", IsExtendedViewAllowed() ? "Enabled"_s : "Disabled"_s);
 					SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
 					return true;
 				}
@@ -5068,6 +5174,7 @@ namespace Jazz2::Multiplayer
 				case ServerPacketType::SetTrigger: return HandleServerPacketSetTrigger(peer, data);
 				case ServerPacketType::AdvanceTileAnimation: return HandleServerPacketAdvanceTileAnimation(peer, data);
 				case ServerPacketType::CreateDebris: return HandleServerPacketCreateDebris(peer, data);
+				case ServerPacketType::CreateEffect: return HandleServerPacketCreateEffect(peer, data);
 				case ServerPacketType::StopSfx: return HandleServerPacketStopSfx(peer, data);
 				case ServerPacketType::CreateControllablePlayer: return HandleServerPacketCreateControllablePlayer(peer, data);
 				case ServerPacketType::CreateRemoteActor: return HandleServerPacketCreateRemoteActor(peer, data);
@@ -6094,10 +6201,15 @@ namespace Jazz2::Multiplayer
 				std::uint32_t totalLaps = packet.ReadVariableUint32();
 				std::uint32_t totalTreasureCollected = packet.ReadVariableUint32();
 				bool colorizePlayersByTeam = (packet.ReadValue<std::uint8_t>() != 0);
+				// Not sent by older servers, where it reads as zero
+				std::uint8_t flags2 = packet.ReadValue<std::uint8_t>();
 
 				LOGD("[MP] ServerPacketType::LevelSetProperty::GameMode - mode: {}", gameMode);
 
 				auto& serverConfig = _networkManager->GetServerConfiguration();
+				// Already resolved by the server; the view eases to the new size, see OnEndFrame()
+				serverConfig.AllowExtendedView = (flags2 & 0x01) != 0;
+				serverConfig.AllowExtendedViewSet = true;
 				serverConfig.GameMode = gameMode;
 				serverConfig.ColorizePlayersByTeam = colorizePlayersByTeam;
 				serverConfig.ReforgedGameplay = (flags & 0x01) != 0;
@@ -7177,6 +7289,49 @@ namespace Jazz2::Multiplayer
 		return true;
 	}
 
+	bool MpLevelHandler::HandleServerPacketCreateEffect(const Peer& peer, ArrayView<const std::uint8_t> data)
+	{
+		MemoryStream packet(data);
+		std::uint8_t kind = packet.ReadValue<std::uint8_t>();
+		std::uint8_t look = packet.ReadValue<std::uint8_t>();
+		std::uint32_t depth = packet.ReadVariableUint32();
+		float x = packet.ReadVariableInt32() * 0.1f;
+		float y = packet.ReadVariableInt32() * 0.1f;
+		float angleIn = packet.ReadValueAsLE<std::uint16_t>() * (fTwoPi / 65535.0f);
+		float angleOut = packet.ReadValueAsLE<std::uint16_t>() * (fTwoPi / 65535.0f);
+		float scale = packet.ReadValue<std::uint8_t>() / 64.0f;
+		std::uint32_t anchorActorId = packet.ReadVariableUint32();
+
+		if (kind > (std::uint8_t)Effects::EffectKind::MuzzleSmoke || look >= (std::uint8_t)Effects::EffectLook::Count) {
+			LOGD("[MP] ServerPacketType::CreateEffect - Unknown kind {} or look {}", kind, look);
+			return true;
+		}
+
+		InvokeAsync([this, kind, look, depth, x, y, angleIn, angleOut, scale, anchorActorId]() {
+			Effects::EffectEvent e;
+			e.Kind = (Effects::EffectKind)kind;
+			e.Look = (Effects::EffectLook)look;
+			e.Depth = (std::uint16_t)std::min<std::uint32_t>(depth, UINT16_MAX);
+			e.Pos = Vector2f(x, y);
+			e.AngleIn = angleIn;
+			e.AngleOut = angleOut;
+			e.Scale = scale;
+			e.Anchor = nullptr;
+			if (anchorActorId != 0) {
+				// The position is relative to the actor it stays on
+				std::unique_lock lock(_lock);
+				auto it = _remoteActors.find(anchorActorId);
+				if (it == _remoteActors.end()) {
+					return;
+				}
+				e.Anchor = it->second.get();
+				e.Pos += e.Anchor->GetPos();
+			}
+			LevelHandler::HandleCreateEffect(e);
+		});
+		return true;
+	}
+
 	bool MpLevelHandler::HandleServerPacketCreateControllablePlayer(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
 		MemoryStream packet(data);
@@ -7313,6 +7468,23 @@ namespace Jazz2::Multiplayer
 			{
 				std::unique_lock lock(_lock);
 				_remoteActors[actorId] = remoteActor;
+				// What the updates that came before it was made changed (see HandleServerPacketUpdateAllActors()), a few
+				// updates old at most - an older one is of an actor gone before with the same ID
+				constexpr std::uint32_t MaxPendingAge = 60;
+				auto pendingIt = _pendingActorUpdates.find(actorId);
+				if (pendingIt != _pendingActorUpdates.end()) {
+					const PendingActorUpdate& pending = pendingIt->second;
+					if (_lastUpdated - pending.Update <= MaxPendingAge) {
+						if (pending.HasPosition) {
+							remoteActor->SyncPositionWithServer(pending.Pos);
+						}
+						if (pending.HasAnimation) {
+							remoteActor->SyncAnimationWithServer(pending.Animation, pending.Rotation, pending.ScaleX, pending.ScaleY, pending.RendererType);
+						}
+						remoteActor->SyncMiscWithServer(pending.Flags);
+					}
+					_pendingActorUpdates.erase(pendingIt);
+				}
 			}
 			AddActor(remoteActor);
 		});
@@ -7349,6 +7521,8 @@ namespace Jazz2::Multiplayer
 				{
 					std::unique_lock lock(_lock);
 					_remoteActors[actorId] = actor;
+					// A mirrored actor runs itself, the updates of a remote actor aren't for it
+					_pendingActorUpdates.erase(actorId);
 				}
 				AddActor(actor);
 #if defined(WITH_ANGELSCRIPT)
@@ -7372,6 +7546,7 @@ namespace Jazz2::Multiplayer
 
 		InvokeAsync([this, actorId]() {
 			std::unique_lock lock(_lock);
+			_pendingActorUpdates.erase(actorId);
 			if DEATH_UNLIKELY(actorId == _lastSpawnedActorId) {
 				// Server requested to despawn controllable player
 				if (!_players.empty()) {
@@ -7445,6 +7620,8 @@ namespace Jazz2::Multiplayer
 		// same way a newly created remote actor gets them. Everything else here only overwrites values.
 		SmallVector<std::pair<std::uint32_t, std::uint32_t>, 16> pendingLightRanges;
 		SmallVector<LightEmitter, MaxRemotedLights> pendingLights;
+		// Animations too - a renderer type change switches the shader, rebuilding the uniforms the main thread draws
+		SmallVector<std::pair<std::uint32_t, PendingActorUpdate>, 16> pendingAnimations;
 
 		for (std::uint32_t i = 0; i < actorCount; i++) {
 			std::uint32_t actorId = packet.ReadVariableUint32();
@@ -7495,13 +7672,44 @@ namespace Jazz2::Multiplayer
 						remoteActor->SyncPositionWithServer(Vector2f(posX, posY));
 					}
 					if (animationChanged) {
-						remoteActor->SyncAnimationWithServer(anim, rotation, scaleX, scaleY, rendererType);
+						PendingActorUpdate& pending = pendingAnimations.emplace_back(actorId, PendingActorUpdate{}).second;
+						pending.Animation = anim;
+						pending.Rotation = rotation;
+						pending.ScaleX = scaleX;
+						pending.ScaleY = scaleY;
+						pending.RendererType = rendererType;
 					}
 					if (lightsChanged) {
 						pendingLightRanges.emplace_back(actorId, (std::uint32_t)lights.size());
 						pendingLights.append(lights.begin(), lights.end());
 					}
 					remoteActor->SyncMiscWithServer(flags);
+				}
+			} else {
+				// The actor is made on the main thread (see HandleServerPacketCreateRemoteActor()), an update that comes first
+				// is applied then - an actor that doesn't change again (a crate the server put on the ground) would keep what
+				// it was made with otherwise
+				constexpr std::size_t MaxPendingUpdates = 1024;
+				auto pendingIt = _pendingActorUpdates.find(actorId);
+				if (pendingIt == _pendingActorUpdates.end() && _pendingActorUpdates.size() < MaxPendingUpdates) {
+					pendingIt = _pendingActorUpdates.try_emplace(actorId, PendingActorUpdate{}).first;
+				}
+				if (pendingIt != _pendingActorUpdates.end()) {
+					PendingActorUpdate& pending = pendingIt->second;
+					pending.Update = now;
+					pending.Flags = flags;
+					if (positionChanged) {
+						pending.HasPosition = true;
+						pending.Pos = Vector2f(posX, posY);
+					}
+					if (animationChanged) {
+						pending.HasAnimation = true;
+						pending.Animation = anim;
+						pending.Rotation = rotation;
+						pending.ScaleX = scaleX;
+						pending.ScaleY = scaleY;
+						pending.RendererType = rendererType;
+					}
 				}
 			}
 		}
@@ -7510,6 +7718,20 @@ namespace Jazz2::Multiplayer
 		// lights to queue made it depend on the contents of a packet whether the SendTo() further down runs
 		// with the lock held, so any lock ordering inside the network manager was exercised both ways.
 		lock.unlock();
+
+		if (!pendingAnimations.empty()) {
+			InvokeAsync([this, pendingAnimations = Death::move(pendingAnimations)]() {
+				std::unique_lock lock(_lock);
+				for (const auto& [actorId, pending] : pendingAnimations) {
+					auto it = _remoteActors.find(actorId);
+					if (it != _remoteActors.end()) {
+						if (auto* remoteActor = runtime_cast<Actors::Multiplayer::RemoteActor>(it->second.get())) {
+							remoteActor->SyncAnimationWithServer(pending.Animation, pending.Rotation, pending.ScaleX, pending.ScaleY, pending.RendererType);
+						}
+					}
+				}
+			});
+		}
 
 		if (!pendingLightRanges.empty()) {
 			InvokeAsync([this, pendingLightRanges = Death::move(pendingLightRanges), pendingLights = Death::move(pendingLights)]() {
@@ -8626,18 +8848,11 @@ namespace Jazz2::Multiplayer
 		const auto& resolver = ContentResolver::Get();
 		auto pathNormalized = fs::ToNativeSeparators(path);
 
-		char uuidStr[33]; std::size_t uuidStrLength;
-		if (remoteServerId) {
-			uuidStrLength = formatInto(uuidStr, "{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}",
-				remoteServerId[0], remoteServerId[1], remoteServerId[2], remoteServerId[3], remoteServerId[4], remoteServerId[5], remoteServerId[6], remoteServerId[7], remoteServerId[8], remoteServerId[9], remoteServerId[10], remoteServerId[11], remoteServerId[12], remoteServerId[13], remoteServerId[14], remoteServerId[15]);
-		}
-
 		switch (type) {
 			case AssetType::Level: {
 				String fullPath;
 				if (remoteServerId) {
-					fullPath = fs::CombinePath({ resolver.GetCachePath(), "Downloads"_s,
-						{ uuidStr, uuidStrLength }, fs::ToNativeSeparators(String(path + ".j2l"_s)) });
+					fullPath = NetworkManager::GetDownloadedAssetPath(remoteServerId, String(path + ".j2l"_s));
 				}
 				if (!forWrite && !fs::IsReadableFile(fullPath)) {
 					fullPath = resolver.FindContentFile(fs::CombinePath("Episodes"_s, String(pathNormalized + ".j2l"_s)));
@@ -8647,8 +8862,7 @@ namespace Jazz2::Multiplayer
 			case AssetType::TileSet: {
 				String fullPath;
 				if (remoteServerId) {
-					fullPath = fs::CombinePath({ resolver.GetCachePath(), "Downloads"_s,
-						{ uuidStr, uuidStrLength }, fs::ToNativeSeparators(String(path + ".j2t"_s)) });
+					fullPath = NetworkManager::GetDownloadedAssetPath(remoteServerId, String(path + ".j2t"_s));
 				}
 				if (!forWrite && !fs::IsReadableFile(fullPath)) {
 					fullPath = resolver.FindContentFile(fs::CombinePath("Tilesets"_s, String(path + ".j2t"_s)));
@@ -8658,8 +8872,7 @@ namespace Jazz2::Multiplayer
 			case AssetType::Music: {
 				String fullPath;
 				if (remoteServerId) {
-					fullPath = fs::CombinePath({ resolver.GetCachePath(), "Downloads"_s,
-						{ uuidStr, uuidStrLength }, fs::ToNativeSeparators(path) });
+					fullPath = NetworkManager::GetDownloadedAssetPath(remoteServerId, path);
 				}
 				if (!forWrite && !fs::IsReadableFile(fullPath)) {
 					StringView userContentPath = resolver.GetUserContentPath();
@@ -8712,15 +8925,6 @@ namespace Jazz2::Multiplayer
 		return (found != nullptr ? levelName.prefix(found.begin()) : StringView());
 	}
 
-	// Name of the directory of the files of a server, the same as the server's downloads have
-	static String GetServerDirectoryName(StaticArrayView<Uuid::Size, Uuid::Type> serverId)
-	{
-		char uuidStr[33];
-		std::size_t uuidStrLength = formatInto(uuidStr, "{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}{:.2x}",
-			serverId[0], serverId[1], serverId[2], serverId[3], serverId[4], serverId[5], serverId[6], serverId[7], serverId[8], serverId[9], serverId[10], serverId[11], serverId[12], serverId[13], serverId[14], serverId[15]);
-		return String(uuidStr, uuidStrLength);
-	}
-
 	String MpLevelHandler::GetScriptAssetPath(StringView levelName, StringView fileName)
 	{
 		String name = fileName;
@@ -8742,7 +8946,7 @@ namespace Jazz2::Multiplayer
 		const auto& resolver = ContentResolver::Get();
 		String fullPath;
 		if (remoteServerId) {
-			fullPath = fs::CombinePath({ resolver.GetCachePath(), "Downloads"_s, GetServerDirectoryName(remoteServerId), fs::ToNativeSeparators(assetPath) });
+			fullPath = NetworkManager::GetDownloadedAssetPath(remoteServerId, assetPath);
 			if (forWrite) {
 				return fullPath;
 			}
@@ -8785,7 +8989,7 @@ namespace Jazz2::Multiplayer
 		if (_isServer) {
 			return {};
 		}
-		return fs::CombinePath({ ContentResolver::Get().GetCachePath(), "Staging"_s, GetServerDirectoryName(_networkManager->GetServerConfiguration().UniqueServerID) });
+		return fs::CombinePath({ ContentResolver::Get().GetCachePath(), "Staging"_s, NetworkManager::GetServerDirectoryName(_networkManager->GetServerConfiguration().UniqueServerID) });
 	}
 
 	String MpLevelHandler::FindScriptAsset(StringView fileName, bool downloadedOnly) const
@@ -8929,6 +9133,75 @@ namespace Jazz2::Multiplayer
 	std::unique_ptr<UI::HUD> MpLevelHandler::CreateHUD()
 	{
 		return std::make_unique<UI::Multiplayer::MpHUD>(this);
+	}
+
+	LevelHandler::ViewportSetup MpLevelHandler::GetViewportSetup(std::int32_t width, std::int32_t height)
+	{
+		using Rendering::UpscaleRenderPass;
+
+		ViewportSetup setup = LevelHandler::GetViewportSetup(width, height);
+		_appliedWorldViewBound = GetWorldViewBound();
+#if defined(WITH_EDITOR)
+		// The level editor shows and reveals a play-test at the size of the game view
+		if (IsEditorPlayTest()) {
+			return setup;
+		}
+#endif
+		Vector2i bound = Vector2i(DefaultWidth, DefaultHeight);
+		if constexpr (UpscaleRenderPass::HasExtendedView) {
+			bound = GetWorldViewBound();
+		}
+		setup.SceneBound = bound;
+		if (_isLocalSession) {
+			// Everybody shares the screen, as in a single-player game
+			if (bound != Vector2i(DefaultWidth, DefaultHeight)) {
+				setup.SceneSize = UpscaleRenderPass::CalculateViewSize(width, height, bound.X, bound.Y);
+				setup.GameArea = UpscaleRenderPass::CalculateGameArea(setup.SceneSize, GetLocalMaxViewAspect());
+			}
+		} else if constexpr (UpscaleRenderPass::HasExtendedView) {
+			// Online, wider than 16:9 never shows more - a little wider shows fewer rows, a lot wider gets bars at the sides
+			float maxAspect = std::min(UpscaleRenderPass::MaxFillAspect, GetMaxViewAspect());
+			setup.SceneSize = UpscaleRenderPass::CalculateFairViewSize(width, height, bound.X, bound.Y, maxAspect);
+			setup.GameArea = UpscaleRenderPass::CalculateGameArea(setup.SceneSize, maxAspect);
+		} else {
+			// The interface shares the view with the world here, so a display wider than 16:9 gets bars at the sides
+			setup.GameArea = UpscaleRenderPass::CalculateGameArea(setup.SceneSize, UpscaleRenderPass::StandardAspect);
+		}
+		return setup;
+	}
+
+	Vector2i MpLevelHandler::CalculateMaxWorldViewSize() const
+	{
+		// The server activates the events around the remote players too, whose views it doesn't know
+		Vector2i size = LevelHandler::CalculateMaxWorldViewSize();
+		if (_isServer && !_isLocalSession) {
+			Vector2i bound = GetWorldViewBound();
+			size.X = std::max(size.X, bound.X);
+			size.Y = std::max(size.Y, bound.Y);
+		}
+		return size;
+	}
+
+	bool MpLevelHandler::CanReleaseViewTransition() const
+	{
+		return (LevelHandler::CanReleaseViewTransition() && (_inGameLobby == nullptr || !_inGameLobby->IsVisible()));
+	}
+
+	Vector2i MpLevelHandler::GetWorldViewBound() const
+	{
+		using Rendering::UpscaleRenderPass;
+
+		if (!IsExtendedViewAllowed()) {
+			return Vector2i(DefaultWidth, DefaultHeight);
+		}
+		Vector2i bound = Vector2i(UpscaleRenderPass::ExtendedViewWidth, UpscaleRenderPass::ExtendedViewHeight);
+		// A level script may limit it, but never below the default view
+		Vector2i maxViewSize = GetMaxViewSize();
+		if (maxViewSize.X > 0 && maxViewSize.Y > 0) {
+			bound.X = std::clamp(maxViewSize.X, DefaultWidth, bound.X);
+			bound.Y = std::clamp(maxViewSize.Y, DefaultHeight, bound.Y);
+		}
+		return bound;
 	}
 
 	void MpLevelHandler::SpawnPlayers(const LevelInitialization& levelInit)
@@ -9310,6 +9583,7 @@ namespace Jazz2::Multiplayer
 	{
 #if defined(WITH_ANGELSCRIPT)
 		if (_scripts != nullptr) {
+			_scripts->OnActorDestroyed(actor);
 			_scripts->ForgetObjectDraws(actor);
 			_scripts->ForgetBullet(actor);
 		}
@@ -9832,6 +10106,16 @@ namespace Jazz2::Multiplayer
 		}
 		return (serverConfig.GameMode == MpGameMode::Race || serverConfig.GameMode == MpGameMode::TeamRace ||
 				serverConfig.GameMode == MpGameMode::Cooperation);
+	}
+
+	bool MpLevelHandler::IsExtendedViewAllowed() const
+	{
+		// An explicit setting wins, unset Cooperation keeps its story view; a client gets the resolved value as explicit
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (serverConfig.AllowExtendedViewSet) {
+			return serverConfig.AllowExtendedView;
+		}
+		return (serverConfig.GameMode != MpGameMode::Cooperation);
 	}
 
 	bool MpLevelHandler::IsLedgeClimbEnabled(const Actors::Player* player) const
@@ -10589,15 +10873,16 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
-	bool MpLevelHandler::IsRelevantToPeer(const PeerDescriptor& peerDesc, Vector2f pos)
+	bool MpLevelHandler::IsRelevantToPeer(const PeerDescriptor& peerDesc, Vector2f pos) const
 	{
 		return (peerDesc.Player != nullptr && IsWithinRelevance(peerDesc.Player->_pos, pos, true));
 	}
 
-	bool MpLevelHandler::IsWithinRelevance(Vector2f center, Vector2f pos, bool wasRelevant)
+	bool MpLevelHandler::IsWithinRelevance(Vector2f center, Vector2f pos, bool wasRelevant) const
 	{
-		float halfWidth = (wasRelevant ? RelevanceLeaveHalfWidth : RelevanceEnterHalfWidth);
-		float halfHeight = (wasRelevant ? RelevanceLeaveHalfHeight : RelevanceEnterHalfHeight);
+		// The box grows with the largest view a peer may have
+		float halfWidth = (wasRelevant ? RelevanceLeaveHalfWidth : RelevanceEnterHalfWidth) * _relevanceScale.X;
+		float halfHeight = (wasRelevant ? RelevanceLeaveHalfHeight : RelevanceEnterHalfHeight) * _relevanceScale.Y;
 		return (std::abs(pos.X - center.X) <= halfWidth && std::abs(pos.Y - center.Y) <= halfHeight);
 	}
 
@@ -14106,9 +14391,10 @@ namespace Jazz2::Multiplayer
 			return false;
 		}
 #if defined(WITH_ANGELSCRIPT)
-		// The clients draw what the script drew instead (see LevelScriptLoader::WriteObjectDraws())
+		// The clients draw what the script drew instead (see LevelScriptLoader::WriteObjectDraws()), nothing before its
+		// behavior ran (TNT of a weapon of a script showed as TNT until the next update)
 		if (Actors::IActorUpdateOverride* updateOverride = actor->GetUpdateOverride()) {
-			return updateOverride->IsDrawn();
+			return (updateOverride->HasUpdated() && updateOverride->IsDrawn());
 		}
 #endif
 		return true;
@@ -14198,6 +14484,9 @@ namespace Jazz2::Multiplayer
 		// The RESOLVED value, so a client does not have to know whether it was configured or inferred
 		if (IsPlayerStackingEnabled()) {
 			flags |= 0x10;
+		}
+		if (IsExtendedViewAllowed()) {
+			flags |= 0x20;
 		}
 
 		packet.ReserveCapacity(29 + _levelName.size());

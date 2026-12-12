@@ -489,6 +489,8 @@ namespace Jazz2::Resources
 	enum class PrecompiledShader
 	{
 		LightingMesh,						/**< Light aggregation shader, one draw for all lights of a viewport */
+		EffectsMesh,						/**< Procedural effects, see @ref Effects::EffectSystem */
+		EffectsMeshDither,					/**< @ref EffectsMesh with its translucency in a few dithered steps, for smoke */
 
 		Blur,								/**< Blur */
 		Downsample,							/**< Downsample */
@@ -589,8 +591,17 @@ namespace Jazz2::Resources
 		ResizeMonochrome,					/**< Monochrome upscaling */
 		ResizeSabr,							/**< SABR upscaling */
 		ResizeCleanEdge,					/**< CleanEdge upscaling */
+		// The interface drawn over a scene of another size, see Rendering::UpscaleRenderPass::HasExtendedView
+		ResizeHQ2xOverlay,					/**< Premultiplied overlay variant of @ref ResizeHQ2x */
+		Resize3xBrzOverlay,					/**< Premultiplied overlay variant of @ref Resize3xBrz */
+		ResizeCrtScanlinesOverlay,			/**< Premultiplied overlay variant of @ref ResizeCrtScanlines */
+		ResizeCrtShadowMaskOverlay,			/**< Premultiplied overlay variant of @ref ResizeCrtShadowMask */
+		ResizeCrtApertureGrilleOverlay,		/**< Premultiplied overlay variant of @ref ResizeCrtApertureGrille */
+		ResizeMonochromeOverlay,			/**< Premultiplied overlay variant of @ref ResizeMonochrome */
+		ResizeSabrOverlay,					/**< Premultiplied overlay variant of @ref ResizeSabr */
 #endif
 		Antialiasing,						/**< Antialiasing */
+		AntialiasingOverlay,				/**< Premultiplied overlay variant of @ref Antialiasing */
 		Transition,							/**< Screen transition effect */
 		TouchCircle,						/**< Touch control circle */
 

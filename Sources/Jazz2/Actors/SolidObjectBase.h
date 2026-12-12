@@ -34,6 +34,10 @@ namespace Jazz2::Actors
 			drive ends, so leaving it in added seven ticks of free travel to every one of Lori's kicks.
 		*/
 		void StopPushing();
+		/** @brief Returns the horizontal speed it's pushed by now, 0 if it isn't */
+		float GetPushSpeedX() const {
+			return (_pushingTime > 0.0f ? _pushingSpeedX : 0.0f);
+		}
 
 	protected:
 		/** @{ @name Constants */
@@ -50,6 +54,8 @@ namespace Jazz2::Actors
 	private:
 		float _pushingSpeedX;
 		float _pushingTime;
+		// The frame Push() moved it in, a push moves it once in a frame (see OnUpdate())
+		std::uint32_t _pushedFrame;
 
 		bool TryPushInternal(float timeMult, float speedX);
 	};

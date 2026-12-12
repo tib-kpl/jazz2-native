@@ -123,6 +123,14 @@ namespace Jazz2::UI::Menu
 		return _upscalePass.GetViewSize();
 	}
 
+	Recti MainMenu::GetVisibleBounds() const
+	{
+		// A view much wider than 16:9 keeps the menu in a box with bars at the sides, unless it's shown wider
+		Vector2i viewSize = _upscalePass.GetViewSize();
+		return Rendering::UpscaleRenderPass::CalculateGameArea(viewSize, PreferencesCache::ExtendUltrawideView
+			? (float)viewSize.X / (float)std::max<std::int32_t>(viewSize.Y, 1) : Rendering::UpscaleRenderPass::MaxFillAspect);
+	}
+
 	void MainMenu::OnBeginFrame()
 	{
 		float timeMult = theApplication().GetTimeMult();
@@ -327,6 +335,9 @@ namespace Jazz2::UI::Menu
 			// Version. These two are the only text in the menu placed against the view itself rather than
 			// against the content bounds, which already follow the safe area, so they take it off here
 			Rectf safeView = PreferencesCache::ApplySafeArea(Rectf(0.0f, 0.0f, (float)ViewSize.X, (float)ViewSize.Y), ViewSize);
+			// Within the menu, which a view wider than 16:9 keeps in the middle
+			Recti content = _owner->GetContentBounds();
+			safeView.Intersect(Rectf((float)content.X, 0.0f, (float)content.W, (float)ViewSize.Y));
 			Vector2f bottomRight = Vector2f(safeView.X + safeView.W, safeView.Y + safeView.H);
 			bottomRight.X -= 24.0f;
 			bottomRight.Y -= MenuLayout::Blend(4.0f, 10.0f, ViewSize);
@@ -397,6 +408,9 @@ namespace Jazz2::UI::Menu
 		if (_owner->_transitionWhite > 0.0f) {
 			DrawSolid(Vector2f::Zero, 950, Vector2f(static_cast<float>(ViewSize.X), static_cast<float>(ViewSize.Y)), Colorf(1.0f, 1.0f, 1.0f, _owner->_transitionWhite));
 		}
+
+		// Bars at the sides of a view much wider than 16:9, as the level has
+		DrawSideBars(_owner->GetVisibleBounds(), 1000);
 
 		return true;
 	}
@@ -544,7 +558,13 @@ namespace Jazz2::UI::Menu
 	void MainMenu::UpdateDebris(float timeMult)
 	{
 		if (_preset == Preset::Xmas && PreferencesCache::EnableReforgedMainMenu) {
+#if defined(RHI_SOFTWARE_REDUCED_DETAIL)
+			// With the detail of the software renderer reduced, half the snow: every flake is a draw of its own, and a few
+			// hundred of them took a fifth of the frame on a slow machine, few of it in their pixels
+			std::int32_t weatherIntensity = Random().Fast(0, (std::int32_t)(1.5f * timeMult) + 1);
+#else
 			std::int32_t weatherIntensity = Random().Fast(0, (std::int32_t)(3 * timeMult) + 1);
+#endif
 			for (std::int32_t i = 0; i < weatherIntensity; i++) {
 				Vector2i viewSize = _canvasOverlay->ViewSize;
 				Vector2f debrisPos = Vector2f(Random().FastFloat(viewSize.X * -0.3f, viewSize.X * 1.3f),
@@ -571,8 +591,14 @@ namespace Jazz2::UI::Menu
 
 					debris.Scale = scale;
 					debris.ScaleSpeed = 0.0f;
+#if defined(RHI_SOFTWARE_REDUCED_DETAIL)
+					// Upright, the software renderer draws a quad that isn't turned for less
+					debris.Angle = 0.0f;
+					debris.AngleSpeed = 0.0f;
+#else
 					debris.Angle = Random().FastFloat(0.0f, fTwoPi);
 					debris.AngleSpeed = speedX * 0.02f;
+#endif
 					debris.Alpha = 1.0f;
 					debris.AlphaSpeed = 0.0f;
 
@@ -990,6 +1016,10 @@ namespace Jazz2::UI::Menu
 
 		float animTime = _canvasBackground->AnimTime;
 		Vector2f center = (_canvasBackground->ViewSize / 2).As<float>();
+		// The layers are made for the diagonal of a 16:9 view, a wider one gets more of the same pattern around it
+		Vector2f viewSizeF = _canvasBackground->ViewSize.As<float>();
+		constexpr float ReferenceHeight = (float)Rendering::UpscaleRenderPass::ReferenceViewHeight;
+		float coverage = std::max(1.0f, viewSizeF.Length() / Vector2f(ReferenceHeight * Rendering::UpscaleRenderPass::StandardAspect, ReferenceHeight).Length());
 
 		// 16
 		{
@@ -998,7 +1028,7 @@ namespace Jazz2::UI::Menu
 			base->TextureDiffuse->SetMagFiltering(SamplerFilter::Nearest);
 			base->TextureDiffuse->SetWrap(SamplerWrapping::Repeat);
 
-			constexpr float repeats = 96.0f;
+			const float repeats = 96.0f * coverage;
 			float scale = (0.6f + 0.04f * sinApprox(animTime * 0.2f)) * repeats;
 			Vector2f size = base->FrameDimensions.As<float>() * scale;
 
@@ -1031,7 +1061,7 @@ namespace Jazz2::UI::Menu
 			base->TextureDiffuse->SetMagFiltering(SamplerFilter::Nearest);
 			base->TextureDiffuse->SetWrap(SamplerWrapping::Repeat);
 
-			constexpr float repeats = 56.0f;
+			const float repeats = 56.0f * coverage;
 			float scale = (0.6f + 0.04f * sinApprox(animTime * 0.2f)) * repeats;
 			Vector2f size = base->FrameDimensions.As<float>() * scale;
 
@@ -1068,7 +1098,7 @@ namespace Jazz2::UI::Menu
 			base->TextureDiffuse->SetMagFiltering(SamplerFilter::Nearest);
 			base->TextureDiffuse->SetWrap(SamplerWrapping::Repeat);
 
-			constexpr float repeats = 20.0f;
+			const float repeats = 20.0f * coverage;
 			float scale = (0.6f + 0.2f * sinApprox(animTime * 0.4f)) * repeats;
 			Vector2f size = base->FrameDimensions.As<float>() * scale;
 
