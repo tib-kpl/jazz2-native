@@ -6,7 +6,7 @@
 #include "UserProfileOptionsSection.h"
 #include "../../ContentResolver.h"
 
-#include "../../../nCine/I18n.h"
+#include <Core/I18n.h>
 #if defined(DEATH_TARGET_ANDROID)
 #	include "../../../nCine/Backends/Android/AndroidJniHelper.h"
 #endif

@@ -14,7 +14,6 @@
 #	include "Scripting/LevelScriptLoader.h"
 #endif
 
-#include "../nCine/I18n.h"
 #include "../nCine/MainApplication.h"
 #include "../nCine/ServiceLocator.h"
 #include "../nCine/tracy.h"
@@ -44,6 +43,7 @@
 #include <Containers/StaticArray.h>
 #include <Containers/StringConcatenable.h>
 #include <Containers/StringUtils.h>
+#include <Core/I18n.h>
 #include <IO/MemoryStream.h>
 #include <Utf8.h>
 
@@ -2224,6 +2224,19 @@ namespace Jazz2
 			return None;
 		}
 		return _weapons.Weapons[std::int32_t(weaponType)];
+	}
+
+	bool LevelHandler::IsStockWeapon(WeaponType weaponType) const
+	{
+		if (GetWeaponDefinition(weaponType).Kind != WeaponKind::Stock) {
+			return false;
+		}
+#if defined(WITH_ANGELSCRIPT)
+		if (_scripts != nullptr && _scripts->HasBulletBehavior(weaponType)) {
+			return false;
+		}
+#endif
+		return true;
 	}
 
 	WeaponDefinition* LevelHandler::GetWritableWeaponDefinition(WeaponType weaponType)

@@ -3,14 +3,15 @@
 #if defined(WITH_MULTIPLAYER)
 
 #include "CreateServerOptionsSection.h"
-#include "CreateLocalGameOptionsSection.h"
+#if defined(WITH_LOCAL_MULTIPLAYER)
+#	include "CreateLocalGameOptionsSection.h"
+#endif
 #include "../../Multiplayer/MpGameMode.h"
-
-#include "../../../nCine/I18n.h"
 
 #include <algorithm>
 
 #include <Containers/StringConcatenable.h>
+#include <Core/I18n.h>
 
 using namespace Jazz2::Multiplayer;
 
@@ -37,9 +38,12 @@ namespace Jazz2::UI::Menu
 		MenuSection* underlying = root->GetUnderlyingSection();
 		if (auto* serverSection = runtime_cast<CreateServerOptionsSection>(underlying)) {
 			currentMode = serverSection->GetGameMode();
-		} else if (auto* localSection = runtime_cast<CreateLocalGameOptionsSection>(underlying)) {
+		}
+#if defined(WITH_LOCAL_MULTIPLAYER)
+		else if (auto* localSection = runtime_cast<CreateLocalGameOptionsSection>(underlying)) {
 			currentMode = localSection->GetGameMode();
 		}
+#endif
 
 		auto list = std::make_unique<ScrollView>();
 		std::int32_t selectedIndex = 0;
@@ -53,9 +57,12 @@ namespace Jazz2::UI::Menu
 				MenuSection* underlying = root->GetUnderlyingSection();
 				if (auto* serverSection = runtime_cast<CreateServerOptionsSection>(underlying)) {
 					serverSection->SetGameMode(mode);
-				} else if (auto* localSection = runtime_cast<CreateLocalGameOptionsSection>(underlying)) {
+				}
+#if defined(WITH_LOCAL_MULTIPLAYER)
+				else if (auto* localSection = runtime_cast<CreateLocalGameOptionsSection>(underlying)) {
 					localSection->SetGameMode(mode);
 				}
+#endif
 				root->LeaveSection();
 			});
 		};

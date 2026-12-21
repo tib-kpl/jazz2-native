@@ -1,6 +1,6 @@
 #include "CreateLocalGameOptionsSection.h"
 
-#if defined(WITH_MULTIPLAYER)
+#if defined(WITH_LOCAL_MULTIPLAYER)
 
 #include "MainMenu.h"
 #include "MenuResources.h"
@@ -9,7 +9,7 @@
 #include "../../PreferencesCache.h"
 #include "../../LevelInitialization.h"
 
-#include "../../../nCine/I18n.h"
+#include <Core/I18n.h>
 
 #include <algorithm>
 #include <cmath>

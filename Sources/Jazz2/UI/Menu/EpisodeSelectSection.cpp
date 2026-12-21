@@ -6,7 +6,6 @@
 #include "../../PreferencesCache.h"
 #include "../../Rendering/UpscaleRenderPass.h"
 
-#include "../../../nCine/I18n.h"
 #if defined(WITH_AUDIO)
 #	include "../../../nCine/ServiceLocator.h"
 #	include "../../../nCine/Audio/IAudioDevice.h"
@@ -14,6 +13,8 @@
 
 #if defined(WITH_MULTIPLAYER)
 #	include "CreateServerOptionsSection.h"
+#endif
+#if defined(WITH_LOCAL_MULTIPLAYER)
 #	include "CreateLocalGameOptionsSection.h"
 #endif
 #if defined(WITH_LEVEL_PACKS)
@@ -22,8 +23,10 @@
 #endif
 
 #include <cstring>
+
 #include <Containers/StringConcatenable.h>
 #include <Containers/StringUtils.h>
+#include <Core/I18n.h>
 #include <Utf8.h>
 
 using namespace Jazz2::UI::Menu::Resources;
@@ -525,7 +528,7 @@ namespace Jazz2::UI::Menu
 					_expandedAnimation = 0.0f;
 					_expanded = false;
 				} else {
-#if defined(WITH_MULTIPLAYER)
+#if defined(WITH_LOCAL_MULTIPLAYER)
 					if (_mode == EpisodeSelectMode::LocalMultiplayer) {
 						// Resume the saved level as a local splitscreen game; the player setup (count/characters)
 						// happens in the options section, which loads the saved progress for the first player
@@ -545,7 +548,7 @@ namespace Jazz2::UI::Menu
 			}
 
 			// Start the episode from its first level
-#if defined(WITH_MULTIPLAYER)
+#if defined(WITH_LOCAL_MULTIPLAYER)
 			if (_mode == EpisodeSelectMode::LocalMultiplayer) {
 				_root->SwitchToSection<CreateLocalGameOptionsSection>(String(selectedItem.Description.Name + '/' + selectedItem.Description.FirstLevel),
 					selectedItem.Description.PreviousEpisode);

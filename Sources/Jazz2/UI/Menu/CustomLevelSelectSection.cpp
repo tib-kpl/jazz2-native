@@ -6,14 +6,16 @@
 #include "../../PreferencesCache.h"
 
 #include "../../../nCine/Base/FrameTimer.h"
-#include "../../../nCine/I18n.h"
 
 #if defined(WITH_MULTIPLAYER)
 #	include "CreateServerOptionsSection.h"
+#endif
+#if defined(WITH_LOCAL_MULTIPLAYER)
 #	include "CreateLocalGameOptionsSection.h"
 #endif
 
 #include <Containers/StringConcatenable.h>
+#include <Core/I18n.h>
 #include <IO/MemoryStream.h>
 #include <IO/Compression/DeflateStream.h>
 
@@ -529,11 +531,13 @@ namespace Jazz2::UI::Menu
 			levelName = "unknown/"_s + selectedItem.LevelName;
 		}
 
-#if defined(WITH_MULTIPLAYER)
+#if defined(WITH_LOCAL_MULTIPLAYER)
 		if (_localGame) {
 			_root->SwitchToSection<CreateLocalGameOptionsSection>(levelName, nullptr);
 			return;
 		}
+#endif
+#if defined(WITH_MULTIPLAYER)
 		if (_multiplayer) {
 			_root->SwitchToSection<CreateServerOptionsSection>(levelName, nullptr, _privateServer);
 			return;

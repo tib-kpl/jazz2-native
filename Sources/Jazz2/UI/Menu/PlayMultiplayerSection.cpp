@@ -5,7 +5,7 @@
 #include "EpisodeSelectSection.h"
 #include "ServerSelectSection.h"
 
-#include "../../../nCine/I18n.h"
+#include <Core/I18n.h>
 
 #if defined(DEATH_TARGET_DOS) && defined(WITH_ONLINE_MULTIPLAYER)
 #	include "SimpleMessageSection.h"
@@ -67,8 +67,10 @@ namespace Jazz2::UI::Menu
 		list->Add<ListItem>(_("Create Private Server"), [root]() { root->SwitchToSection<EpisodeSelectSection>(EpisodeSelectMode::OnlineMultiplayer, true); });
 #	endif
 #endif
+#if defined(WITH_LOCAL_MULTIPLAYER)
 		// TRANSLATORS: Menu item in Multiplayer section (local splitscreen multiplayer)
 		list->Add<ListItem>(_("Create Local Splitscreen Game"), [root]() { root->SwitchToSection<EpisodeSelectSection>(EpisodeSelectMode::LocalMultiplayer); });
+#endif
 		SetContent(Death::move(list));
 	}
 }
