@@ -198,6 +198,56 @@ public abstract class MainActivityBase extends NativeActivity implements Display
 			.setMessage(message).setPositiveButton(android.R.string.ok, null).show();
 	}
 
+	/** Lists the automatic location and the app folder (Android/data/<package>/files) of each mounted volume with its free space. */
+	private void chooseAppStorage() {
+		File[] dirs = getExternalFilesDirs(null);
+		java.util.ArrayList<File> volumes = new java.util.ArrayList<>();
+		if (dirs != null) {
+			for (File dir : dirs) {
+				if (dir != null && Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(dir))) volumes.add(dir);
+			}
+		}
+		String[] labels = new String[volumes.size() + 1];
+		labels[0] = storageText("Automatic", "Automatique");
+		int sd = 0;
+		for (int i = 0; i < volumes.size(); i++) {
+			File dir = volumes.get(i);
+			String name = (dirs[0] != null && dirs[0].equals(dir)) ? storageText("Internal storage", "Stockage interne") : storageText("SD card ", "Carte SD ") + (++sd);
+			labels[i + 1] = name + " (" + android.text.format.Formatter.formatFileSize(this, dir.getUsableSpace()) + storageText(" free)", " libres)");
+		}
+		String current = getSourceDirectory();
+		int checked = 0;
+		for (int i = 0; i < volumes.size(); i++) {
+			if (current.equals(new File(volumes.get(i), "Source").getPath())) checked = i + 1;
+		}
+		final int selected = checked;
+		runOnUiThread(() -> new AlertDialog.Builder(this)
+			.setTitle(storageText("Game files location", "Emplacement des fichiers du jeu"))
+			.setSingleChoiceItems(labels, selected, (dialog, which) -> {
+				dialog.dismiss();
+				android.content.SharedPreferences preferences = getSharedPreferences("game_storage", MODE_PRIVATE);
+				if (which == 0) {
+					if (preferences.edit().remove("source_directory").remove("cache_directory").remove("pending_cache_directory").commit()) {
+						storageMessage(storageText("Automatic location restored. Quit and restart the game.",
+							"Emplacement automatique rétabli. Quittez et relancez le jeu."));
+					}
+					return;
+				}
+				File source = new File(volumes.get(which - 1), "Source");
+				File cache = new File(volumes.get(which - 1), "Cache");
+				if ((!source.isDirectory() && !source.mkdirs()) || (!cache.isDirectory() && !cache.mkdirs())
+					|| !preferences.edit().putString("source_directory", source.getPath()).putString("cache_directory", cache.getPath())
+						.remove("pending_cache_directory").commit()) {
+					storageMessage(storageText("This storage is not writable. The previous selection is unchanged.",
+						"Ce stockage n'est pas accessible en écriture. La sélection précédente est conservée."));
+					return;
+				}
+				storageMessage(storageText("Quit and restart the game, then copy the original game files into:\n",
+					"Quittez et relancez le jeu, puis copiez les fichiers originaux du jeu dans :\n") + source.getPath());
+			})
+			.setNegativeButton(android.R.string.cancel, null).show());
+	}
+
 	@Keep
 	public void chooseSourceDirectory(String cacheDirectory) {
 		runOnUiThread(() -> new AlertDialog.Builder(this)
@@ -224,12 +274,7 @@ public abstract class MainActivityBase extends NativeActivity implements Display
 						"Aucun sélecteur de dossier n'est disponible sur cet appareil."));
 				}
 			})
-			.setNeutralButton(storageText("Automatic", "Automatique"), (dialog, which) -> {
-				if (getSharedPreferences("game_storage", MODE_PRIVATE).edit().remove("source_directory").remove("cache_directory").remove("pending_cache_directory").commit()) {
-					storageMessage(storageText("Automatic location restored. Quit and restart the game.",
-						"Emplacement automatique rétabli. Quittez et relancez le jeu."));
-				}
-			})
+			.setNeutralButton(storageText("App folder…", "Dossier de l'app…"), (dialog, which) -> chooseAppStorage())
 			.setNegativeButton(android.R.string.cancel, null).show());
 	}
 
