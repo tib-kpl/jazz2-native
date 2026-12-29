@@ -12,6 +12,15 @@ set(SHARED_SOURCES
 	${NCINE_SOURCE_DIR}/Shared/Containers/StringView.cpp
 	${NCINE_SOURCE_DIR}/Shared/Core/I18n.cpp
 	${NCINE_SOURCE_DIR}/Shared/Core/Logger.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/JsonDocument.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/JsonEditor.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/JsonLinesReader.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/JsonReader.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/JsonValue.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/JsonWriter.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/Implementation/JsonNumbers.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/Implementation/JsonParser.cpp
+	${NCINE_SOURCE_DIR}/Shared/Core/Json/Implementation/JsonScanner.cpp
 	${NCINE_SOURCE_DIR}/Shared/Cryptography/Sha256.cpp
 	${NCINE_SOURCE_DIR}/Shared/Cryptography/xxHash.cpp
 	${NCINE_SOURCE_DIR}/Shared/IO/AndroidAssetStream.cpp
@@ -61,9 +70,6 @@ list(APPEND SOURCES
 )
 
 list(APPEND SOURCES
-	${NCINE_SOURCE_DIR}/Dependencies/jsoncpp/reader.cpp
-	${NCINE_SOURCE_DIR}/Dependencies/jsoncpp/value.cpp
-	${NCINE_SOURCE_DIR}/Dependencies/jsoncpp/writer.cpp
 )
 
 list(APPEND SOURCES
@@ -81,6 +87,7 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/nCine/Base/HashFunctions.cpp
 	${NCINE_SOURCE_DIR}/nCine/Base/Object.cpp
 	${NCINE_SOURCE_DIR}/nCine/Base/Random.cpp
+	${NCINE_SOURCE_DIR}/nCine/Base/SecureRandom.cpp
 	${NCINE_SOURCE_DIR}/nCine/Base/Timer.cpp
 	${NCINE_SOURCE_DIR}/nCine/Base/TimeStamp.cpp
 	${NCINE_SOURCE_DIR}/nCine/Graphics/AnimatedSprite.cpp
@@ -422,6 +429,7 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/Bomb.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/BonusWarp.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/Checkpoint.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/Cheshire.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/Copter.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/EndOfLevel.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Actors/Environment/Eva.cpp
@@ -481,6 +489,7 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/BlurRenderPass.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/CombineRenderer.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/LightingRenderer.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Rendering/FreeCamera.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/PlayerViewport.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/PolylineRenderer.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Rendering/UpscaleRenderPass.cpp
@@ -504,6 +513,8 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/Legacy/Stream.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/DapChannel.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/LevelScriptLoader.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/PlayerMoveAnalyzer.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/PlayerScriptSandbox.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/LevelScriptStateSections.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/LevelScriptStateSession.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/LevelScriptTools.cpp
@@ -513,6 +524,7 @@ list(APPEND SOURCES
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterMath.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterRef.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegisterString.cpp
+	${NCINE_SOURCE_DIR}/Jazz2/Scripting/RegularExpression.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptActorWrapper.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptDebugger.cpp
 	${NCINE_SOURCE_DIR}/Jazz2/Scripting/ScriptInspector.cpp

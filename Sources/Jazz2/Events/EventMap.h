@@ -81,6 +81,8 @@ namespace Jazz2::Events
 
 		/** @brief Returns spawn position for specified player type */
 		Vector2f GetSpawnPosition(PlayerType type);
+		/** @brief Collects all spawn positions for any of specified player types (a mask as in @ref EventType::LevelStart) */
+		void CollectSpawnPositions(std::uint8_t typeMask, SmallVectorImpl<Vector2f>& positions) const;
 		/** @brief Creates a checkpoint for eventual rollback */
 		void CreateCheckpointForRollback();
 		/**
@@ -220,6 +222,8 @@ namespace Jazz2::Events
 		Vector2f GetWarpTarget(std::uint32_t id, std::uint32_t& turn);
 		/** @brief Returns `true` if any target of specified warp lies within @p distance of @p pos */
 		bool IsNearWarpTarget(std::uint32_t id, Vector2f pos, float distance) const;
+		/** @brief Adds positions of all warp targets with the specified ID, or of all of them if it's negative */
+		void GetWarpTargets(std::int32_t id, SmallVectorImpl<Vector2f>& targets) const;
 
 		/**
 		 * @brief Reads the events of a level
@@ -257,6 +261,8 @@ namespace Jazz2::Events
 			std::uint8_t EventParams[EventSpawner::SpawnParamsSize];
 			std::uint8_t Delay;
 			float TimeLeft;
+			// Its first object is gone, the others give no points
+			bool ScoreSpent;
 
 			std::shared_ptr<Actors::ActorBase> SpawnedActor;
 		};

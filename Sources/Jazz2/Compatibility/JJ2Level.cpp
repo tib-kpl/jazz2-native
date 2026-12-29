@@ -30,7 +30,18 @@ namespace Jazz2::Compatibility
 		float ReadFiniteFloat(JJ2Block& block)
 		{
 			float value = block.ReadFloat();
-			return (std::isfinite(value) ? value : 0.0f);
+			return (isFinite(value) ? value : 0.0f);
+		}
+
+		// Files are looked up by the names, a crafted level could use one of a file outside of the directory, or on another computer
+		String ReadFileName(JJ2Block& block, std::int32_t length, bool trimToNull)
+		{
+			String name = block.ReadString(length, trimToNull);
+			if (!name.empty() && !Formats::LevelFile::IsSafeTileSetPath(name)) {
+				LOGW("File name \"{}\" in the level is ignored, because it's not allowed", name);
+				return {};
+			}
+			return name;
 		}
 	}
 
@@ -51,7 +62,10 @@ namespace Jazz2::Compatibility
 		JJ2Block headerBlock(s, 262 - 180);
 
 		std::uint32_t magic = headerBlock.ReadUInt32();
-		DEATH_ASSERT(magic == 0x4C56454C /*LEVL*/, "Invalid magic string", false);
+		if DEATH_UNLIKELY(magic != 0x4C56454C /*LEVL*/) {
+			LOGE("File \"{}\" is not a level", path);
+			return false;
+		}
 
 		// passwordHash is 3 bytes
 		headerBlock.DiscardBytes(3);
@@ -75,7 +89,10 @@ namespace Jazz2::Compatibility
 		_waterLevel = 32767;
 
 		std::int32_t recordedSize = headerBlock.ReadInt32();
-		DEATH_ASSERT(!strictParser || s->GetSize() == recordedSize, "Unexpected file size", false);
+		if DEATH_UNLIKELY(strictParser && s->GetSize() != recordedSize) {
+			LOGE("Level \"{}\" has unexpected size", path);
+			return false;
+		}
 
 		// Get the CRC; would check here if it matches if we knew what variant it is AND what it applies to
 		// Test file across all CRC32 variants + Adler had no matches to the value obtained from the file
@@ -184,11 +201,11 @@ namespace Jazz2::Compatibility
 		String secondLevelName = block.ReadString(32, true);
 		//DEATH_ASSERT(!strictParser || DisplayName == secondLevelName, "Level name mismatch", );
 
-		Tileset = block.ReadString(32, true);
+		Tileset = ReadFileName(block, 32, true);
 		BonusLevel = block.ReadString(32, true);
 		NextLevel = block.ReadString(32, true);
 		SecretLevel = block.ReadString(32, true);
-		Music = block.ReadString(32, true);
+		Music = ReadFileName(block, 32, true);
 
 		for (std::int32_t i = 0; i < TextEventStringsCount; ++i) {
 			_textEventStrings[i] = block.ReadString(512, true);
@@ -336,6 +353,7 @@ namespace Jazz2::Compatibility
 			_layers[i].SpriteParam = 0;
 		}
 
+		std::int64_t totalTiles = 0;
 		for (std::int32_t i = 0; i < JJ2LayerCount; i++) {
 			auto& layer = _layers[i];
 			if (layer.InternalWidth < 0 || layer.Height < 0 || layer.Width < 0 || layer.Width > layer.InternalWidth) {
@@ -344,6 +362,17 @@ namespace Jazz2::Compatibility
 				layer.Height = std::max<std::int32_t>(layer.Height, 0);
 				layer.Width = std::clamp<std::int32_t>(layer.Width, 0, layer.InternalWidth);
 			}
+
+			// A layer without tiles isn't checked against the data of the level, but it's converted whole too
+			const std::int64_t tileCount = std::int64_t(layer.InternalWidth) * layer.Height;
+			if (layer.Width > Formats::LevelFile::MaxLayerSize || layer.Height > Formats::LevelFile::MaxLayerSize || totalTiles + tileCount > Formats::LevelFile::MaxLayerTiles) {
+				LOGW("Layer {} of level \"{}\" is too large ({}x{}), leaving it out", i, LevelName, layer.Width, layer.Height);
+				layer.Width = 0;
+				layer.InternalWidth = 0;
+				layer.Height = 0;
+				continue;
+			}
+			totalTiles += tileCount;
 		}
 	}
 
@@ -573,7 +602,7 @@ namespace Jazz2::Compatibility
 			auto& tileset = ExtraTilesets.emplace_back();
 
 			std::int32_t tilesetNameLength = block.ReadUint7bitEncoded();
-			tileset.Name = block.ReadString(tilesetNameLength, false);
+			tileset.Name = ReadFileName(block, tilesetNameLength, false);
 
 			tileset.Offset = block.ReadUInt16();
 			tileset.Count = block.ReadUInt16();
@@ -2093,7 +2122,7 @@ namespace Jazz2::Compatibility
 		if (difficulty != 2 /*Hard*/) {
 			record.Flags |= Formats::EventRecord::Easy;
 		}
-		if (difficulty == 0 /*All*/) {
+		if (difficulty == 0 /*All*/ || difficulty == 3 /*Multiplayer*/) {
 			record.Flags |= Formats::EventRecord::Normal;
 		}
 		if (difficulty != 1 /*Easy*/) {

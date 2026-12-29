@@ -46,6 +46,7 @@
 #include <Containers/SmallVector.h>
 #include <Containers/String.h>
 #include <Containers/StringView.h>
+#include <Threading/Spinlock.h>
 
 using namespace Death::Containers;
 #if defined(WITH_ONLINE_MULTIPLAYER) && !defined(DEATH_TARGET_EMSCRIPTEN)
@@ -134,8 +135,9 @@ namespace Jazz2::Multiplayer
 		
 		Runs on a background thread in one of two roles: when given a @ref NetworkManager it advertises the
 		local server, answering UDP multicast discovery requests on the LAN and publishing the server to the
-		public list; when given an @ref IServerObserver it sends discovery requests and downloads the public
-		list, reporting each discovered server back to the observer.
+		public list, each only if the server configuration allows it; when given an @ref IServerObserver it
+		sends discovery requests and downloads the public list, reporting each discovered server back to the
+		observer.
 
 		@experimental
 	*/
@@ -159,6 +161,8 @@ namespace Jazz2::Multiplayer
 
 		/** @brief Sets status provider */
 		void SetStatusProvider(std::weak_ptr<IServerStatusProvider> statusProvider);
+		/** @brief Returns the status provider if it's still alive, can be called from any thread */
+		std::shared_ptr<IServerStatusProvider> GetStatusProvider();
 		/**
 		 * @brief Stops discovering and waits for the discovery thread to end
 		 *
@@ -200,7 +204,8 @@ namespace Jazz2::Multiplayer
 		bool _stopped = false;
 		// Set by the discovery thread as its last act, read by HasFinished() on another one
 		std::atomic<bool> _finished{true};
-		std::weak_ptr<IServerStatusProvider> _statusProvider;
+		std::weak_ptr<IServerStatusProvider> _statusProvider;	// Guarded by _statusProviderLock
+		Death::Threading::Spinlock _statusProviderLock;
 		TimeStamp _lastOnlineRequestTime;
 		bool _onlineSuccess;
 
@@ -227,6 +232,9 @@ namespace Jazz2::Multiplayer
 #	endif
 		// Steps of the server before the next discovery responses are sent, see StepServer()
 		std::int32_t _delayCount;
+		// Given by the configuration of the server, a client always uses both
+		bool _useLocalNetwork;
+		bool _usePublicList;
 		TimeStamp _lastLocalRequestTime;
 		ENetAddress _localMulticastAddress = {};
 #	if ENET_IPV6

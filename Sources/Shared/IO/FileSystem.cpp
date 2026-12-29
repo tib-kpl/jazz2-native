@@ -71,7 +71,7 @@
 #endif
 
 #if defined(DEATH_TARGET_EMSCRIPTEN)
-EM_JS_DEPS(deathFileSystem, "$FS,$IDBFS");
+EM_JS_DEPS(deathFileSystem, "$FS");
 #endif
 
 #if defined(DEATH_TARGET_N64)
@@ -363,12 +363,13 @@ namespace Death { namespace IO {
 				return AndroidAssetStream::Prefix.size();
 			}
 #	elif defined(DEATH_TARGET_SWITCH) || defined(DEATH_TARGET_N64) || defined(DEATH_TARGET_3DS) || defined(DEATH_TARGET_PS2) || \
-			defined(DEATH_TARGET_PSP) || defined(DEATH_TARGET_VITA) || defined(DEATH_TARGET_WIIU)
+			defined(DEATH_TARGET_PSP) || defined(DEATH_TARGET_VITA) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_XBOX360)
 			// Switch and 3DS mount points: romfs:, sdmc:, etc.
 			// Wii U mount points: fs: (wut's devoptab, with "/vol/external01" and "/vol/content" under it)
 			// N64 mount points: rom:, eeprom:, sd:, etc.
 			// PS2 mount points: cdfs:, cdrom0:, mc0:, mass:, host:, etc.
 			// PSP mount points: ms0:, ef0:, disc0:, umd0:, host0:, flash0:, etc.
+			// Xbox 360 mount points: sda:, uda:, etc. (libfat of libxenon)
 			// Vita mount points: app0:, ux0:, os0:, vs0:, ur0:, sa0:, tm0:, etc.
 #		if defined(DEATH_TARGET_N64) || defined(DEATH_TARGET_PS2) || defined(DEATH_TARGET_PSP)
 			// "eeprom", "flash0" and "cdrom0" are one character longer than anything the other platforms mount
@@ -427,7 +428,7 @@ namespace Death { namespace IO {
 			// A leading slash is not a root here: AmigaDOS spells the parent directory that way, so
 			// "/Data" is relative to the current directory rather than to anything above it
 			return 0;
-#	elif defined(DEATH_TARGET_DOS)
+#	elif defined(DEATH_TARGET_DOS) || defined(DEATH_TARGET_XBOX)
 			// Drive letter, with or without a separator after the colon ("C:/GAMES", "C:GAMES")
 			if (path.size() >= 2 && path[1] == ':') {
 				return (path.size() >= 3 && (path[2] == '/' || path[2] == '\\') ? 3 : 2);
@@ -1506,6 +1507,7 @@ namespace Death { namespace IO {
 		std::size_t count = paths.size();
 		std::size_t resultSize = 0;
 		std::size_t startIdx = 0;
+		bool needsSeparator = false;
 		for (std::size_t i = 0; i < count; i++) {
 			std::size_t pathSize = paths[i].size();
 			if (pathSize == 0) {
@@ -1514,27 +1516,23 @@ namespace Death { namespace IO {
 			if (GetPathRootLength(paths[i]) > 0) {
 				resultSize = 0;
 				startIdx = i;
+				needsSeparator = false;
 			}
 
-			resultSize += pathSize;
-
-			if (i + 1 < count && paths[i][pathSize - 1] != '/' && paths[i][pathSize - 1] != '\\') {
-				resultSize++;
-			}
+			resultSize += (needsSeparator ? 1 : 0) + pathSize;
+			needsSeparator = (paths[i][pathSize - 1] != '/' && paths[i][pathSize - 1] != '\\');
 		}
 
 		String result{NoInit, resultSize};
 		resultSize = 0;
+		needsSeparator = false;
 		for (std::size_t i = startIdx; i < count; i++) {
 			std::size_t pathSize = paths[i].size();
 			if (pathSize == 0) {
 				continue;
 			}
 
-			std::memcpy(&result[resultSize], paths[i].data(), pathSize);
-			resultSize += pathSize;
-
-			if (i + 1 < count && paths[i][pathSize - 1] != '/' && paths[i][pathSize - 1] != '\\') {
+			if (needsSeparator) {
 #if defined(DEATH_TARGET_WINDOWS)
 				result[resultSize] = '\\';
 #else
@@ -1542,6 +1540,10 @@ namespace Death { namespace IO {
 #endif
 				resultSize++;
 			}
+
+			std::memcpy(&result[resultSize], paths[i].data(), pathSize);
+			resultSize += pathSize;
+			needsSeparator = (paths[i][pathSize - 1] != '/' && paths[i][pathSize - 1] != '\\');
 		}
 
 		return result;

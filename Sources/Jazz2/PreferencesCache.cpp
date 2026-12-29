@@ -2,13 +2,15 @@
 #include "ContentResolver.h"
 #include "LevelHandler.h"
 #include "Input/ControlScheme.h"
+#include "Multiplayer/IdentityKey.h"
 #include "UI/DiscordRpcClient.h"
+#include "Utils/AtomicFile.h"
 
 #include "../nCine/Application.h"
 #include "../nCine/Base/FrameStatistics.h"
 #include "../nCine/Base/FrameTimer.h"
 #include "../nCine/Base/Random.h"
-#include "../nCine/Graphics/RHI/RhiFwd.h"	// RHI_LOW_POWER_GPU (a header macro, not a build define)
+#include "../nCine/Graphics/RHI/RhiFwd.h"	// RHI_CAP_POSTPROCESSING, RHI_LOW_POWER_GPU (header macros, not build defines)
 
 #include <Containers/SmallVector.h>
 #include <Containers/StringConcatenable.h>
@@ -97,20 +99,28 @@ namespace Jazz2
 	DitheringScope PreferencesCache::Dithering = DitheringScope::Layers;
 #endif
 	bool PreferencesCache::BlurEffects = true;
-	bool PreferencesCache::VolumetricEffects = true;
+	bool PreferencesCache::VolumetricEffects = false;
 #if defined(DEATH_TARGET_VITA)
 	// Half-resolution lighting is a quarter of the cost and barely visible
 	std::uint8_t PreferencesCache::LightingResolutionPercent = 50;
 	// 480x272, fewer fragments and a clean 2x upscale
 	std::uint8_t PreferencesCache::RenderingResolutionPercent = 50;
+#elif defined(DEATH_TARGET_XBOX) && defined(WITH_RHI_SOFTWARE)
+	std::uint8_t PreferencesCache::LightingResolutionPercent = 100;
+	// 320x240, every pixel is drawn by the CPU, and it's a clean 2x upscale
+	std::uint8_t PreferencesCache::RenderingResolutionPercent = 50;
 #else
 	std::uint8_t PreferencesCache::LightingResolutionPercent = 100;
 	std::uint8_t PreferencesCache::RenderingResolutionPercent = 100;
 #endif
+#if !defined(WITH_RHI_GXM) && !defined(RHI_CAP_POSTPROCESSING)
+	// Not used by this renderer, only saved back for the others that share the config file
+	static std::uint8_t SavedRenderingResolutionPercent = PreferencesCache::RenderingResolutionPercent;
+#endif
 	ScreenResolutionPreset PreferencesCache::ScreenResolutionOverride = ScreenResolutionPreset::Auto;
 #if defined(DEATH_TARGET_PS2) || defined(DEATH_TARGET_DREAMCAST) || defined(DEATH_TARGET_GAMECUBE) || \
-		defined(DEATH_TARGET_N64) || defined(DEATH_TARGET_DOS)
-	// Particles are fill-rate heavy on these consoles (and on MS-DOS, where every one is a draw of the CPU), can be raised in
+		defined(DEATH_TARGET_N64) || defined(DEATH_TARGET_DOS) || (defined(DEATH_TARGET_XBOX) && defined(WITH_RHI_SOFTWARE))
+	// Particles are fill-rate heavy on these consoles (with the software renderer, every one is a draw of the CPU), can be raised in
 	// Options > Graphics
 	static constexpr ParticleQuality DefaultParticleQuality = ParticleQuality::Low;
 #else
@@ -186,6 +196,8 @@ namespace Jazz2
 	std::uint16_t PreferencesCache::SafeArea[(std::size_t)SafeAreaEdge::Count] = {};
 	Uuid PreferencesCache::UniquePlayerID;
 	Uuid PreferencesCache::UniqueServerID;
+	StaticArray<32, std::uint8_t> PreferencesCache::PlayerIdentitySeed;
+	StaticArray<32, std::uint8_t> PreferencesCache::ServerIdentitySeed;
 	String PreferencesCache::PlayerName;
 	std::uint32_t PreferencesCache::PlayerFurColor = 0;
 	PlayerColorMode PreferencesCache::PlayerColors = PlayerColorMode::AllLocalPlayers;
@@ -1036,6 +1048,8 @@ namespace
 					_configPath = fs::CombinePath(fs::GetDirectoryName(resolver.GetSourcePath()), "Jazz2.config"_s);
 				}
 			}
+#	elif defined(DEATH_TARGET_XBOX) || defined(DEATH_TARGET_XBOX360)
+			_configPath = fs::CombinePath(ContentResolver::Get().GetWritablePath(), "Jazz2.config"_s);
 #	elif defined(DEATH_TARGET_SWITCH) || defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_WIIU) || \
 				defined(DEATH_TARGET_3DS) || defined(DEATH_TARGET_PSP) || defined(DEATH_TARGET_VITA) || defined(DEATH_TARGET_AMIGAOS) || \
 				defined(DEATH_TARGET_DOS)
@@ -1385,6 +1399,10 @@ namespace
 #if defined(WITH_RHI_GXM)
 						// The Vita's menu stops at 75% (see GraphicsOptionsSection), so a file cannot put it above that
 						RenderingResolutionPercent = std::clamp(uc.ReadValue<std::uint8_t>(), std::uint8_t(25), std::uint8_t(75));
+#elif !defined(RHI_CAP_POSTPROCESSING)
+						// The menu doesn't offer it on the direct tier (see GraphicsOptionsSection), so a value saved by another
+						// renderer couldn't be changed back and the default is always used
+						SavedRenderingResolutionPercent = uc.ReadValue<std::uint8_t>();
 #else
 						RenderingResolutionPercent = std::clamp(uc.ReadValue<std::uint8_t>(), std::uint8_t(25), std::uint8_t(100));
 #endif
@@ -1411,6 +1429,12 @@ namespace
 						std::uint8_t screenResolution = uc.ReadValue<std::uint8_t>();
 						ScreenResolutionOverride = (screenResolution < (std::uint8_t)ScreenResolutionPreset::Count
 							? (ScreenResolutionPreset)screenResolution : ScreenResolutionPreset::Unknown);
+					}
+
+					// Identities (v21+), the unique IDs are derived from them
+					if (version >= 21) {
+						uc.Read(PlayerIdentitySeed.data(), PlayerIdentitySeed.size());
+						uc.Read(ServerIdentitySeed.data(), ServerIdentitySeed.size());
 					}
 
 #if defined(NCINE_HAS_LOG_FILE)
@@ -1542,6 +1566,13 @@ namespace
 #endif
 		}
 
+#if defined(WITH_MULTIPLAYER)
+		if (UpdateIdentities() && !resetConfig) {
+			// Saved right away, otherwise the player would have another ID the next time
+			Save();
+		}
+#endif
+
 #if !defined(DEATH_TARGET_ANDROID) && !defined(DEATH_TARGET_IOS) && !defined(DEATH_TARGET_SWITCH) && \
 		!defined(DEATH_TARGET_N64) && !defined(DEATH_TARGET_WII) && !defined(DEATH_TARGET_WIIU) && !defined(DEATH_TARGET_GAMECUBE) && \
 		!defined(DEATH_TARGET_3DS) && !defined(DEATH_TARGET_DREAMCAST) && !defined(DEATH_TARGET_PS2) && !defined(DEATH_TARGET_PS3) && \
@@ -1577,7 +1608,7 @@ namespace
 			}
 #	if defined(WITH_PHYSICS_PROBE)
 			else if (arg == "/physics-probe"_s) {
-				// Runs movement scenarios and logs each tick (see Tests/PhysicsProbe.h), use with /log:file: and /max-fps:
+				// Runs movement scenarios and logs each tick (see Tests::PhysicsProbe), use with /log:file: and /max-fps:
 				PhysicsProbe = true;
 			} else if (arg.hasPrefix("/physics-probe:"_s)) {
 				PhysicsProbe = true;
@@ -1673,6 +1704,10 @@ namespace
 		DescribeNextMemoryCardFile("Jazz² Resurrection"_s, "Settings and progress"_s);
 #endif
 
+#if defined(WITH_MULTIPLAYER)
+		// The identities of the player and the server are in it
+		Utils::AtomicFile::MakePrivate(_configPath);
+#endif
 		auto so = fs::Open(_configPath, FileAccess::Write);
 		if (!so->IsValid()) {
 			return;
@@ -1805,7 +1840,11 @@ namespace
 		co.WriteValue<std::uint8_t>((std::uint8_t)PlayerColors);
 
 		// Rendering resolution, particle quality and audio sample rate (v16+)
+#if !defined(WITH_RHI_GXM) && !defined(RHI_CAP_POSTPROCESSING)
+		co.WriteValue<std::uint8_t>(SavedRenderingResolutionPercent);
+#else
 		co.WriteValue<std::uint8_t>(RenderingResolutionPercent);
+#endif
 		co.WriteValue<std::uint8_t>((std::uint8_t)Particles);
 		co.WriteValueAsLE<std::uint16_t>((std::uint16_t)AudioSampleRate);
 
@@ -1820,6 +1859,10 @@ namespace
 		}
 		co.WriteValue<std::uint8_t>((std::uint8_t)ScreenResolutionOverride);
 
+		// Identities (v21+)
+		co.Write(PlayerIdentitySeed.data(), PlayerIdentitySeed.size());
+		co.Write(ServerIdentitySeed.data(), ServerIdentitySeed.size());
+
 		co.Dispose();
 		so->Dispose();
 
@@ -1827,6 +1870,28 @@ namespace
 		fs::SyncToPersistent();
 #endif
 	}
+
+#if defined(WITH_MULTIPLAYER)
+	bool PreferencesCache::UpdateIdentities()
+	{
+		using Jazz2::Multiplayer::IdentityKey;
+
+		bool created = false;
+		const auto update = [&created](StaticArray<32, std::uint8_t>& seed, Uuid& id) {
+			if (!IdentityKey::IsSeedValid(seed)) {
+				if (!IdentityKey::CreateSeed(seed)) {
+					// Without an identity, no server can be joined or created
+					return;
+				}
+				created = true;
+			}
+			id = IdentityKey::GetId(IdentityKey(seed).GetPublicKey());
+		};
+		update(PlayerIdentitySeed, UniquePlayerID);
+		update(ServerIdentitySeed, UniqueServerID);
+		return created;
+	}
+#endif
 
 	void PreferencesCache::ApplyRenderingResolution()
 	{

@@ -87,6 +87,8 @@ asCBuilder::asCBuilder(asCScriptEngine *_engine, asCModule *_module)
 	silent = false;
 	numWarnings = 0;
 	numErrors = 0;
+	stackBase = 0;     // Death™
+	isStopped = false; // Death™
 #ifndef AS_NO_COMPILER
 	hasCachedKnownTypes = false;
 #endif
@@ -200,6 +202,11 @@ asCBuilder::~asCBuilder()
 
 void asCBuilder::Reset()
 {
+	// Death™: every build starts here
+	char base = 0;
+	stackBase = asPWORD(&base);
+	isStopped = false;
+
 	numErrors = 0;
 	numWarnings = 0;
 	engine->preMessage.isSet = false;
@@ -1009,6 +1016,8 @@ void asCBuilder::CompileFunctions()
 	// Compile each function
 	for( asUINT n = 0; n < functions.GetLength(); n++ )
 	{
+		if( IsStopped() ) return; // Death™
+
 		sFunctionDescription *current = functions[n];
 		if( current == 0 ) continue;
 
@@ -3470,6 +3479,8 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 	// This will allow the derived classes to copy properties and methods in the next step.
 	for( n = 0; n < classDeclarations.GetLength(); n++ )
 	{
+		if( IsStopped() ) return; // Death™
+
 		sClassDeclaration *decl = classDeclarations[n];
 		asCObjectType *derived = CastToObjectType(decl->typeInfo);
 		asCObjectType *base = derived->derivedFrom;
@@ -3495,6 +3506,8 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 	// Go through each of the classes and register the object type descriptions
 	for( n = 0; n < classDeclarations.GetLength(); n++ )
 	{
+		if( IsStopped() ) return; // Death™
+
 		sClassDeclaration *decl = classDeclarations[n];
 		asCObjectType *ot = CastToObjectType(decl->typeInfo);
 		if( decl->isExistingShared )
@@ -3540,6 +3553,8 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 			// Copy methods from base class to derived class
 			for( asUINT m = 0; m < baseType->methods.GetLength(); m++ )
 			{
+				if( IsStopped() ) return; // Death™
+
 				// If the derived class implements the same method, then don't add the base class' method
 				asCScriptFunction *baseFunc = GetFunctionDescription(baseType->methods[m]);
 				asCScriptFunction *derivedFunc = 0;
@@ -3829,6 +3844,8 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 	// doesn't contain a member of its own type directly or indirectly
 	while( toValidate.GetLength() > 0 )
 	{
+		if( IsStopped() ) return; // Death™
+
 		asUINT numClasses = (asUINT)toValidate.GetLength();
 
 		asCArray<sClassDeclaration*> toValidateNext((int)toValidate.GetLength());
@@ -5102,6 +5119,11 @@ void asCBuilder::GetParsedFunctionDetails(asCScriptNode *node, asCScriptCode *fi
 	asCScriptNode *c = n->next->firstChild;
 	while( c )
 	{
+		if( c->nodeType == snVariadic )
+		{
+			WriteError(TXT_VARIADIC_NOT_SUPPORTED_IN_SCRIPT, file, c);
+			break;
+		}
 		count++;
 		c = c->next->next;
 		if( c && c->nodeType == snIdentifier )
@@ -5118,6 +5140,8 @@ void asCBuilder::GetParsedFunctionDetails(asCScriptNode *node, asCScriptCode *fi
 	n = n->next->firstChild;
 	while( n )
 	{
+		if( n->nodeType == snVariadic )
+			break;
 		asETypeModifiers inOutFlag;
 		asCDataType type = CreateDataTypeFromNode(n, file, implicitNamespace, false, objType);
 		type = ModifyDataTypeFromNode(type, n->next, file, &inOutFlag, 0);
@@ -6334,7 +6358,7 @@ asSNameSpace *asCBuilder::GetNameSpaceFromNode(asCScriptNode *node, asCScriptCod
 			}
 
 			if (objType)
-				*objType = GetTemplateInstanceFromNode(sn, script, templateType, implicitNs, 0);
+				*objType = GetTemplateInstanceFromNode(sn, script, templateType, implicitNs, 0, 0);
 
 			// Return no namespace, since this is an object type
 			return 0;
@@ -6399,7 +6423,6 @@ asSNameSpace *asCBuilder::GetNameSpaceByString(const asCString &nsName, asSNameS
 
 					// Split the scope with at the inner most ::
 					int pos = nsName.FindLast("::");
-					bool recursive = false;
 					if( pos >= 0 )
 					{
 						// Fully qualified namespace
@@ -6411,7 +6434,6 @@ asSNameSpace *asCBuilder::GetNameSpaceByString(const asCString &nsName, asSNameS
 						// Partially qualified, use the implicit namespace and then search recursively for the type
 						typeName = nsName;
 						searchNs = implicitNs->name;
-						recursive = true;
 					}
 
 					asSNameSpace *nsTmp = searchNs == "::" ? engine->nameSpaces[0] : engine->FindNameSpace(searchNs.AddressOf());
@@ -6607,7 +6629,7 @@ asCDataType asCBuilder::CreateDataTypeFromNode(asCScriptNode *node, asCScriptCod
 							if (ti->flags & asOBJ_TEMPLATE || ti->GetSubTypeCount() )
 							{
 								// For template types, find the template instance. For already instantiated template types, match the subtypes
-								ti = GetTemplateInstanceFromNode(n, file, CastToObjectType(ti), implicitNamespace, currentType, &n);
+								ti = GetTemplateInstanceFromNode(n, file, CastToObjectType(ti), implicitNamespace, currentType, templSubTypes, &n);
 								if (ti == 0)
 								{
 									if (isValid)
@@ -6831,7 +6853,7 @@ asCDataType asCBuilder::CreateDataTypeFromNode(asCScriptNode *node, asCScriptCod
 	return dt;
 }
 
-asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCScriptCode *file, asCObjectType *templateType, asSNameSpace *implicitNamespace, asCObjectType *currentType, asCScriptNode **next)
+asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCScriptCode *file, asCObjectType *templateType, asSNameSpace *implicitNamespace, asCObjectType *currentType, asCArray<asCDataType> *templSubTypes, asCScriptNode **next)
 {
 	// Check if the subtype is a type or the template's subtype
 	// if it is the template's subtype then this is the actual template type,
@@ -6848,7 +6870,7 @@ asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCS
 		// When parsing function definitions for template registrations (currentType != 0) it is necessary
 		// to pass in the current template type to the recursive call since it is this ones sub-template types
 		// that should be allowed.
-		asCDataType subType = CreateDataTypeFromNode(n, file, implicitNamespace, false, module ? 0 : (currentType ? currentType : templateType));
+		asCDataType subType = CreateDataTypeFromNode(n, file, implicitNamespace, false, module ? 0 : (currentType ? currentType : templateType), true, 0, templSubTypes);
 		subTypes.PushLast(subType);
 	}
 
@@ -6869,7 +6891,7 @@ asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCS
 	bool isDifferent = false;
 	for (subtypeIndex = 0; subtypeIndex < subTypes.GetLength(); subtypeIndex++)
 	{
-		if (subTypes[subtypeIndex].GetTypeInfo() != templateType->templateSubTypes[subtypeIndex].GetTypeInfo())
+		if (subTypes[subtypeIndex] != templateType->templateSubTypes[subtypeIndex])
 		{
 			isDifferent = true;
 			break;

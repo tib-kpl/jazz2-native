@@ -142,8 +142,8 @@ namespace Jazz2
 #endif
 		/** @brief Color of the water unless a script gives it its own, see @ref Rendering::CombineRenderer */
 		static constexpr Vector3f DefaultWaterColor = Vector3f(0.4f, 0.6f, 0.8f);
-		/** @brief Speed the water level moves to a new level at, in px per frame (1 px per tick of the original) */
-		static constexpr float WaterLevelSpeed = 70.0f / 60.0f;
+		/** @brief Speed the water level moves to a new level at unless a level sets its own, in px per tick of the original */
+		static constexpr float WaterLevelSpeed = 1.0f;
 
 		/** @} */
 
@@ -162,6 +162,7 @@ namespace Jazz2
 		Events::EventMap* EventMap() override;
 		Tiles::TileMap* TileMap() override;
 		Effects::EffectSystem* GetEffects() override;
+		bool IsNearView(Vector2f pos) const override;
 
 		GameDifficulty GetDifficulty() const override;
 		bool IsLocalSession() const override;
@@ -181,6 +182,7 @@ namespace Jazz2
 		float GetHurtInvulnerableTime() const override;
 		float GetShieldDurationScale() const override;
 		bool GetActiveBossHealth(std::int32_t& health, std::int32_t& maxHealth) const override;
+		bool IsBossActive() const override;
 
 		ArrayView<const std::shared_ptr<Actors::ActorBase>> GetActors() const override;
 		ArrayView<Actors::Player* const> GetPlayers() const override;
@@ -279,7 +281,7 @@ namespace Jazz2
 		void HandleGameOver(Actors::Player* player) override;
 		bool HandlePlayerDied(Actors::Player* player) override;
 		void HandlePlayerWarped(Actors::Player* player, Vector2f prevPos, WarpFlags flags) override;
-		void HandlePlayerPushed(Actors::Player* player) override;
+		void HandlePlayerPushed(Actors::Player* player, float controlLossTime = 0.0f) override;
 		void HandlePlayerCoins(Actors::Player* player, std::int32_t prevCount, std::int32_t newCount) override;
 		void HandlePlayerGems(Actors::Player* player, std::uint8_t gemType, std::int32_t prevCount, std::int32_t newCount) override;
 		bool HandlePlayerFire(Actors::Player* player, WeaponType weaponType) override;
@@ -296,7 +298,7 @@ namespace Jazz2
 		void HandleCreateParticleDebrisOnPerish(const Actors::ActorBase* self, Actors::ParticleDebrisEffect effect, Vector2f speed) override;
 		bool IsEventSpawnSuppressed(EventType type, const std::uint8_t* params) override;
 		void HandleCreateEffect(const Effects::EffectEvent& e) override;
-		void HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity) override;
+		void HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity, bool vanishAtRest) override;
 		void ShowLevelText(StringView text, Actors::ActorBase* initiator = nullptr) override;
 		StringView GetLevelText(std::uint32_t textId, std::int32_t index = -1, std::uint32_t delimiter = 0) override;
 		void OverrideLevelText(std::uint32_t textId, StringView value) override;
@@ -501,8 +503,10 @@ namespace Jazz2
 		Formats::LevelSettingsChunk::Settings _levelSettings;
 		// Set once a bonus warp turned the coins of the level into gems
 		bool _coinsTransmuted;
-		// Level the water is moving to, `FLT_MAX` if it is not
+		// Level the water rests at, its surface moves to it and bobs around it, see UpdateWaterLevel()
 		float _waterLevelTarget;
+		// In pixels per tick of the original
+		float _waterChangeSpeed;
 
 		Events::EventSpawner _eventSpawner;
 		std::unique_ptr<Events::EventMap> _eventMap;
@@ -531,7 +535,7 @@ namespace Jazz2
 		float _elapsedFrames;
 
 #if defined(WITH_PHYSICS_PROBE)
-		// Created on the first frame of a `/physics-probe` run and owns the whole harness (see Tests/)
+		// Created on the first frame of a `/physics-probe` run and owns the whole harness
 		std::unique_ptr<Tests::PhysicsProbe> _physicsProbe;
 #endif
 
@@ -587,6 +591,8 @@ namespace Jazz2
 		std::unique_ptr<UI::InGameConsole> _console;
 		std::shared_ptr<UI::Menu::InGameMenu> _pauseMenu;
 		std::shared_ptr<Actors::Bosses::BossBase> _activeBoss;
+		// The boss is defeated and gone, so the level ends in the next frame
+		bool _endsAfterBoss;
 		// Restored objects are being activated, their sounds are started afterwards only if they loop
 		bool _activatingRestoredActors;
 
@@ -611,6 +617,10 @@ namespace Jazz2
 		BitArray _pressedKeys;
 		std::uint32_t _overrideActions;
 		Vector2f _overrideMovement;
+#if defined(WITH_ADMIN_PANEL)
+		// The administration of the server took all of the input in the last frame, see IRootController::IsInputTakenByAdministration()
+		bool _wasInputTaken;
+#endif
 		PlayerInput _playerInputs[ControlScheme::MaxSupportedPlayers];
 
 #if defined(NCINE_HAS_GAMEPAD_RUMBLE)
@@ -723,8 +733,7 @@ namespace Jazz2
 		Vector2f FindClearSpawnPosition(Vector2f spawnPosition, Vector2f offset);
 		/** @brief Creates a player instance while restoring a resumable state from a stream (one per serialized player) */
 		virtual std::shared_ptr<Actors::Player> CreateResumablePlayer(std::int32_t index);
-		/** @brief Returns `true` if cheats are enabled for the specified player, `nullptr` refers to the local console */
-		virtual bool IsCheatingAllowed(Actors::Player* player);
+		bool IsCheatingAllowed(Actors::Player* player) override;
 
 		/** @brief Called after the level is loaded and all players were spawned */
 		virtual void OnInitialized();
@@ -766,10 +775,12 @@ namespace Jazz2
 		Recti GetPlayerViewportBounds(const Recti& area, std::int32_t index);
 		/** @brief Lets the view transitions of all viewports go on once the level is shown */
 		void UpdateViewTransition();
+		/** @brief Moves the water surface to its level and bobs it, @p ticks are ticks of the original */
+		void UpdateWaterLevel(float ticks);
 		/** @brief Processes weather */
 		void ProcessWeather(float timeMult);
-		/** @brief Resolves collisions */
-		void ResolveCollisions(float timeMult);
+		/** @brief Resolves collisions, also applies the positions of all actors to their renderers if @p updateRenderers */
+		void ResolveCollisions(float timeMult, bool updateRenderers);
 		/** @brief Assigns viewport */
 		void AssignViewport(Actors::Player* player);
 		/** @brief Unassigns viewport */

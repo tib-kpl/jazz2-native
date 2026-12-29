@@ -42,6 +42,7 @@
 #include "IXUtf8Validator.h"
 #include "IXWebSocketHandshake.h"
 #include "IXWebSocketHttpHeaders.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdlib>
@@ -183,8 +184,11 @@ namespace ix
 
 		// Server should not mask the data it sends to the client
 		_useMask = false;
-		_blockingSend = true;
+		// The thread of the connection flushes what cannot be sent right away, a client that stopped
+		// reading must not block whoever sends to it
+		_blockingSend = false;
 		_sendTimeoutSecs = sendTimeoutSecs;
+		_maxMessageSize = kMaxServerMessageSize;
 
 		_socket = std::move(socket);
 		_perMessageDeflate = ix::make_unique<WebSocketPerMessageDeflate>();
@@ -545,10 +549,18 @@ namespace ix
 				ws.masking_key[3] = 0;
 			}
 
-			// Prevent integer overflow in the next conditional
-			const uint64_t maxFrameSize(1ULL << 63);
-			if (ws.N > maxFrameSize)
+			// The length is chosen by the remote side and the whole message is buffered, so it has to be limited
+			// (it also prevents integer overflow in the next conditional)
+			if (ws.N > _maxMessageSize || _chunksSize + ws.N > _maxMessageSize)
 			{
+				_rxbuf.clear();
+				_rxbufWanted = 0;
+				_chunks.clear();
+				_chunksSize = 0;
+				closeSocketAndSwitchToClosedState(WebSocketCloseConstants::kMessageTooBigCode,
+												  WebSocketCloseConstants::kMessageTooBigMessage,
+												  0,
+												  false);
 				return;
 			}
 
@@ -623,6 +635,7 @@ namespace ix
 					// receive buffer fill out.
 					//
 					_chunks.emplace_back(frameData);
+					_chunksSize += frameData.size() + 64;
 
 					if (ws.fin)
 					{
@@ -632,6 +645,7 @@ namespace ix
 									onMessageCallback);
 
 						_chunks.clear();
+						_chunksSize = 0;
 						_receivedMessageCompressed = false;
 					}
 					else
@@ -651,7 +665,8 @@ namespace ix
 					return;
 				}
 
-				if (_enablePong)
+				// Not while the remote side does not even read what is already waiting for it
+				if (_enablePong && bufferedAmount() < kChunkSize)
 				{
 					// Reply back right away
 					bool compress = false;
@@ -1072,14 +1087,20 @@ namespace ix
 
 	bool WebSocketTransport::sendOnSocket()
 	{
+		// Windows takes any size at once and isn't ready for more until all of it is delivered, so nobody could tell a slow
+		// connection from one that takes nothing
+		constexpr size_t maxPartSize = 64 * 1024;
+
 		std::lock_guard<std::mutex> lock(_txbufMutex);
 
-		while (_txbuf.size())
+		size_t sentSize = 0;
+		bool success = true;
+		while (sentSize < _txbuf.size())
 		{
 			ssize_t ret = 0;
 			{
 				std::lock_guard<std::mutex> lock(_socketMutex);
-				ret = _socket->send((char*) &_txbuf[0], _txbuf.size());
+				ret = _socket->send((char*) &_txbuf[sentSize], std::min<size_t>(_txbuf.size() - sentSize, maxPartSize));
 			}
 
 			if (ret < 0 && Socket::isWaitNeeded())
@@ -1093,15 +1114,17 @@ namespace ix
 				{
 					setReadyState(ReadyState::CLOSED);
 				}
-				return false;
+				success = false;
+				break;
 			}
 			else
 			{
-				_txbuf.erase(_txbuf.begin(), _txbuf.begin() + ret);
+				sentSize += size_t(ret);
 			}
 		}
 
-		return true;
+		_txbuf.erase(_txbuf.begin(), _txbuf.begin() + sentSize);
+		return success;
 	}
 
 	bool WebSocketTransport::receiveFromSocket()
@@ -1284,6 +1307,8 @@ namespace ix
 				{
 					return false;
 				}
+				// The other side took a part of it, so only one that takes nothing for the whole time is disconnected
+				start = std::chrono::steady_clock::now();
 			}
 			else if (result == PollResultType::Timeout && timeoutSecs.count() > 0)
 			{

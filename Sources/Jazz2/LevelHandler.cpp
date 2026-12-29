@@ -32,7 +32,7 @@
 #include "Actors/Environment/IceBlock.h"
 
 #if defined(WITH_PHYSICS_PROBE)
-#	include "Tests/PhysicsProbe.h"
+#	include "Tests/Physics/PhysicsProbe.h"
 #endif
 #if defined(WITH_EDITOR)
 #	include "Editor/Runtime/PlayTestDebug.h"
@@ -251,7 +251,7 @@ namespace Jazz2
 			_combineShader(nullptr), _combineWithWaterShader(nullptr), _waterShader(nullptr), _hudOverlayActive(false),
 			_difficulty(GameDifficulty::Default), _weatherType(WeatherType::None), _nextLevelType(ExitType::None),
 			_nextLevelTime(0.0f), _isReforged(false), _cheatsUsed(false), _checkpointCreated(false),
-			_coinsTransmuted(false), _waterLevelTarget(FLT_MAX), _eventSpawner(this), _maxWorldViewSize(DefaultWidth, DefaultHeight), _viewTransitionFromHeight(0),
+			_coinsTransmuted(false), _waterLevelTarget(FLT_MAX), _waterChangeSpeed(WaterLevelSpeed), _eventSpawner(this), _maxWorldViewSize(DefaultWidth, DefaultHeight), _viewTransitionFromHeight(0),
 			_elapsedMillisecondsBegin(0), _elapsedFrames(0.0f), _checkpointFrames(0.0f),
 			_waterLevel(FLT_MAX), _playerWaterLevel(0.0f), _waterColorTop(DefaultWaterColor), _waterColorBottom(DefaultWaterColor),
 			_playerWaterLevelSet(false), _waterHidden(false), _waterLayer(Formats::LevelSettingsChunk::WaterInFront),
@@ -259,8 +259,11 @@ namespace Jazz2
 #if defined(WITH_AUDIO)
 			_musicStartDelay(0), _sfxEcho(0.0f),
 #endif
-			_activatingRestoredActors(false), _checkpointSnapshotPending(false), _pressedKeys(ValueInit, (std::size_t)Keys::Count),
+			_endsAfterBoss(false), _activatingRestoredActors(false), _checkpointSnapshotPending(false), _pressedKeys(ValueInit, (std::size_t)Keys::Count),
 			_overrideActions(0), _overrideMovement(0.0f, 0.0f)
+#if defined(WITH_ADMIN_PANEL)
+			, _wasInputTaken(false)
+#endif
 	{
 	}
 
@@ -271,7 +274,10 @@ namespace Jazz2
 
 		// Remove nodes from UpscaleRenderPass
 		for (auto& viewport : _assignedViewports) {
-			viewport->_combineRenderer->SetParent(nullptr);
+			// Not created in a headless run
+			if (viewport->_combineRenderer != nullptr) {
+				viewport->_combineRenderer->SetParent(nullptr);
+			}
 		}
 		// Not created if the level failed to load
 		if (_hud != nullptr) {
@@ -345,6 +351,8 @@ namespace Jazz2
 		LevelDescriptor descriptor;
 		if (!LoadLevel(descriptor)) {
 			LOGE("Cannot load level \"{}\"", _levelName);
+			// The previous level can still be running and it isn't asked for its resources
+			loadingScope.Cancel();
 			return false;
 		}
 
@@ -416,6 +424,20 @@ namespace Jazz2
 	Effects::EffectSystem* LevelHandler::GetEffects()
 	{
 		return (_effects != nullptr && PreferencesCache::VolumetricEffects ? _effects.get() : nullptr);
+	}
+
+	bool LevelHandler::IsNearView(Vector2f pos) const
+	{
+		constexpr float Margin = 240.0f;
+
+		for (const auto& viewport : _assignedViewports) {
+			Vector2f reach = viewport->GetWorldViewSize() * 0.5f + Vector2f(Margin, Margin);
+			Vector2f distance = pos - viewport->GetCameraCenter();
+			if (std::abs(distance.X) <= reach.X && std::abs(distance.Y) <= reach.Y) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	GameDifficulty LevelHandler::GetDifficulty() const
@@ -505,6 +527,7 @@ namespace Jazz2
 		}
 		_waterInteraction = (settings.Movement == LevelSettingsChunk::WaterMovement::LowGravity ? WaterInteraction::LowGravity : WaterInteraction::Swim);
 		_waterLighting = settings.Lighting;
+		_waterChangeSpeed = settings.WaterChangeSpeed / 70.0f;
 		SetWaterLayer(settings.WaterLayer);
 	}
 
@@ -627,6 +650,16 @@ namespace Jazz2
 
 		// Bosses with unlimited health have no meaningful bar to show
 		return (maxHealth > 0 && maxHealth != INT32_MAX);
+	}
+
+	bool LevelHandler::IsBossActive() const
+	{
+#if defined(WITH_ANGELSCRIPT)
+		if (_scripts != nullptr && _scripts->IsBossAreaActivated()) {
+			return true;
+		}
+#endif
+		return (_activeBoss != nullptr);
 	}
 
 	ArrayView<const std::shared_ptr<Actors::ActorBase>> LevelHandler::GetActors() const
@@ -810,6 +843,7 @@ namespace Jazz2
 		_weatherType = descriptor.Weather;
 		_weatherIntensity = descriptor.WeatherIntensity;
 		_waterLevel = descriptor.WaterLevel;
+		_waterLevelTarget = _waterLevel;
 
 		_musicCurrentPath = Death::move(descriptor.MusicPath);
 		_musicDefaultPath = _musicCurrentPath;
@@ -1025,7 +1059,7 @@ namespace Jazz2
 		// A viewport zoomed out while its view eases to its own size shows more than the part the viewports are laid out in
 		Vector2f size = (_gameArea.W > 0 ? Vector2f((float)_gameArea.W, (float)_gameArea.H) : Vector2f((float)DefaultWidth, (float)DefaultHeight));
 		for (auto& viewport : _assignedViewports) {
-			Vector2f worldSize = viewport->GetWorldViewSize();
+			Vector2f worldSize = viewport->GetGameViewSize();
 			size.X = std::max(size.X, worldSize.X);
 			size.Y = std::max(size.Y, worldSize.Y);
 		}
@@ -1204,16 +1238,12 @@ namespace Jazz2
 			ProcessEvents(timeMult);
 			ProcessWeather(timeMult);
 
-			// The water moves to its new level at 1 px per original tick, and not at all in a level without water
-			if (_waterLevelTarget < FLT_MAX && _waterLevel < FLT_MAX) {
-				float step = WaterLevelSpeed * timeMult;
-				float diff = _waterLevelTarget - _waterLevel;
-				if (std::abs(diff) <= step) {
-					_waterLevel = _waterLevelTarget;
-					_waterLevelTarget = FLT_MAX;
-				} else {
-					_waterLevel += (diff < 0.0f ? -step : step);
-				}
+			// A level script moves the water in its ticks instead, so what it sets every tick doesn't bob between them
+#if defined(WITH_ANGELSCRIPT)
+			if (_scripts == nullptr)
+#endif
+			{
+				UpdateWaterLevel(timeMult * (70.0f / 60.0f));
 			}
 
 #if defined(WITH_PHYSICS_PROBE)
@@ -1227,9 +1257,13 @@ namespace Jazz2
 			}
 #endif
 
-			// Active Boss, one that dies over a while ends the level itself (or its level script does)
-			if (_activeBoss != nullptr && _activeBoss->GetHealth() <= 0 && !_activeBoss->CountsDownDeath()) {
+			// The level goes on for a while after its boss is defeated, one that dies over a while ends it itself (or its level script does)
+			if (_activeBoss != nullptr && _activeBoss->IsDefeated() && !_activeBoss->CountsDownDeath() && _activeBoss->UpdateDefeat(timeMult)) {
 				_activeBoss = nullptr;
+				_endsAfterBoss = true;
+			}
+			if (_endsAfterBoss) {
+				_endsAfterBoss = false;
 				BeginLevelChange(nullptr, ExitType::Boss);
 			}
 
@@ -1277,22 +1311,21 @@ namespace Jazz2
 			// Every actor applies its position to its renderer when it updates itself, but an actor can still be
 			// moved afterwards by another actor that updates later - a platform carrying it, most visibly - and
 			// would then be drawn a whole frame behind. This runs after all the updates and before the scene is
-			// visited, so the drawn position is always the final one. It has to happen before ResolveCollisions()
-			// clears `IsDirty`, which is what decides whether the position keeps its sub-pixel part.
-			if (!resolver.IsHeadless()) {
-				for (auto& actor : _actors) {
-					actor->UpdateRendererPosition();
-				}
-			}
-
+			// visited, so the drawn position is always the final one. ResolveCollisions() does it in its own pass over
+			// the actors, before it clears `IsDirty`, which is what decides whether the position keeps its sub-pixel part.
+			const bool updateRenderers = !resolver.IsHeadless();
 #if defined(WITH_EDITOR)
 			// Nothing touches anything in a frame the time of the play-test stands still in, but what is moved by hand
 			// (see Editor::PlayTestDebug::TeleportPlayer()) is still shown where it is now and the camera still follows it
 			if DEATH_LIKELY(_playTestDebug == nullptr || !_playTestDebug->IsFrameFrozen()) {
-				ResolveCollisions(timeMult);
+				ResolveCollisions(timeMult, updateRenderers);
+			} else if (updateRenderers) {
+				for (auto& actor : _actors) {
+					actor->UpdateRendererPosition();
+				}
 			}
 #else
-			ResolveCollisions(timeMult);
+			ResolveCollisions(timeMult, updateRenderers);
 #endif
 
 			if (!resolver.IsHeadless()) {
@@ -1424,7 +1457,8 @@ namespace Jazz2
 				_hudUpscalePass.SetParent(_upscalePass.GetNode());
 			}
 		} else {
-			_hudUpscalePass.SetParent(nullptr);
+			// Also its antialiasing, which would go on showing the last image of the HUD
+			_hudUpscalePass.Detach();
 		}
 
 		// The view eases from the size shown before, or when it's allowed to be of another size, a resized window doesn't
@@ -2030,11 +2064,9 @@ namespace Jazz2
 					// No height puts the water 15 px into the tile the player stands in
 					target = std::floor(initiator->GetPos().Y / 32.0f) * 32.0f + 15.0f;
 				}
+				_waterLevelTarget = target;
 				if (eventParams[2] != 0) {
 					_waterLevel = target;
-					_waterLevelTarget = FLT_MAX;
-				} else {
-					_waterLevelTarget = target;
 				}
 				break;
 			}
@@ -2178,7 +2210,7 @@ namespace Jazz2
 		}
 	}
 
-	void LevelHandler::HandlePlayerPushed(Actors::Player* player)
+	void LevelHandler::HandlePlayerPushed(Actors::Player* player, float controlLossTime)
 	{
 		// Only a non-local session has a client to tell
 	}
@@ -2284,8 +2316,10 @@ namespace Jazz2
 				}
 			}
 
+			bool bossDefeated = false;
 			if (_activeBoss != nullptr && _activeBoss->GetState(Actors::ActorState::IsDestroyed)) {
 				_activeBoss->OnDeactivatedBoss();
+				bossDefeated = _activeBoss->IsDefeated();
 				_activeBoss = nullptr;
 			}
 
@@ -2294,6 +2328,17 @@ namespace Jazz2
 			// Some objects derive their phase from the elapsed time when they're spawned
 			_elapsedFrames = _checkpointFrames;
 			RestoreCheckpointSnapshot();
+
+			if (bossDefeated) {
+				// A boss defeated before the checkpoint doesn't come back, nothing else would end the level then
+				_endsAfterBoss = true;
+				for (const auto& actor : _actors) {
+					if (!actor->GetState(Actors::ActorState::IsDestroyed) && runtime_cast<Actors::Bosses::BossBase>(actor) != nullptr) {
+						_endsAfterBoss = false;
+						break;
+					}
+				}
+			}
 		} else if (IsLocalSession()) {
 			for (auto& actor : _actors) {
 				// Despawn all actors that were created after the last checkpoint
@@ -2363,7 +2408,7 @@ namespace Jazz2
 #endif
 	}
 
-	void LevelHandler::HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity)
+	void LevelHandler::HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity, bool vanishAtRest)
 	{
 		// Used only in derived classes
 	}
@@ -2434,6 +2479,10 @@ namespace Jazz2
 
 	void LevelHandler::OverrideLevelText(std::uint32_t textId, StringView value)
 	{
+		if DEATH_UNLIKELY(textId >= Formats::LevelTextsChunk::MaxTexts) {
+			return;
+		}
+
 		// The text set now is shown as it is, a translation of the one it replaces would hide it
 		for (LocalizedLevelTexts& localized : _localizedLevelTexts) {
 			if (textId < localized.Texts.size()) {
@@ -2459,6 +2508,10 @@ namespace Jazz2
 
 	void LevelHandler::OverrideScriptText(std::uint32_t textId, StringView value)
 	{
+		if DEATH_UNLIKELY(textId >= Formats::LevelTextsChunk::MaxTexts) {
+			return;
+		}
+
 		if (textId >= _scriptTexts.size()) {
 			_scriptTexts.resize(textId + 1);
 		}
@@ -2571,9 +2624,11 @@ namespace Jazz2
 			dest.Write(transientState.GetBuffer(), transientState.GetSize());
 		}
 
-		// The boss is stored with the other objects in the middle of its fight, which goes on with it
-		Actors::ActorBase* boss = _activeBoss.get();
-		if (boss != nullptr && !boss->GetState(Actors::ActorState::IsDestroyed) && boss->GetHealth() > 0) {
+		// The boss is stored with the other objects in the middle of its fight, which goes on with it, a defeated one only ends the level
+		Actors::Bosses::BossBase* boss = _activeBoss.get();
+		if (boss != nullptr && boss->IsDefeated() && !boss->CountsDownDeath()) {
+			dest.WriteValue<std::uint8_t>(2);
+		} else if (boss != nullptr && !boss->GetState(Actors::ActorState::IsDestroyed) && boss->GetHealth() > 0) {
 			dest.WriteValue<std::uint8_t>(1);
 			dest.WriteVariableInt32(boss->_originTile.X);
 			dest.WriteVariableInt32(boss->_originTile.Y);
@@ -2643,7 +2698,10 @@ namespace Jazz2
 			}
 		}
 
-		if (src.ReadValue<std::uint8_t>() != 0) {
+		std::uint8_t bossKind = src.ReadValue<std::uint8_t>();
+		if (bossKind == 2) {
+			_endsAfterBoss = true;
+		} else if (bossKind != 0) {
 			// The boss restored its fight itself, it's only the active one again (OnActivatedBoss() would start it over)
 			Vector2i bossTile;
 			bossTile.X = src.ReadVariableInt32();
@@ -2808,6 +2866,7 @@ namespace Jazz2
 		// A script keeps its state when a player dies, as in JJ2+, so it isn't in the checkpoint
 		MemoryStream dest(16 * 1024);
 		dest.WriteValueAsLE<float>(_waterLevel);
+		dest.WriteValueAsLE<float>(_waterLevelTarget);
 		dest.WriteValue<std::uint8_t>((std::uint8_t)_weatherType);
 		dest.WriteValue<std::uint8_t>(_weatherIntensity);
 		Actors::ActorStateContext context(this);
@@ -2819,7 +2878,7 @@ namespace Jazz2
 	{
 		MemoryStream src(_checkpointSnapshot.data(), (std::int64_t)_checkpointSnapshot.size());
 		_waterLevel = src.ReadValueAsLE<float>();
-		_waterLevelTarget = FLT_MAX;
+		_waterLevelTarget = src.ReadValueAsLE<float>();
 		_weatherType = (WeatherType)src.ReadValue<std::uint8_t>();
 		_weatherIntensity = src.ReadValue<std::uint8_t>();
 		Actors::ActorStateContext context(this);
@@ -2840,7 +2899,7 @@ namespace Jazz2
 	void LevelHandler::SerializeActorsToStream(Stream& dest, bool forCheckpoint, Actors::ActorStateContext& context)
 	{
 		constexpr Actors::ActorState InstantiationFlags = Actors::ActorState::IsCreatedFromEventMap |
-			Actors::ActorState::IsFromGenerator | Actors::ActorState::Illuminated;
+			Actors::ActorState::IsFromGenerator | Actors::ActorState::Illuminated | Actors::ActorState::GivesNoScore;
 
 		SmallVector<Actors::ActorBase*, 0> serializable;
 		SmallVector<Actors::ActorBase*, 0> respawnable;
@@ -3115,6 +3174,7 @@ namespace Jazz2
 		dest.WriteValueAsLE<float>(_elapsedFrames);
 		dest.WriteValueAsLE<float>(_checkpointFrames);
 		dest.WriteValueAsLE<float>(_waterLevel);
+		dest.WriteValueAsLE<float>(_waterLevelTarget);
 		dest.WriteValue<std::uint8_t>((std::uint8_t)_weatherType);
 		dest.WriteValue<std::uint8_t>(_weatherIntensity);
 		WriteSnapshotString(dest, _musicDefaultPath);
@@ -3188,6 +3248,7 @@ namespace Jazz2
 		float elapsedFrames = src.ReadValueAsLE<float>();
 		_checkpointFrames = src.ReadValueAsLE<float>();
 		float waterLevel = src.ReadValueAsLE<float>();
+		float waterLevelTarget = src.ReadValueAsLE<float>();
 		WeatherType weatherType = (WeatherType)src.ReadValue<std::uint8_t>();
 		std::uint8_t weatherIntensity = src.ReadValue<std::uint8_t>();
 		String musicDefaultPath = ReadSnapshotString(src);
@@ -3215,6 +3276,8 @@ namespace Jazz2
 		LevelDescriptor descriptor;
 		if (!LoadLevel(descriptor)) {
 			LOGE("Cannot load level \"{}\"", _levelName);
+			// The previous level can still be running and it isn't asked for its resources
+			loadingScope.Cancel();
 			return false;
 		}
 
@@ -3226,7 +3289,7 @@ namespace Jazz2
 		AttachComponents(Death::move(descriptor));
 		_musicDefaultPath = Death::move(musicDefaultPath);
 		_waterLevel = waterLevel;
-		_waterLevelTarget = FLT_MAX;
+		_waterLevelTarget = waterLevelTarget;
 		_weatherType = weatherType;
 		_weatherIntensity = weatherIntensity;
 
@@ -3415,21 +3478,40 @@ namespace Jazz2
 			// bounds, so the visible world is taken from it rather than inferred from the player. Headless is
 			// skipped because a viewport assigned there is never initialized and would have no render target.
 			SmallVector<AABBf, ControlScheme::MaxSupportedPlayers> visibleRects;
+			// What is out of these can be updated only in part, see Actors::ActorBase::OnUpdateOutOfView()
+			SmallVector<AABBf, ControlScheme::MaxSupportedPlayers> nearRects;
 			if (!ContentResolver::Get().IsHeadless()) {
 				for (auto& viewport : _assignedViewports) {
 					// `AABB` is the hitbox, which a sprite can overhang, so the rectangle is grown by a tile. That
 					// is still far inside the margin the activation box itself keeps beyond the edge of the view.
-					const Vector2f halfView = viewport->GetWorldViewSize() * 0.5f;
+					const Vector2f halfView = viewport->GetGameViewSize() * 0.5f;
 					const float slack = (float)TileSet::DefaultTileSize;
 					const Vector2f center = viewport->_cameraPos;
 					visibleRects.emplace_back(center.X - halfView.X - slack, center.Y - halfView.Y - slack,
 						center.X + halfView.X + slack, center.Y + halfView.Y + slack);
+
+					if constexpr (Actors::ActorBase::SkipsUpdatesOutOfView) {
+						// Enough for the sprite, for the lights around it and for how far the camera moves in this frame
+						const float margin = (float)TileSet::DefaultTileSize * 3;
+						nearRects.emplace_back(center.X - halfView.X - margin, center.Y - halfView.Y - margin,
+							center.X + halfView.X + margin, center.Y + halfView.Y + margin);
+					}
 				}
 			}
 
 			for (auto& actor : _actors) {
+				if constexpr (Actors::ActorBase::SkipsUpdatesOutOfView) {
+					bool isOutOfView = !nearRects.empty();
+					for (const AABBf& nearRect : nearRects) {
+						if (nearRect.Contains(actor->_pos)) {
+							isOutOfView = false;
+							break;
+						}
+					}
+					actor->_isOutOfView = isOutOfView;
+				}
+
 				if ((actor->_state & (Actors::ActorState::IsCreatedFromEventMap | Actors::ActorState::IsFromGenerator)) != Actors::ActorState::None) {
-					Vector2i originTile = actor->_originTile;
 					// Where it was spawned, the origin tile of an off-grid event lies past the bottom of the level
 					Vector2i spawnTile(actor->_spawnPos.X / TileSet::DefaultTileSize, actor->_spawnPos.Y / TileSet::DefaultTileSize);
 					bool isInside = false;
@@ -3456,6 +3538,7 @@ namespace Jazz2
 					}
 #endif
 					if (deactivates && actor->OnTileDeactivated()) {
+						Vector2i originTile = actor->_originTile;
 						if ((actor->_state & Actors::ActorState::IsFromGenerator) == Actors::ActorState::IsFromGenerator) {
 							_eventMap->ResetGenerator(originTile.X, originTile.Y);
 						}
@@ -3596,6 +3679,25 @@ namespace Jazz2
 				std::int32_t halfH = (h + 1) / 2;
 				return Recti(area.X + (index % 2) * halfW, area.Y + (index / 2) * halfH, halfW, halfH);
 			}
+		}
+	}
+
+	void LevelHandler::UpdateWaterLevel(float ticks)
+	{
+		// Measured in the original: 8 px up and down in 1024 ticks, followed only once it's more than a step away
+		constexpr float BobHeight = 8.0f;
+		constexpr float BobPeriodTicks = 1024.0f;
+		constexpr float NoLegacyWater = 32767.0f;
+
+		// The water never comes to a level without any, unless it's put there at once
+		if (_waterLevel == NoLegacyWater || _waterLevel >= (float)UINT16_MAX) {
+			return;
+		}
+
+		float phase = std::fmod(_elapsedFrames * (70.0f / 60.0f), BobPeriodTicks) * (fTwoPi / BobPeriodTicks);
+		float diff = _waterLevelTarget + sinf(phase) * BobHeight - _waterLevel;
+		if (std::abs(diff) > _waterChangeSpeed) {
+			_waterLevel += std::copysign(std::min<float>(_waterChangeSpeed * ticks, std::abs(diff)), diff);
 		}
 	}
 
@@ -3741,13 +3843,16 @@ namespace Jazz2
 		}
 	}
 
-	void LevelHandler::ResolveCollisions(float timeMult)
+	void LevelHandler::ResolveCollisions(float timeMult, bool updateRenderers)
 	{
 		ZoneScopedC(0x4876AF);
 
 		auto it = _actors.begin();
 		while (it != _actors.end()) {
 			Actors::ActorBase* actor = it->get();
+			if (updateRenderers && !actor->IsAsleep()) {
+				actor->UpdateRendererPosition();
+			}
 			if (actor->GetState(Actors::ActorState::IsDestroyed)) {
 				BeforeActorDestroyed(actor);
 				if (actor->_collisionProxyID != Collisions::NullNode) {
@@ -4105,6 +4210,21 @@ namespace Jazz2
 			}
 		}
 
+#if defined(WITH_ADMIN_PANEL)
+		// The game goes on, but the players do nothing meanwhile
+		bool isInputTaken = _root->IsInputTakenByAdministration(false);
+		bool isInputReturned = (_wasInputTaken && !isInputTaken);
+		_wasInputTaken = isInputTaken;
+		if DEATH_UNLIKELY(isInputTaken) {
+			_overrideActions = 0;
+			_overrideMovement = Vector2f::Zero;
+			ResetPressedKeys(false);
+		}
+		if DEATH_UNLIKELY(_root->IsInputTakenByAdministration(true)) {
+			joyStatesCount = 0;
+		}
+#endif
+
 		for (std::int32_t i = 0; i < ControlScheme::MaxSupportedPlayers; i++) {
 			auto& input = _playerInputs[i];
 			auto processedInput = ControlScheme::FetchProcessedInput(i,
@@ -4139,6 +4259,12 @@ namespace Jazz2
 			input.PressedActionsLast = input.PressedActions;
 			input.PressedActions = processedInput.PressedActions;
 			input.RequiredMovement = processedInput.Movement;
+#if defined(WITH_ADMIN_PANEL)
+			if DEATH_UNLIKELY(isInputReturned) {
+				// The button that closed the window is still held, it must not do anything in the game
+				input.PressedActionsLast = input.PressedActions;
+			}
+#endif
 		}
 
 		// Also apply overriden actions (by touch controls)

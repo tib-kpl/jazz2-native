@@ -68,26 +68,26 @@ namespace Jazz2::Actors::Multiplayer
 		} else if (_inWater && definition.Options.ReplacedByBubbles) {
 			_weaponCooldown = 30.0f;
 		} else if (definition.Kind == WeaponKind::Custom) {
-			const auto& fire = definition.GetCustom().Fire;
-			_weaponCooldown = std::max(fire.Cooldown - fastFire * fire.FastFireStep, 1.0f);
-			if (definition.Options.Style == WeaponStyle::Popcorn) {
-				_weaponCooldown = std::max(_weaponCooldown, fire.Cooldown * 0.5f);
+			if (definition.Options.Style == WeaponStyle::Missile && !TryUseMissilePress()) {
+				return false;
 			}
+			_weaponCooldown = GetCustomFireIntervalFrames(definition);
 		} else {
 			switch (weaponType) {
 				case WeaponType::Seeker:
 				case WeaponType::RF:
+				case WeaponType::TNT:
 					// One shot per press
-					if (!_levelHandler->PlayerActionHit(this, PlayerAction::Fire)) {
+					if (!TryUseMissilePress()) {
 						return false;
 					}
 					break;
 				case WeaponType::Toaster: _weaponCooldown = ToasterBaseIntervalTicks / LegacyFrameRateScale; break;
-				case WeaponType::TNT: _weaponCooldown = 60.0f; break;
 				case WeaponType::Thunderbolt: _weaponCooldown = 12.0f - (_inventory.WeaponUpgrades[(std::int32_t)WeaponType::Blaster] * 0.1f); break;
 				default: _weaponCooldown = GetFireIntervalFrames(fastFire); break;
 			}
 		}
+		OnWeaponFired(weaponType);
 		return IsFiredInShootingPose(weaponType);
 	}
 
@@ -115,6 +115,7 @@ namespace Jazz2::Actors::Multiplayer
 			return;
 		}
 
+		EndHold();
 		EndDamagingMove();
 		SetState(ActorState::IsInvulnerable, true);
 		SetState(ActorState::ApplyGravitation, false);
@@ -145,6 +146,12 @@ namespace Jazz2::Actors::Multiplayer
 
 	void RemotablePlayer::MoveRemotely(Vector2f pos, Vector2f speed, Vector2f externalForce)
 	{
+		// Somebody who bumps into a held player doesn't free it, only a move elsewhere does
+		constexpr float MaxBumpDistance = 32.0f;
+		if ((pos - _holdPos).Length() > MaxBumpDistance) {
+			EndHold();
+		}
+
 		Vector2f posPrev = _pos;
 		MoveInstantly(pos, MoveType::Absolute | MoveType::Force);
 		_speed = speed;

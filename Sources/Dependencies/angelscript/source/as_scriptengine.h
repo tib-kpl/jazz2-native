@@ -533,7 +533,13 @@ public:
 		// Death™
 		bool   allowMixinFunctions;
 		bool   usingKeyword;
+		bool   abortExecution;
 	} ep;
+
+	// Death™: see asSetBuildLimits()
+	asUINT buildMaxStackSize;
+	bool (*buildShouldStop)(void *param);
+	void  *buildShouldStopParam;
 
 	// Callbacks
 #ifndef AS_NO_EXCEPTIONS

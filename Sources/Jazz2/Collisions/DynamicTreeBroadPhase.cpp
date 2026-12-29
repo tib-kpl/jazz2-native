@@ -74,6 +74,12 @@ namespace Jazz2::Collisions
 
 	void DynamicTreeBroadPhase::BufferMove(std::int32_t proxyId)
 	{
+		if (_tree.WasMoved(proxyId)) {
+			// It's there already, and every pair has to be reported only once
+			return;
+		}
+		_tree.SetMoved(proxyId);
+
 		if (_moveCount == _moveCapacity) {
 			std::int32_t* oldBuffer = _moveBuffer;
 			_moveCapacity *= 2;
@@ -105,10 +111,24 @@ namespace Jazz2::Collisions
 
 		const bool moved = _tree.WasMoved(proxyId);
 		if (moved && proxyId > _queryProxyId) {
-			// Both proxies are moving. Avoid duplicate pairs.
+			// Both proxies are moving. The other one reports the pair.
 			return true;
 		}
 
+		AddPair(proxyId, _queryProxyId);
+		return true;
+	}
+
+	// This is called from DynamicTree::QueryPairs() when all pairs are gathered at once.
+	void DynamicTreeBroadPhase::OnCollisionPair(std::int32_t proxyIdA, std::int32_t proxyIdB)
+	{
+		if (_tree.WasMoved(proxyIdA) || _tree.WasMoved(proxyIdB)) {
+			AddPair(proxyIdA, proxyIdB);
+		}
+	}
+
+	void DynamicTreeBroadPhase::AddPair(std::int32_t proxyIdA, std::int32_t proxyIdB)
+	{
 		// Grow the pair buffer as needed.
 		if (_pairCount == _pairCapacity) {
 			CollisionPair* oldBuffer = _pairBuffer;
@@ -118,10 +138,8 @@ namespace Jazz2::Collisions
 			delete[] oldBuffer;
 		}
 
-		_pairBuffer[_pairCount].ProxyIdA = std::min(proxyId, _queryProxyId);
-		_pairBuffer[_pairCount].ProxyIdB = std::max(proxyId, _queryProxyId);
+		_pairBuffer[_pairCount].ProxyIdA = std::min(proxyIdA, proxyIdB);
+		_pairBuffer[_pairCount].ProxyIdB = std::max(proxyIdA, proxyIdB);
 		++_pairCount;
-
-		return true;
 	}
 }

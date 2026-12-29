@@ -108,6 +108,8 @@
 #	define _i5 "\nPSL1GHT \f[c:#707070]· \f[h:80]https://github.com/ps3dev/PSL1GHT\f[/h]\f[/c]"
 #elif defined(WITH_PSP)
 #	define _i5 "\npspsdk \f[c:#707070]· \f[h:80]https://github.com/pspdev/pspsdk\f[/h]\f[/c]"
+#elif defined(WITH_XENON)
+#	define _i5 "\nlibxenon \f[c:#707070]· \f[h:80]https://github.com/Free60Project/libxenon\f[/h]\f[/c]"
 #elif defined(WITH_DOS)
 #	define _i5 "\nDJGPP \f[c:#707070]· \f[h:80]https://www.delorie.com/djgpp/\f[/h]\f[/c]"
 #else
@@ -129,6 +131,8 @@
 #	define _i7 "\nAICA audio (software mixer)"
 #elif defined(WITH_NDSP)
 #	define _i7 "\nNDSP audio (software mixer)"
+#elif defined(WITH_XENONAUDIO)
+#	define _i7 "\nXenon audio (software mixer)"
 #elif defined(WITH_N64AUDIO)
 #	define _i7 "\nAI audio (software mixer)"
 #elif defined(WITH_PS3AUDIO)
@@ -189,7 +193,7 @@
 #endif
 
 #if defined(WITH_ANGELSCRIPT)
-#	define _i14 "\nAngelScript \f[c:#707070]· \f[h:80]https://www.angelcode.com/angelscript/\f[/h]\f[/c]"
+#	define _i14 "\nAngelScript \f[c:#707070]· \f[h:80]https://www.angelcode.com/angelscript/\f[/h]\f[/c]\nPCRE2 \f[c:#707070]· \f[h:80]https://www.pcre.org/\f[/h]\f[/c]"
 #else
 #	define _i14 ""
 #endif
@@ -212,7 +216,7 @@
 #	define _i17 ""
 #endif
 
-#define _i18 "\njsoncpp \f[c:#707070]· \f[h:80]https://github.com/open-source-parsers/jsoncpp\f[/h]\f[/c]\nParallel Hashmap \f[c:#707070]· \f[h:80]https://github.com/greg7mdp/parallel-hashmap\f[/h]\f[/c]\n\f[h:80]Parts of \f[/h]Corrade \f[c:#707070]· \f[h:80]https://github.com/mosra/corrade\f[/h]\f[/c]\nPattern-defeating quicksort \f[c:#707070]· \f[h:80]https://github.com/orlp/pdqsort\f[/h]\f[/c]"
+#define _i18 "\nParallel Hashmap \f[c:#707070]· \f[h:80]https://github.com/greg7mdp/parallel-hashmap\f[/h]\f[/c]\n\f[h:80]Parts of \f[/h]Corrade \f[c:#707070]· \f[h:80]https://github.com/mosra/corrade\f[/h]\f[/c]\nPattern-defeating quicksort \f[c:#707070]· \f[h:80]https://github.com/orlp/pdqsort\f[/h]\f[/c]"
 
 #if defined(WITH_TRACY)
 #	define _i19 "\n\n\f[h:86]Tracy integration is enabled.\f[/h]"

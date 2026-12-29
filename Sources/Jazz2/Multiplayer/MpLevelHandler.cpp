@@ -1,12 +1,18 @@
 ﻿#include "MpLevelHandler.h"
+#include "AdminClient.h"
+#include "AdminCommands.h"
 
 #if defined(WITH_MULTIPLAYER)
 
 #include "PacketTypes.h"
+#include "PlaylistPresets.h"
 #include "RaceRouteGenerator.h"
+#include "ServerOptions.h"
+#include "SpectatorCamera.h"
 #include "WebhookClient.h"
 #include "../ContentResolver.h"
 #include "../PreferencesCache.h"
+#include "../Formats/LevelTextsChunk.h"
 #include "../UI/InGameConsole.h"
 #include "../UI/Multiplayer/MpHUD.h"
 #include "../UI/Multiplayer/MpInGameCanvasLayer.h"
@@ -22,6 +28,7 @@
 #endif
 
 #include "../../nCine/Application.h"
+#include "../../nCine/Base/FrameStatistics.h"
 #include "../../nCine/Base/Random.h"
 #include "../../nCine/Primitives/Half.h"
 
@@ -37,6 +44,7 @@
 #include "../Actors/Collectibles/CollectibleBase.h"
 #include "../Actors/Enemies/Bosses/BossBase.h"
 #include "../Actors/Environment/AirboardGenerator.h"
+#include "../Actors/Environment/Cheshire.h"
 #include "../Actors/Environment/SteamNote.h"
 #include "../Actors/Environment/SwingingVine.h"
 #include "../Actors/Solid/Bridge.h"
@@ -87,6 +95,9 @@ namespace Jazz2::Multiplayer
 		packet.WriteValueAsLE<std::uint16_t>(c.Lives);
 		packet.WriteValue<std::uint8_t>(c.FoodEaten);
 		packet.WriteValue<std::uint8_t>(c.FireTicks);
+		packet.WriteValue<std::uint8_t>((std::uint8_t)c.Shield);
+		packet.WriteValue<std::uint8_t>(c.Bird);
+		packet.WriteValueAsLE<float>(c.ShieldTime);
 		packet.WriteVariableInt32(c.Score);
 		for (std::int32_t i = 0; i < 4; i++) {
 			packet.WriteVariableInt32(c.Gems[i]);
@@ -99,14 +110,27 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
+	// Reads a string of a length the other side sent, a packet that ends earlier gives a shorter one
+	static String ReadString(MemoryStream& packet, std::uint32_t length)
+	{
+		String result{NoInit, (std::size_t)std::min<std::int64_t>(length, packet.GetSize() - packet.GetPosition())};
+		packet.Read(result.data(), (std::int64_t)result.size());
+		return result;
+	}
+
 	static PlayerCarryOver ReadCarryOver(MemoryStream& packet, PlayerType type)
 	{
 		PlayerCarryOver c;
 		c.Type = type;
-		c.CurrentWeapon = (WeaponType)packet.ReadValue<std::uint8_t>();
+		std::uint8_t currentWeapon = packet.ReadValue<std::uint8_t>();
+		c.CurrentWeapon = (currentWeapon < (std::uint8_t)WeaponType::Count ? (WeaponType)currentWeapon : WeaponType::Blaster);
 		c.Lives = packet.ReadValueAsLE<std::uint16_t>();
 		c.FoodEaten = packet.ReadValue<std::uint8_t>();
 		c.FireTicks = packet.ReadValue<std::uint8_t>();
+		std::uint8_t shield = packet.ReadValue<std::uint8_t>();
+		c.Shield = (shield < (std::uint8_t)ShieldType::Count ? (ShieldType)shield : ShieldType::None);
+		c.Bird = packet.ReadValue<std::uint8_t>();
+		c.ShieldTime = packet.ReadValueAsLE<float>();
 		c.Score = packet.ReadVariableInt32();
 		for (std::int32_t i = 0; i < 4; i++) {
 			c.Gems[i] = packet.ReadVariableInt32();
@@ -212,19 +236,22 @@ namespace Jazz2::Multiplayer
 	MpLevelHandler::MpLevelHandler(IRootController* root, NetworkManager* networkManager, MpLevelHandler::LevelState levelState)
 		: LevelHandler(root), _networkManager(networkManager), _updateTimeLeft(1.0f), _gameTimeLeft(0.0f),
 			_levelState(LevelState::InitialUpdatePending), _relevanceScale(1.0f, 1.0f), _forceResyncPending(true), _enableSpawning(true), _enqueuedPlaylistChange(false), _lastSpawnedActorId(-1), _spectateFollowActorId(SpectateFreeCamera), _spectateFocusActorId(SpectateFreeCamera), _waitingForPlayerCount(0),
-			_lastUpdated(0), _lastObjectDrawsUpdate(0), _lastSentPressedActions(0), _suppressRemoting(false), _ignorePackets(false), _changingCharacterInLobby(false),
+			_lastUpdated(0), _isHandlingDelayedPacket(false), _delaysPackets(false), _lastSpectatedUpdate(0), _lastObjectDrawsUpdate(0), _lastSentPressedActions(0), _serverTriggersTick(-1), _serverTriggersInTick(0), _suppressRemoting(false), _ignorePackets(std::make_shared<std::atomic<bool>>(false)), _changingCharacterInLobby(false),
 			_controllableExternal(true), _autoWeightTreasure(false), _activePoll(VoteType::None), _activePollTimeLeft(0.0f), _recalcPositionInRoundTime(0.0f),
 			_overtimeTimeLeft(0.0f), _overtimeStarted(false), _raceFinishedCount(0), _roundStartedFrames(0.0f),
 			_limitCameraLeft(0), _limitCameraWidth(0), _totalTreasureCount(0), _raceCheckpointsOrdered(false), _trackCheckpointsBuilt(false), _ctfCaptures{}, _teamKills{}, _lastGameModeObjectId(0), _overtimeScoreCap(0), _localClientID(0), _teamTriggerId(-1), _serverTriggerId(-1), _teamTriggerOnForBlue(false), _specialTriggersResolved(false), _killingPlayer(false), _silentKill(false), _modeOvertime(false), _scoreboardSyncTime(0.0f),
 			_activeBossHealth(-1), _activeBossMaxHealth(0)
 #if defined(DEATH_DEBUG)
-			, _debugAverageUpdatePacketSize(0)
+			, _debugUpdateBytesPerSec(0.0f)
 #endif
 #if defined(DEATH_DEBUG) && defined(WITH_IMGUI)
 			, _plotIndex(0), _actorsMaxCount(0.0f), _actorsCount{}, _remoteActorsCount{}, _remotingActorsCount{},
 			_mirroredActorsCount{}, _updatePacketMaxSize(0.0f), _updatePacketSize{}, _compressedUpdatePacketSize{}
 #endif
 	{
+#if defined(WITH_ADMIN_PANEL)
+		_spectateWantedActorId = SpectateFreeCamera;
+#endif
 		NetworkState state = networkManager->GetState();
 		_isServer = (state == NetworkState::Listening || state == NetworkState::Local);
 		// The session type never changes for the lifetime of the handler, so it's cached here - it gates all of the
@@ -247,7 +274,7 @@ namespace Jazz2::Multiplayer
 			// who finished stayed a spectator for good, and when that was everybody, the pre-game ended with no players
 			// and waited for them forever. A spectate mode the player chose is kept. It's cleared before the base spawns
 			// the local players below; the remote ones join later.
-			for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 				if ((peerDesc->IsSpectating & SpectateMode::Mask) == SpectateMode::Forced) {
 					peerDesc->IsSpectating = SpectateMode::None;
 				}
@@ -272,6 +299,10 @@ namespace Jazz2::Multiplayer
 				InitializeRequiredAssets();
 			}
 
+			if (auto* administration = _networkManager->GetAdministration()) {
+				administration->SetHost(this, weak_from_this());
+			}
+
 			// Reserve first 255 indices for players
 			auto& serverConfig = _networkManager->GetServerConfiguration();
 			_lastSpawnedActorId = UINT8_MAX;
@@ -293,11 +324,11 @@ namespace Jazz2::Multiplayer
 			if (!IsLocalSession()) {
 				// Local splitscreen players are spawned directly in SpawnPlayers() and have no asset-validation
 				// handshake, so this remote-peer reset must not run (it would clear their just-set level state)
-				for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+				for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 					peerDesc->LevelState = PeerLevelState::ValidatingAssets;
 					peerDesc->LastUpdated = 0;
 					// The suspicion is kept across levels (it decays on its own), only the movement history is from the old level
-					peerDesc->AntiCheat.ResetMovement();
+					peerDesc->AntiCheat.OnLevelChanged();
 					if (peerDesc->RemotePeer) {
 						peerDesc->Player = nullptr;
 					}
@@ -319,6 +350,10 @@ namespace Jazz2::Multiplayer
 			_inGameCanvasLayer = std::make_unique<UI::Multiplayer::MpInGameCanvasLayer>(this);
 			_inGameCanvasLayer->SetParent(_rootNode.get());
 			_inGameLobby = std::make_unique<UI::Multiplayer::MpInGameLobby>(this);
+			_spectatorCamera = std::make_unique<SpectatorCamera>(*this);
+			if (!_isServer) {
+				ShowConnectionNotices();
+			}
 		}
 
 		return true;
@@ -345,6 +380,7 @@ namespace Jazz2::Multiplayer
 			_inGameCanvasLayer = std::make_unique<UI::Multiplayer::MpInGameCanvasLayer>(this);
 			_inGameCanvasLayer->SetParent(_rootNode.get());
 			_inGameLobby = std::make_unique<UI::Multiplayer::MpInGameLobby>(this);
+			_spectatorCamera = std::make_unique<SpectatorCamera>(*this);
 		}
 
 		return true;
@@ -420,12 +456,6 @@ namespace Jazz2::Multiplayer
 		return true;
 	}
 
-	float MpLevelHandler::GetHurtInvulnerableTime() const
-	{
-		const auto& serverConfig = _networkManager->GetServerConfiguration();
-		return (serverConfig.GameMode == MpGameMode::Cooperation ? 180.0f : 80.0f);
-	}
-
 	float MpLevelHandler::GetShieldDurationScale() const
 	{
 		// As in the original, shields last half as long outside cooperation
@@ -479,6 +509,14 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::OnBeginFrame()
 	{
+		if (!_isServer) {
+			auto peerDesc = _networkManager->GetPeerDescriptor(LocalPeer);
+			_delaysPackets = (peerDesc != nullptr && (peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
+			HandleDelayedPackets();
+			HandleDelayedActors();
+			ApplyServerTriggers();
+		}
+
 		// Once per frame, every relevance test of the frame grows its box by it
 		Vector2i worldViewBound = GetWorldViewBound();
 		_relevanceScale = Vector2f((float)worldViewBound.X / (float)DefaultWidth, (float)worldViewBound.Y / (float)DefaultHeight);
@@ -486,6 +524,11 @@ namespace Jazz2::Multiplayer
 		LevelHandler::OnBeginFrame();
 
 		if (_isServer) {
+			ShowDueAnnouncements();
+			if (auto* administration = _networkManager->GetAdministration()) {
+				administration->Update();
+			}
+
 			// Send pending SFX (a local session never queues any - PlaySfx() doesn't build packets there)
 			for (const auto& sfx : _pendingSfx) {
 				std::uint32_t actorId;
@@ -523,6 +566,21 @@ namespace Jazz2::Multiplayer
 			// which freezes both at the Menu press edge, so that comparison stays true and would send every frame
 			auto& input = _playerInputs[0];
 			std::uint64_t pressedActions = (_console->IsVisible() ? 0 : input.PressedActions);
+#if defined(WITH_ANGELSCRIPT)
+			if (_scripts != nullptr) {
+				std::uint32_t pressedKeys = (std::uint32_t)input.PressedActions;
+				if (_scriptKeyChanges.empty() || _scriptKeyChanges.back().second != pressedKeys) {
+					std::int32_t tick = _scripts->GetNextTick();
+					if (!_scriptKeyChanges.empty() && _scriptKeyChanges.back().first == tick) {
+						// The script didn't see the previous one
+						_scriptKeyChanges.pop_back();
+					} else if (_scriptKeyChanges.size() >= ScriptInputsCount) {
+						_scriptKeyChanges.erase(_scriptKeyChanges.begin());
+					}
+					_scriptKeyChanges.push_back({ tick, pressedKeys });
+				}
+			}
+#endif
 			if (pressedActions != _lastSentPressedActions) {
 				_lastSentPressedActions = pressedActions;
 
@@ -541,25 +599,51 @@ namespace Jazz2::Multiplayer
 			CommitViewports();
 		}
 
+		// The followed player could have moved after the spectator did, the view would be a frame behind it
+		for (auto& viewport : _assignedViewports) {
+			auto* player = runtime_cast<MpPlayer>(viewport->GetTargetActor());
+			Vector2f followedPos;
+			if (_spectateFollowActorId != SpectateFreeCamera && player != nullptr && player->GetPlayerType() == PlayerType::Spectate &&
+				IsLocalPlayer(player) && TryGetSpectatablePlayerPos(_spectateFollowActorId, followedPos)) {
+				player->MoveSpectator(followedPos);
+			}
+		}
+
+		if (_spectatorCamera != nullptr) {
+#if defined(WITH_ADMIN_PANEL)
+			UpdateWantedSpectate();
+#endif
+			_spectatorCamera->Update(GetLevelTimeMult());
+		}
+
 		LevelHandler::OnEndFrame();
 
-		if (_isServer && !_pendingScriptPlayerChanges.empty()) {
-			FlushScriptPlayerChanges();
+		if (_isServer) {
+			if (!_pendingScriptPlayerChanges.empty()) {
+				FlushScriptPlayerChanges();
+			}
+			// Before the events in the level can change
+			GetScriptPlayerMoves();
+#if defined(WITH_ANGELSCRIPT)
+			if (_scripts != nullptr) {
+				FrameStatistics::ScopedTimer timer("Anti-cheat");
+				_scripts->UpdatePlayerSandboxes(GetAntiCheatTimeMs());
+			}
+#endif
 		}
 
 		// The clock of the round, the countdowns and the polls go by the time of the level, which a play-test of the level
 		// editor may slow down or stop
 		float timeMult = GetLevelTimeMult();
-		std::uint32_t frameCount = theApplication().GetFrameCount();
 		auto& serverConfig = _networkManager->GetServerConfiguration();
 
 		if (_isServer) {
-			// Applied after the loop, the peer map stays locked while iterating and SetPlayerSpectateMode() looks up peers
+			// Applied after the loop, which goes through the players SetPlayerSpectateMode() replaces
 			SmallVector<Peer, 0> idleSpectatePeers;
 			bool canIdleSpectate = (serverConfig.IdleSpectateTimeSecs > 0 && _levelState != LevelState::Ending && _levelState != LevelState::Ended);
 
-			// Update last pressed keys only if it wasn't done this frame yet (because of PlayerKeyPress packet)
-			for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+			// The PlayerKeyPress packets are applied before the update, so a press is seen as hit by just one update
+			for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 				if (peerDesc->RemotePeer && !peerDesc->IsAuthenticated) {
 					// Anything that connects and never authenticates (a stuck client, a port scanner) would otherwise
 					// hold a slot for as long as it keeps the connection open
@@ -572,10 +656,21 @@ namespace Jazz2::Multiplayer
 					continue;
 				}
 
+				UpdatePeerCooldowns(*peerDesc, timeMult);
+
 				if (auto* remotePlayerOnServer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player)) {
-					if (remotePlayerOnServer->UpdatedFrame != frameCount) {
-						remotePlayerOnServer->UpdatedFrame = frameCount;
-						remotePlayerOnServer->PressedKeysLast = remotePlayerOnServer->PressedKeys;
+					remotePlayerOnServer->PressedKeysLast = remotePlayerOnServer->PressedKeys;
+
+					if (peerDesc->LastUpdated == UINT64_MAX && remotePlayerOnServer->_health > 0) {
+						std::uint64_t nowMs = GetAntiCheatTimeMs();
+						if (nowMs - peerDesc->AntiCheat.SuspendedMs >= AntiCheatSuspendTimeoutMs) {
+							// A respawned player can't be hurt until its client acknowledges it, which a modified one could
+							// never do. It's moved once more, in case the client only couldn't do it before.
+							LOGD("[MP] Player {} \"{}\" didn't acknowledge a warp or respawn in time", remotePlayerOnServer->_playerIndex, peerDesc->PlayerName);
+							remotePlayerOnServer->_canTakeDamage = true;
+							SuspendPlayerUpdates(*peerDesc, remotePlayerOnServer->_pos, true);
+							SendPlayerMoveInstantly(peer, remotePlayerOnServer, remotePlayerOnServer->_pos, remotePlayerOnServer->_speed);
+						}
 					}
 
 					if (remotePlayerOnServer->PressedKeys == 0) {
@@ -590,6 +685,20 @@ namespace Jazz2::Multiplayer
 						}
 					} else {
 						peerDesc->IdleElapsedFrames = 0.0f;
+					}
+				} else if (peerDesc->RemotePeer) {
+					// It takes a place of somebody else also without a player
+					constexpr std::int32_t MaxLoadingSecs = 10 * 60;
+					bool isLoading = (peerDesc->LevelState < PeerLevelState::LevelLoaded);
+					if (!isLoading) {
+						peerDesc->IdleElapsedFrames += timeMult;
+					}
+					peerDesc->LoadingElapsedFrames = (isLoading && _networkManager->GetUndeliveredBytes(peer) == 0 ? peerDesc->LoadingElapsedFrames + timeMult : 0.0f);
+					if ((serverConfig.IdleKickTimeSecs > 0 && peerDesc->IdleElapsedFrames * FrameTimer::SecondsPerFrame >= serverConfig.IdleKickTimeSecs) ||
+						peerDesc->LoadingElapsedFrames * FrameTimer::SecondsPerFrame >= MaxLoadingSecs) {
+						peerDesc->IdleElapsedFrames = 0.0f;
+						peerDesc->LoadingElapsedFrames = 0.0f;
+						_networkManager->Kick(peer, Reason::Idle);
 					}
 				}
 			}
@@ -606,7 +715,7 @@ namespace Jazz2::Multiplayer
 				Vector2f focusPos;
 				if (!TryGetSpectatablePlayerPos(_spectateFocusActorId, focusPos)) {
 					String focusName;
-					for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+					for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 						if (peerDesc->Player != nullptr && (std::uint32_t)peerDesc->Player->_playerIndex == _spectateFocusActorId) {
 							focusName = peerDesc->PlayerName;
 							break;
@@ -646,6 +755,11 @@ namespace Jazz2::Multiplayer
 			if (_scoreboardSyncTime <= 0.0f) {
 				_scoreboardSyncTime = FrameTimer::FramesPerSecond;
 				BuildScoreboard();
+				if (IsCompetitiveRoundRunning() && !serverConfig.AllowJoinDuringRound && !_players.empty() && GetNonSpectatePlayerCount() == 0) {
+					// Everybody still here has to wait for the next round, which nobody is left to finish this one for
+					LOGI("Nobody plays the round anymore, ending it");
+					EndGame(static_cast<MpPlayer*>(nullptr));
+				}
 				if (IsTeamGameMode(serverConfig.GameMode)) {
 					SyncTeamScores();
 				}
@@ -716,10 +830,14 @@ namespace Jazz2::Multiplayer
 						if (!_isLocalSession) {
 							MemoryStream packet;
 							InitializeValidateAssetsPacket(packet);
-							_networkManager->SendTo([this](const Peer& peer) {
-								auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-								return (peerDesc && peerDesc->IsAuthenticated);
-							}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ValidateAssets, packet);
+							for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
+								if (!peerDesc->RemotePeer || !peerDesc->IsAuthenticated) {
+									continue;
+								}
+								// Peers that authenticated while the level was loading, nobody could handle it then
+								BeginPeerJoin(peer, *peerDesc);
+								_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ValidateAssets, packet);
+							}
 						}
 
 						if (serverConfig.GameMode == MpGameMode::Cooperation) {
@@ -742,7 +860,7 @@ namespace Jazz2::Multiplayer
 							ShowAlertToAllPlayers(ServerMessage(ServerMessageType::GameWillBeginShortly));
 						}
 
-						if (auto* webhook = _networkManager->GetWebhook()) {
+						if (auto webhook = _networkManager->GetWebhook()) {
 							// The win condition of the round. An auto-weighted treasure target isn't resolved until the
 							// round starts, so it's left out entirely instead of being reported as zero.
 							StringView targetLabel; std::uint32_t targetValue = 0;
@@ -877,7 +995,7 @@ namespace Jazz2::Multiplayer
 
 						CalculatePositionInRound(true);
 
-						if (auto* webhook = _networkManager->GetWebhook()) {
+						if (auto webhook = _networkManager->GetWebhook()) {
 							webhook->OnRoundStarted(GetLevelDisplayName(), serverConfig.GameMode);
 						}
 
@@ -930,7 +1048,7 @@ namespace Jazz2::Multiplayer
 						Peer championPeerRef;
 						std::uint32_t championPoints = 0;
 						if (serverConfig.TotalPlayerPoints > 0) {
-							for (auto& [championPeer, peerDesc] : *_networkManager->GetPeers()) {
+							for (auto& [championPeer, peerDesc] : _networkManager->GetPeers()) {
 								if (peerDesc->Points > championPoints) {
 									championPoints = peerDesc->Points;
 									championName = peerDesc->PlayerName;
@@ -947,16 +1065,12 @@ namespace Jazz2::Multiplayer
 							ShowAlertToAllPlayers(ServerMessage(ServerMessageType::ChampionshipWon, championName));
 							LOGW("Champion is \"{}\" [{}] ({} points)", championName, championPeerRef, championPoints);
 
-							if (auto* webhook = _networkManager->GetWebhook()) {
-								// Holding shared_ptr copies keeps the referenced player names alive once the peer
-								// lock is released, so the standings stay valid even if someone disconnects
+							if (auto webhook = _networkManager->GetWebhook()) {
+								// Holding shared_ptr copies keeps the referenced player names alive even if someone disconnects
 								SmallVector<std::shared_ptr<PeerDescriptor>, 16> ranked;
-								{
-									auto peers = _networkManager->GetPeers();
-									for (auto& [rankedPeer, peerDesc] : *peers) {
-										if (peerDesc->Player != nullptr || peerDesc->Points > 0) {
-											ranked.push_back(peerDesc);
-										}
+								for (auto& [rankedPeer, peerDesc] : _networkManager->GetPeers()) {
+									if (peerDesc->Player != nullptr || peerDesc->Points > 0) {
+										ranked.push_back(peerDesc);
 									}
 								}
 
@@ -976,28 +1090,12 @@ namespace Jazz2::Multiplayer
 							if (serverConfig.Playlist.size() > 1) {
 								RestartPlaylist();
 							} else {
-								LevelInitialization levelInit;
-								PrepareNextLevelInitialization(levelInit);
-								levelInit.LevelName = _levelName;
-								levelInit.LastExitType = ExitType::Normal;
-								HandleLevelChange(Death::move(levelInit));
+								RestartRound({});
 							}
-						} else if (serverConfig.Playlist.size() > 1) {
-							serverConfig.PlaylistIndex++;
-							if (serverConfig.PlaylistIndex >= serverConfig.Playlist.size()) {
-								serverConfig.PlaylistIndex = 0;
-								if (serverConfig.RandomizePlaylist) {
-									Random().Shuffle<PlaylistEntry>(serverConfig.Playlist);
-								}
-							}
+						} else if (serverConfig.Playlist.size() > 1 && SelectNextInPlaylist()) {
 							ApplyFromPlaylist();
 						} else {
-							// TODO: Reload the level
-							LevelInitialization levelInit;
-							PrepareNextLevelInitialization(levelInit);
-							levelInit.LevelName = _levelName;
-							levelInit.LastExitType = ExitType::Normal;
-							HandleLevelChange(Death::move(levelInit));
+							RestartRound({});
 						}
 					}
 					break;
@@ -1031,12 +1129,13 @@ namespace Jazz2::Multiplayer
 
 			if (_isServer) {
 				if (_networkManager->HasInboundConnections()) {
+					FrameStatistics::ScopedTimer timer("Net updates");
 					SendActorUpdates(timeMult);
 					SynchronizePeers(timeMult);
 				} else {
 					_peerReplication.clear();
 #if defined(DEATH_DEBUG)
-					_debugAverageUpdatePacketSize = 0;
+					_debugUpdateBytesPerSec = 0.0f;
 #endif
 				}
 			} else {
@@ -1069,7 +1168,7 @@ namespace Jazz2::Multiplayer
 						flags |= RemotePlayerOnServer::PlayerFlags::InConsole;
 					}
 
-					MemoryStream packet(20);
+					MemoryStream packet(64);
 					packet.WriteVariableUint32(_lastSpawnedActorId);
 					packet.WriteVariableUint64(now);
 					packet.WriteValueAsLE<std::int32_t>((std::int32_t)(player->_pos.X * 512.0f));
@@ -1077,6 +1176,7 @@ namespace Jazz2::Multiplayer
 					packet.WriteValueAsLE<std::int16_t>((std::int16_t)(player->_speed.X * 512.0f));
 					packet.WriteValueAsLE<std::int16_t>((std::int16_t)(player->_speed.Y * 512.0f));
 					packet.WriteVariableUint32((std::uint32_t)flags);
+					WriteScriptInputs(packet);
 
 #if defined(DEATH_DEBUG) && defined(WITH_IMGUI)
 					_updatePacketSize[_plotIndex] = packet.GetSize();
@@ -1162,8 +1262,8 @@ namespace Jazz2::Multiplayer
 		}
 #endif
 
-		if (_isServer && _players.empty()) {
-			// If no players are connected, slow the server down to save resources
+		if (_isServer && _players.empty() && !_networkManager->HasInboundConnections()) {
+			// If no players are connected, slow the server down to save resources (the packets of a joining one are handled here)
 			Thread::Sleep(500);
 		}
 	}
@@ -1190,7 +1290,7 @@ namespace Jazz2::Multiplayer
 		if (_isServer) {
 			if (line.hasPrefix('/')) {
 				_console->WriteLine(UI::MessageLevel::Echo, line);
-				return ProcessCommand({}, line, true);
+				return ProcessCommand({}, line, AdminRights::All);
 			}
 
 			auto peerDesc = _networkManager->GetPeerDescriptor(LocalPeer);
@@ -1210,11 +1310,15 @@ namespace Jazz2::Multiplayer
 					return (peerDesc && peerDesc->LevelState != PeerLevelState::Unknown);
 				}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ChatMessage, packet);
 
-				if (auto* webhook = _networkManager->GetWebhook()) {
+				if (auto webhook = _networkManager->GetWebhook()) {
 					webhook->OnChatMessage(peerDesc->PlayerName, line, true);
 				}
 			}
 		} else {
+			if ((line == "/admin"_s || line.hasPrefix("/admin "_s)) && ProcessLocalAdminCommand(line.exceptPrefix(6).trimmed())) {
+				return true;
+			}
+
 			// Chat message
 			MemoryStream packet(9 + line.size());
 			packet.WriteVariableUint32(_lastSpawnedActorId);
@@ -1237,6 +1341,39 @@ namespace Jazz2::Multiplayer
 		}
 	}
 #endif
+
+	void MpLevelHandler::OnMouseDown(const MouseEvent& event)
+	{
+		if (_spectatorCamera != nullptr && !_console->IsVisible() && (_inGameLobby == nullptr || !_inGameLobby->IsVisible())) {
+			_spectatorCamera->OnMouseDown(event);
+		}
+	}
+
+	void MpLevelHandler::OnMouseUp(const MouseEvent& event)
+	{
+		if (_spectatorCamera != nullptr) {
+			_spectatorCamera->OnMouseUp(event);
+		}
+	}
+
+	void MpLevelHandler::OnMouseMove(const MouseState& state)
+	{
+		if (_spectatorCamera != nullptr) {
+			_spectatorCamera->OnMouseMove(state);
+		}
+	}
+
+	void MpLevelHandler::OnMouseWheel(const ScrollEvent& event)
+	{
+		if (_spectatorCamera != nullptr && !_console->IsVisible() && (_inGameLobby == nullptr || !_inGameLobby->IsVisible())) {
+			_spectatorCamera->OnMouseWheel(event);
+		}
+	}
+
+	IStateHandler::CursorPolicy MpLevelHandler::GetCursorPolicy() const
+	{
+		return (_spectatorCamera != nullptr && _spectatorCamera->IsCursorNeeded() ? CursorPolicy::Visible : CursorPolicy::Default);
+	}
 
 	void MpLevelHandler::AddActor(std::shared_ptr<Actors::ActorBase> actor)
 	{
@@ -1308,9 +1445,11 @@ namespace Jazz2::Multiplayer
 
 			SmallVector<ReplicationPeer, 8> peers;
 			CollectReplicationPeers(peers);
+			SmallVector<Vector2f, 16> playerPositions;
+			CollectPlayerPositions(playerPositions);
 			for (const auto& rp : peers) {
 				// Created on the peer once it gets close, see SendActorUpdates()
-				if (!IsActorRelevantToPeer(rp, actorPtr->_pos, false)) {
+				if (!IsActorRelevantToPeer(rp, actorPtr->_pos, false, playerPositions)) {
 					auto& state = _peerReplication[rp.RemotePeer].Actors[actorId];
 					state = {};
 					state.IsKnown = false;
@@ -1496,14 +1635,7 @@ namespace Jazz2::Multiplayer
 
 		LOGD("Changing level to \"{}\" (0x{:.2x})", nextLevel, exitType);
 
-		if ((nextLevel == ":end"_s || nextLevel == ":credits"_s) && !serverConfig.Playlist.empty()) {
-			serverConfig.PlaylistIndex++;
-			if (serverConfig.PlaylistIndex >= serverConfig.Playlist.size()) {
-				serverConfig.PlaylistIndex = 0;
-				if (serverConfig.RandomizePlaylist) {
-					Random().Shuffle<PlaylistEntry>(serverConfig.Playlist);
-				}
-			}
+		if ((nextLevel == ":end"_s || nextLevel == ":credits"_s) && !serverConfig.Playlist.empty() && SelectNextInPlaylist()) {
 			// Don't switch immediately - play the warp-out transition first (like a normal level change) and
 			// apply the playlist entry once it finishes (see HandleLevelChange)
 			_enqueuedPlaylistChange = true;
@@ -1526,54 +1658,32 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::SendPacket(const Actors::ActorBase* self, ArrayView<const std::uint8_t> data)
 	{
-		if DEATH_UNLIKELY(_isLocalSession) {
-			// No peers to relay the RPC to - and no actor is registered for remoting, so the lookup below would
-			// only log a spurious warning
+		// Without peers there's nobody to send it to, and a server doesn't take commands for actors from clients
+		if DEATH_UNLIKELY(_isLocalSession || !_isServer) {
 			return;
 		}
 
-		if DEATH_LIKELY(_isServer) {
-			std::uint32_t targetActorId = 0;
-			{
-				std::unique_lock lock(_lock);
-				auto it = _remotingActors.find(const_cast<Actors::ActorBase*>(self));
-				if (it != _remotingActors.end()) {
-					targetActorId = it->second.ActorID;
-				}
-			}
-			if (targetActorId != 0) {
-				MemoryStream packet(4 + data.size());
-				packet.WriteVariableUint32(targetActorId);
-				packet.Write(data.data(), data.size());
-
-				_networkManager->SendTo([this](const Peer& peer) {
-					auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-					return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelLoaded);
-				}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::Rpc, packet);
-			} else {
-				LOGW("Remote actor not found");
-			}
-		} else {
-			std::uint32_t targetActorId = 0;
-			{
-				std::unique_lock lock(_lock);
-				for (const auto& [actorId, actor] : _remoteActors) {
-					if (actor.get() == self) {
-						targetActorId = actorId;
-						break;
-					}
-				}
-			}
-			if (targetActorId != 0) {
-				MemoryStream packet(4 + data.size());
-				packet.WriteVariableUint32(targetActorId);
-				packet.Write(data.data(), data.size());
-
-				_networkManager->SendTo(AllPeers, NetworkChannel::Main, (std::uint8_t)ClientPacketType::Rpc, packet);
-			} else {
-				LOGW("Remote actor not found");
+		std::uint32_t targetActorId = 0;
+		{
+			std::unique_lock lock(_lock);
+			auto it = _remotingActors.find(const_cast<Actors::ActorBase*>(self));
+			if (it != _remotingActors.end()) {
+				targetActorId = it->second.ActorID;
 			}
 		}
+		if DEATH_UNLIKELY(targetActorId == 0) {
+			LOGW("Remote actor not found");
+			return;
+		}
+
+		MemoryStream packet(4 + data.size());
+		packet.WriteVariableUint32(targetActorId);
+		packet.Write(data.data(), data.size());
+
+		_networkManager->SendTo([this](const Peer& peer) {
+			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+			return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelLoaded);
+		}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::Rpc, packet);
 	}
 
 	void MpLevelHandler::HandleBossActivated(Actors::Bosses::BossBase* boss, Actors::ActorBase* initiator)
@@ -1624,6 +1734,11 @@ namespace Jazz2::Multiplayer
 			}
 		}
 
+		if (_isServer && _networkManager->ApplyNextRoundOptions()) {
+			// The configuration was changed during the round
+			levelInit.IsReforged = _networkManager->GetServerConfiguration().ReforgedGameplay;
+		}
+
 		levelInit.IsLocalSession = false;
 		LevelHandler::HandleLevelChange(Death::move(levelInit));
 	}
@@ -1655,14 +1770,8 @@ namespace Jazz2::Multiplayer
 		//return LevelHandler::HandlePlayerDied(player, collider);
 
 		if (_isServer) {
-			auto& serverConfig = _networkManager->GetServerConfiguration();
 			auto* mpPlayer = static_cast<PlayerOnServer*>(player);
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
-
-			// If the dying player was carrying an enemy flag, drop it where they fell
-			if (UsesCtfFlags(serverConfig.GameMode)) {
-				DropCtfFlag(player);
-			}
 
 			// The game mode decides where the player respawns (its own checkpoint vs. a fresh spawn point, or a jail), the
 			// spawn invulnerability, and while the round is running also whether the player may respawn at all
@@ -1678,7 +1787,7 @@ namespace Jazz2::Multiplayer
 
 			if (canRespawn && (_activeBoss != nullptr || inScriptBossFight)) {
 				bool anyoneAlive = false;
-				for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+				for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 					if (peerDesc->Player && peerDesc->Player->_health > 0) {
 						anyoneAlive = true;
 						break;
@@ -1706,12 +1815,12 @@ namespace Jazz2::Multiplayer
 
 				if (shouldRollback) {
 					LOGI("Rolling back to checkpoint");
-					for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+					for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 						if (peerDesc->Player && peerDesc->Player != player) {
 							peerDesc->Player->Respawn(mpPlayer->_checkpointPos);
 
 							if (peerDesc->RemotePeer) {
-								peerDesc->LastUpdated = UINT64_MAX;
+								SuspendPlayerUpdates(*peerDesc, mpPlayer->_checkpointPos);
 								static_cast<PlayerOnServer*>(peerDesc->Player)->_canTakeDamage = false;
 
 								MemoryStream packet2(12);
@@ -1748,7 +1857,7 @@ namespace Jazz2::Multiplayer
 
 			if (_levelState != LevelState::Running) {
 				if (peerDesc->RemotePeer) {
-					peerDesc->LastUpdated = UINT64_MAX;
+					SuspendPlayerUpdates(*peerDesc, mpPlayer->_pos);
 					mpPlayer->_canTakeDamage = false;
 
 					MemoryStream packet2(12);
@@ -1769,7 +1878,7 @@ namespace Jazz2::Multiplayer
 			}
 
 			if (canRespawn && peerDesc->RemotePeer) {
-				peerDesc->LastUpdated = UINT64_MAX;
+				SuspendPlayerUpdates(*peerDesc, mpPlayer->_pos);
 				mpPlayer->_canTakeDamage = false;
 
 				MemoryStream packet2(12);
@@ -1827,7 +1936,7 @@ namespace Jazz2::Multiplayer
 
 					LOGI("Player {} \"{}\" finished lap ({})", mpPlayer->_playerIndex, peerDesc->PlayerName, peerDesc->Laps);
 
-					if (auto* webhook = _networkManager->GetWebhook()) {
+					if (auto webhook = _networkManager->GetWebhook()) {
 						auto& serverConfig = _networkManager->GetServerConfiguration();
 						webhook->OnPlayerLapFinished(peerDesc->PlayerName, lapSecs, peerDesc->Laps, serverConfig.TotalLaps);
 					}
@@ -1843,7 +1952,7 @@ namespace Jazz2::Multiplayer
 				// updates (and thus the anti-cheat teleport check) until it acknowledges this warp. This is the same
 				// grace (LastUpdated parked at UINT64_MAX) the respawn paths use; without it every warp/round-start/
 				// boss-gather flags a false teleport because the flag that used to guard it was consumed a frame later.
-				peerDesc->LastUpdated = UINT64_MAX;
+				SuspendPlayerUpdates(*peerDesc, mpPlayer->_pos);
 
 				if ((flags & WarpFlags::IncrementLaps) == WarpFlags::IncrementLaps && _levelState == LevelState::Running) {
 					auto& serverConfig = _networkManager->GetServerConfiguration();
@@ -1886,11 +1995,11 @@ namespace Jazz2::Multiplayer
 		_networkManager->SendTo(AllPeers, NetworkChannel::Main, (std::uint8_t)ClientPacketType::PlayerAckWarped, packetAck);
 	}
 
-	void MpLevelHandler::HandlePlayerPushed(Actors::Player* player)
+	void MpLevelHandler::HandlePlayerPushed(Actors::Player* player, float controlLossTime)
 	{
 		// A server-side force was applied to the player (boss attack, explosion, bumper, ...). Resync the
 		// resulting position/velocity to the owning client so it isn't overwritten by the client's own state.
-		HandlePlayerBumped(player);
+		HandlePlayerBumped(player, controlLossTime);
 	}
 
 	void MpLevelHandler::HandlePlayerCoins(Actors::Player* player, std::int32_t prevCount, std::int32_t newCount)
@@ -1906,7 +2015,7 @@ namespace Jazz2::Multiplayer
 					_gameMode->OnCoinsCollected(*this, player, prevCount, newCount);
 				}
 
-				for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+				for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 					if (peerDesc->RemotePeer && peerDesc->Player) {
 						MemoryStream packet(9);
 						packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::Coins);
@@ -2063,9 +2172,9 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
-	void MpLevelHandler::HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity)
+	void MpLevelHandler::HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity, bool vanishAtRest)
 	{
-		LevelHandler::HandleCreateSpriteDebris(self, state, count, elasticity);
+		LevelHandler::HandleCreateSpriteDebris(self, state, count, elasticity, vanishAtRest);
 
 		if (_isServer && !_isLocalSession) {
 			std::uint32_t targetActorId = 0;
@@ -2077,13 +2186,14 @@ namespace Jazz2::Multiplayer
 				}
 			}
 			if (targetActorId != 0) {
-				MemoryStream packet(17);
+				MemoryStream packet(18);
 				packet.WriteValue<std::uint8_t>(UINT8_MAX); // Effect
 				packet.WriteVariableUint32(targetActorId);
 				packet.WriteVariableUint32((std::uint32_t)state);
 				packet.WriteVariableInt32(count);
 				// Last, so a peer that doesn't read it stops before it, see HandleServerPacketCreateDebris()
 				packet.WriteValueAsLE<float>(elasticity);
+				packet.WriteValue<std::uint8_t>(vanishAtRest ? 1 : 0);
 
 				Vector2f sourcePos = self->_pos;
 				_networkManager->SendTo([this, sourcePos](const Peer& peer) {
@@ -2206,7 +2316,7 @@ namespace Jazz2::Multiplayer
 		LevelHandler::LimitCameraView(player, playerPos, left, width);
 
 		if (_isServer && (prevLeft != _limitCameraLeft || prevWidth != _limitCameraWidth)) {
-			for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 				if (peerDesc->RemotePeer && peerDesc->Player) {
 					MemoryStream packet(21);
 					packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::LimitCameraView);
@@ -2266,7 +2376,7 @@ namespace Jazz2::Multiplayer
 		constexpr float MaxDistance = 800.0f;
 
 		if (_isServer) {
-			for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 				if (peerDesc->RemotePeer && peerDesc->Player && (peerDesc->Player->_pos - pos).Length() <= MaxDistance) {
 					MemoryStream packet(9);
 					packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::ShakeCameraView);
@@ -2284,16 +2394,27 @@ namespace Jazz2::Multiplayer
 
 		if (_isServer && !_isLocalSession) {
 			// Some triggers of the bottom row of the level differ per client
-			for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 				if (peerDesc->LevelState < PeerLevelState::LevelSynchronized) {
 					continue;
 				}
-				MemoryStream packet(2);
-				packet.WriteValue<std::uint8_t>(triggerId);
-				packet.WriteValue<std::uint8_t>(GetTriggerStateForPeer(*peerDesc, triggerId, newState));
-				_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::SetTrigger, packet);
+				SendTriggerToPeer(peer, *peerDesc, triggerId, newState);
 			}
 		}
+	}
+
+	void MpLevelHandler::SendTriggerToPeer(const Peer& peer, const PeerDescriptor& peerDesc, std::uint8_t triggerId, bool state)
+	{
+		bool peerState = GetTriggerStateForPeer(peerDesc, triggerId, state);
+		MemoryStream packet(2);
+		packet.WriteValue<std::uint8_t>(triggerId);
+		packet.WriteValue<std::uint8_t>(peerState);
+		_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::SetTrigger, packet);
+#if defined(WITH_ANGELSCRIPT)
+		if (_scripts != nullptr) {
+			_scripts->AddTriggerToSandbox(peerDesc.ClientID, triggerId, peerState);
+		}
+#endif
 	}
 
 	void MpLevelHandler::SetWeather(WeatherType type, std::uint8_t intensity)
@@ -2512,6 +2633,11 @@ namespace Jazz2::Multiplayer
 		return (static_cast<MpPlayer*>(player)->GetPeerDescriptor()->IsSpectating != SpectateMode::None);
 	}
 
+	bool MpLevelHandler::IsSpectatingByChoice(Actors::Player* player) const
+	{
+		return ((static_cast<MpPlayer*>(player)->GetPeerDescriptor()->IsSpectating & SpectateMode::Mask) == SpectateMode::Requested);
+	}
+
 	std::uint8_t MpLevelHandler::GetCtfFlagStateCount() const
 	{
 		return (std::uint8_t)_ctfFlagStates.size();
@@ -2566,7 +2692,7 @@ namespace Jazz2::Multiplayer
 			return true;
 		}, true);
 
-		Vector2f pos = (found ? basePos : GetSpawnPoint(PlayerType::Jazz, team));
+		Vector2f pos = (found ? basePos : GetTeamStartPosition(team));
 		// The base sprites are anchored one tile above the ground
 		pos.Y += Tiles::TileSet::DefaultTileSize;
 		return pos;
@@ -2781,6 +2907,16 @@ namespace Jazz2::Multiplayer
 
 	bool MpLevelHandler::CanPlayersPush(Actors::Player* a, Actors::Player* b)
 	{
+		// An explicit setting wins outright, in whatever mode. Left unset, the game mode decides.
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (serverConfig.PlayerCollisionSet) {
+			return serverConfig.PlayerCollision;
+		}
+		// Measured in JJ2+: teammates pass through each other, unless friendly fire lets them hurt each other
+		if (IsTeamGameMode(serverConfig.GameMode) && !serverConfig.FriendlyFire &&
+			static_cast<MpPlayer*>(a)->GetPeerDescriptor()->Team == static_cast<MpPlayer*>(b)->GetPeerDescriptor()->Team) {
+			return false;
+		}
 		return (_gameMode == nullptr || _levelState != LevelState::Running || _gameMode->CanPlayersPush(*this, a, b));
 	}
 
@@ -2907,16 +3043,42 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::ApplySelfDeathPenalty(MpPlayer* player)
 	{
-		// A death by own fault (a pit, spikes) costs a point
 		const auto& serverConfig = _networkManager->GetServerConfiguration();
-		if (!serverConfig.PunishSelfDeaths) {
+		auto peerDesc = player->GetPeerDescriptor();
+		MpGameMode gameMode = serverConfig.GameMode;
+
+		bool scoresPoints = (gameMode == MpGameMode::RoastTag || gameMode == MpGameMode::Pestilence ||
+			gameMode == MpGameMode::ExtendedLastRabbitStanding || gameMode == MpGameMode::HeadHunters);
+		std::uint32_t& score = (scoresPoints ? peerDesc->ModePoints : peerDesc->Kills);
+
+		// As measured in JJ2+, a pit always costs an own roast, unless the mode counts lives
+		bool isPit = (player->_inDeathEvent && gameMode != MpGameMode::Cooperation &&
+			gameMode != MpGameMode::LastRabbitStanding && gameMode != MpGameMode::TeamLastRabbitStanding);
+		if (isPit) {
+			// With nothing to lose, the player comes back with 1 health instead
+			bool losesHealth = (gameMode == MpGameMode::TeamBattle ? GetTeamScore(peerDesc->Team) == 0
+				: score == 0 && (gameMode == MpGameMode::Battle || gameMode == MpGameMode::RoastTag || gameMode == MpGameMode::Pestilence));
+			if (losesHealth) {
+				static_cast<PlayerOnServer*>(player)->_respawnHealth = 1;
+			}
+		}
+
+		if (serverConfig.PunishSelfDeaths && IsTeamGameMode(gameMode)) {
+			ApplyDeathPenalty(peerDesc->Team, serverConfig.SelfDeathCostsTeamPoint, true);
+		}
+		if (score == 0 || (!isPit && (!serverConfig.PunishSelfDeaths || IsTeamGameMode(gameMode)))) {
 			return;
 		}
-		auto peerDesc = player->GetPeerDescriptor();
-		if (IsTeamGameMode(serverConfig.GameMode)) {
-			ApplyDeathPenalty(peerDesc->Team, serverConfig.SelfDeathCostsTeamPoint, true);
-		} else if (peerDesc->Kills > 0) {
-			peerDesc->Kills--;
+
+		score--;
+		if (scoresPoints) {
+			SyncPlayerModeState(player);
+		} else if (peerDesc->RemotePeer) {
+			MemoryStream packet(9);
+			packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::Kills);
+			packet.WriteVariableUint32(player->_playerIndex);
+			packet.WriteVariableUint32(peerDesc->Kills);
+			_networkManager->SendTo(peerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerSetProperty, packet);
 		}
 	}
 
@@ -2956,6 +3118,12 @@ namespace Jazz2::Multiplayer
 		HandlePlayerSetHealth(player, 1);
 		player->WarpToPosition(GetSpawnPoint(player), WarpFlags::Default);
 		return true;
+	}
+
+	std::int32_t MpLevelHandler::GetDefaultPlayerHealth() const
+	{
+		// As measured in JJ2+, 3 hearts in every mode with flags or teams (races and treasure hunts have no limit)
+		return (IsTeamGameMode(_networkManager->GetServerConfiguration().GameMode) ? 3 : 5);
 	}
 
 	bool MpLevelHandler::IsPlayerEliminated(MpPlayer* player)
@@ -3112,7 +3280,7 @@ namespace Jazz2::Multiplayer
 			flags2 |= 0x01;
 		}
 
-		for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+		for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 			// Local splitscreen players read the game mode straight from the server configuration
 			if (_isLocalSession || peerDesc->LevelState < PeerLevelState::LevelSynchronized) {
 				continue;
@@ -3146,7 +3314,7 @@ namespace Jazz2::Multiplayer
 	{
 		if (_isServer) {
 			// Host applies the change directly
-			for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 				if (!peerDesc->RemotePeer && peerDesc->Player) {
 					ChangePlayerTeam(peerDesc->Player, team, false);
 					break;
@@ -3173,57 +3341,77 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
-#if defined(WITH_LEVEL_PACKS) && defined(WITH_THREADS)
-	void MpLevelHandler::ProcessLevelPacksCommand(const Peer& peer, StringView args)
-	{
-		auto& library = LevelPacks::LevelPackLibrary::Get();
-		auto p = args.partition(' ');
-		StringView action = p[0];
-		StringView value = p[2].trimmed();
-
-		if (action.empty() || action == "list"_s) {
-			auto packs = library.GetPacks();
-			SendMessage(peer, UI::MessageLevel::Confirm, format("{} level packs installed", std::int32_t(packs.size())));
-			for (const auto& pack : packs) {
-				SendMessage(peer, UI::MessageLevel::Confirm, format("{} - {} ({} levels)", pack->GetEpisodePrefix(), pack->Title, std::int32_t(pack->Levels.size())));
-			}
-		} else if (action == "install"_s && !value.empty()) {
-			// Converting takes a while, the game goes on meanwhile and the result is in the log
-			String path = value;
-			SendMessage(peer, UI::MessageLevel::Confirm, format("Installing level pack \"{}\"...", path));
-			Thread thread([path = Death::move(path)]() {
-				String installedId;
-				auto result = LevelPacks::LevelPackLibrary::Get().Install(path, {}, {}, nullptr, &installedId);
-				if (result == LevelPacks::LevelPackResult::Success) {
-					LOGI("Level pack \"{}\" was installed as \"+{}\"", path, installedId);
-				} else {
-					LOGE("Level pack \"{}\" cannot be installed: {}", path, LevelPacks::LevelPackLibrary::GetResultDescription(result));
-				}
-			});
-			thread.Detach();
-		} else if (action == "remove"_s && !value.empty()) {
-			StringView id = (value.hasPrefix('+') ? LevelPacks::LevelPackLibrary::GetPackId(value) : value);
-			auto result = library.Remove(id);
-			SendMessage(peer, UI::MessageLevel::Confirm, result == LevelPacks::LevelPackResult::Success
-				? String(format("Level pack \"{}\" was removed", id))
-				: String(format("Level pack \"{}\" cannot be removed: {}", id, LevelPacks::LevelPackLibrary::GetResultDescription(result))));
-		} else {
-			SendMessage(peer, UI::MessageLevel::Confirm, "Usage: /packs [list | install <file> | remove <id>]"_s);
-		}
-	}
-#endif
-
-	bool MpLevelHandler::ProcessCommand(const Peer& peer, StringView line, bool isAdmin)
+	bool MpLevelHandler::ProcessCommand(const Peer& peer, StringView line, AdminRights rights)
 	{
 		char infoBuffer[256];
 
+		auto* administration = _networkManager->GetAdministration();
+		AdminActor actor{ "Server"_s, rights, {} };
+		if (peer) {
+			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+			if (peerDesc == nullptr) {
+				// Whoever typed it left meanwhile, and without an ID it would come from whoever runs the server
+				return true;
+			}
+			actor.Name = peerDesc->PlayerName;
+			actor.UniquePlayerId = ServerAdministration::GetPlayerId(*peerDesc);
+		}
+
+		bool isLogged = false;
+		auto isAllowed = [this, &peer, &actor, &isLogged, administration, line](AdminRights required) {
+			if (HasAdminRights(actor.Rights, required)) {
+				if (peer && administration != nullptr && !isLogged) {
+					isLogged = true;
+					administration->LogAction(actor, format("used {}", line));
+				}
+				return true;
+			}
+			SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::CommandNotAllowed));
+			return false;
+		};
+
+		auto canActAgainst = [this, &peer, rights](const PeerDescriptor& targetDesc) {
+			if (ServerAdministration::CanActAgainst(rights, targetDesc)) {
+				return true;
+			}
+			SendMessage(peer, UI::MessageLevel::Error, "This would affect an admin with rights you don't have"_s);
+			return false;
+		};
+
+		// By a name or # and a number, the name can belong to more players, maybe on purpose
+		auto findPlayer = [this, &peer](StringView value) {
+			std::shared_ptr<PeerDescriptor> result;
+			StringView number = value.exceptPrefix(value.hasPrefix('#') ? 1 : 0);
+			bool isNumber = (value.hasPrefix('#') && !number.empty() && std::all_of(number.begin(), number.end(), [](char c) { return (c >= '0' && c <= '9'); }));
+			std::int32_t playerIndex = (isNumber ? std::int32_t(stou32(number.data(), number.size())) : -1);
+			for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
+				if (playerIndex >= 0 ? (peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) : (peerDesc->PlayerName != value)) {
+					continue;
+				}
+				if (result != nullptr) {
+					SendMessage(peer, UI::MessageLevel::Error, "There are more players with this name, use # and the number from /players"_s);
+					return std::shared_ptr<PeerDescriptor>{};
+				}
+				result = peerDesc;
+			}
+			if (result == nullptr) {
+				SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::PlayerNotFound));
+			}
+			return result;
+		};
+
 		// Commands of the game mode itself, e.g. /release in Jailbreak
-		if (isAdmin && _gameMode != nullptr && line.hasPrefix('/') && _gameMode->ProcessCommand(*this, line.exceptPrefix(1))) {
+		if (HasAdminRights(rights, AdminRights::Rounds) && _gameMode != nullptr && line.hasPrefix('/') && _gameMode->ProcessCommand(*this, line.exceptPrefix(1))) {
+			isAllowed(AdminRights::Rounds);
+			return true;
+		}
+
+		if (administration != nullptr && AdminCommands(*this, *_networkManager, peer, actor).Process(line)) {
 			return true;
 		}
 
 		if (line == "/endpoints"_s) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Config)) {
 				auto endpoints = _networkManager->GetServerEndpoints();
 				for (const auto& endpoint : endpoints) {
 					SendMessage(peer, UI::MessageLevel::Confirm, endpoint);
@@ -3272,7 +3460,7 @@ namespace Jazz2::Multiplayer
 			length = formatInto(infoBuffer, "Uptime: {}:{:.2}:{:.2}", hours, minutes, seconds);
 			SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
 
-			if (isAdmin) {
+			if (HasAdminRights(rights, AdminRights::Config)) {
 				length = formatInto(infoBuffer, "Config Path: \"{}\"", serverConfig.FilePath);
 				SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
 			}
@@ -3289,7 +3477,7 @@ namespace Jazz2::Multiplayer
 
 			StringView playerName;
 			char playerNameBuffer[64];
-			for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 				if (!peerDesc->RemotePeer && !peerDesc->Player) {
 					continue;
 				}
@@ -3326,8 +3514,10 @@ namespace Jazz2::Multiplayer
 			}
 			return true;
 		} else if (line.hasPrefix("/set "_s)) {
-			if (isAdmin) {
-				auto [variableName, sep, value] = line.exceptPrefix("/set "_s).trimmedPrefix().partition(' ');
+			auto [variableName, sep, value] = line.exceptPrefix("/set "_s).trimmedPrefix().partition(' ');
+			// The rest is only about the running round
+			bool isServerOption = (variableName == "welcome"_s || variableName == "name"_s || variableName == "cheats"_s || variableName == "anticheat"_s || variableName == "anticheatkick"_s);
+			if (isAllowed(isServerOption ? AdminRights::Config : AdminRights::Rounds)) {
 				if (variableName == "mode"_s) {
 					MpGameMode gameMode = NetworkManager::StringToGameMode(value.trimmed());
 					if (gameMode == MpGameMode::Unknown) {
@@ -3363,12 +3553,12 @@ namespace Jazz2::Multiplayer
 				} else if (variableName == "name"_s) {
 					auto& serverConfig = _networkManager->GetServerConfiguration();
 
-					serverConfig.ServerName = value.trimmed();
+					_networkManager->SetServerName(value.trimmed());
 
 					std::size_t length = 0;
 					if (!serverConfig.ServerName.empty()) {
 						length = formatInto(infoBuffer, "Server name set to \f[w:80]\f[c:#707070]{}\f[/c]\f[/w]", serverConfig.ServerName);
-					} else if (!serverConfig.IsPrivate) {
+					} else if (!serverConfig.IsPrivate || serverConfig.AllowLocalDiscovery) {
 						length = formatInto(infoBuffer, "Server visibility to \f[w:80]\f[c:#707070]hidden\f[/c]\f[/w]");
 					}
 					SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
@@ -3399,6 +3589,34 @@ namespace Jazz2::Multiplayer
 					}
 
 					std::size_t length = formatInto(infoBuffer, "Cheats set to \f[w:80]\f[c:#707070]{}\f[/c]\f[/w]", serverConfig.AllowCheats ? "Enabled"_s : "Disabled"_s);
+					SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
+					return true;
+				} else if (variableName == "anticheat"_s) {
+					auto& serverConfig = _networkManager->GetServerConfiguration();
+
+					auto modeValue = StringUtils::lowercase(value.trimmed());
+					if (modeValue == "false"_s || modeValue == "off"_s || modeValue == "0"_s) {
+						serverConfig.AntiCheat = AntiCheatMode::Disabled;
+					} else if (modeValue == "true"_s || modeValue == "on"_s || modeValue == "basic"_s || modeValue == "1"_s) {
+						serverConfig.AntiCheat = AntiCheatMode::Basic;
+					} else if (modeValue == "balanced"_s || modeValue == "2"_s) {
+						serverConfig.AntiCheat = AntiCheatMode::Balanced;
+					} else if (modeValue == "strict"_s || modeValue == "3"_s) {
+						serverConfig.AntiCheat = AntiCheatMode::Strict;
+					} else {
+						return false;
+					}
+
+					StringView modeName;
+					switch (serverConfig.AntiCheat) {
+						default:
+						case AntiCheatMode::Disabled: modeName = "Disabled"_s; break;
+						case AntiCheatMode::Basic: modeName = "Basic"_s; break;
+						case AntiCheatMode::Balanced: modeName = "Balanced"_s; break;
+						case AntiCheatMode::Strict: modeName = "Strict"_s; break;
+					}
+
+					std::size_t length = formatInto(infoBuffer, "Anti-cheat set to \f[w:80]\f[c:#707070]{}\f[/c]\f[/w]", modeName);
 					SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
 					return true;
 				} else if (variableName == "anticheatkick"_s) {
@@ -3575,7 +3793,7 @@ namespace Jazz2::Multiplayer
 			}
 			return true;
 		} else if (line == "/balance"_s) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Players)) {
 				auto& serverConfig = _networkManager->GetServerConfiguration();
 				if (!IsTeamGameMode(serverConfig.GameMode)) {
 					SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::TeamsOnlyInTeamModes));
@@ -3586,7 +3804,7 @@ namespace Jazz2::Multiplayer
 			}
 			return true;
 		} else if (line.hasPrefix("/setteam "_s)) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Players)) {
 				auto [playerArg, sep, teamArg] = line.exceptPrefix("/setteam "_s).trimmedPrefix().partition(' ');
 				auto& serverConfig = _networkManager->GetServerConfiguration();
 				if (!IsTeamGameMode(serverConfig.GameMode)) {
@@ -3619,6 +3837,9 @@ namespace Jazz2::Multiplayer
 					}
 				}
 
+				if (target != nullptr && !canActAgainst(*target->GetPeerDescriptor())) {
+					return true;
+				}
 				if (target != nullptr && ChangePlayerTeam(target, team, true)) {
 					SendMessage(peer, UI::MessageLevel::Confirm, ServerMessage(ServerMessageType::PlayerMovedToTeam, targetIndex, ServerMessageTeam{team}));
 				} else {
@@ -3627,14 +3848,17 @@ namespace Jazz2::Multiplayer
 			}
 			return true;
 		} else if (line == "/refresh"_s) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Config)) {
 				auto& serverConfig = _networkManager->GetServerConfiguration();
 				auto prevGameMode = serverConfig.GameMode;
 
-				_networkManager->RefreshServerConfiguration();
+				if (!_networkManager->RefreshServerConfiguration()) {
+					SendMessage(peer, UI::MessageLevel::Error, "Server configuration cannot be reloaded, the reason is in the log"_s);
+					return true;
+				}
 
 				// Refresh all affected properties
-				SetWelcomeMessage(serverConfig.WelcomeMessage);
+				OnConfigurationChanged();
 
 				if (serverConfig.PlaylistIndex >= 0 && serverConfig.PlaylistIndex < serverConfig.Playlist.size()) {
 					ApplyFromPlaylist();
@@ -3645,51 +3869,38 @@ namespace Jazz2::Multiplayer
 			}
 			return true;
 		} else if (line == "/reset points"_s) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Rounds)) {
 				ResetPeerPoints();
 				SendMessage(peer, UI::MessageLevel::Confirm, "All points reset"_s);
 			}
 			return true;
 		} else if (line.hasPrefix("/alert "_s)) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Players)) {
 				StringView message = line.exceptPrefix("/alert "_s).trimmed();
 				ShowAlertToAllPlayers(message);
 			}
 			return true;
 		} else if (line == "/skip"_s) {
-			if (isAdmin) {
-				auto& serverConfig = _networkManager->GetServerConfiguration();
-				if (_levelState == LevelState::PreGame && _players.size() >= serverConfig.MinPlayerCount) {
-					_gameTimeLeft = 0.0f;
-				}
+			if (isAllowed(AdminRights::Rounds)) {
+				SkipCountdown();
 			}
 			return true;
 		} else if (line == "/next"_s) {
-			if (isAdmin) {
-				auto& serverConfig = _networkManager->GetServerConfiguration();
-				if (!serverConfig.Playlist.empty() && serverConfig.PlaylistIndex >= 0) {
-					// Playlist is active: advance to the next entry (wraps around)
-					SkipInPlaylist();
-				} else {
-					// Otherwise load the level definition's next level (PrepareNextLevelInitialization resolves it
-					// against the current episode). The current round's outcome is intentionally not evaluated.
-					LevelInitialization levelInit;
-					PrepareNextLevelInitialization(levelInit);
-					if (!levelInit.LevelName.empty() && ContentResolver::Get().LevelExists(levelInit.LevelName)) {
-						LOGD("Skipping to next level \"{}\"", levelInit.LevelName);
-						levelInit.LastExitType = ExitType::Normal;
-						HandleLevelChange(Death::move(levelInit));
-					} else {
-						SendMessage(peer, UI::MessageLevel::Confirm, "No next level is defined for this level");
-					}
+			if (isAllowed(AdminRights::Rounds)) {
+				if (!StartNextRound()) {
+					SendMessage(peer, UI::MessageLevel::Confirm, "No next level is defined for this level");
 				}
 			}
 			return true;
 		} else if (line.hasPrefix("/playlist"_s)) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Rounds)) {
 				auto& serverConfig = _networkManager->GetServerConfiguration();
 				StringView value = (line.size() > 10 ? line.exceptPrefix(10).trimmed() : StringView());
-				if (!value.empty()) {
+				if (value == "list"_s || value.hasPrefix("save "_s) || value.hasPrefix("load "_s)) {
+					if (isAllowed(AdminRights::Config)) {
+						ProcessPlaylistCommand(peer, value);
+					}
+				} else if (!value.empty()) {
 					std::uint32_t idx = stou32(value.data(), value.size());
 					if (idx < serverConfig.Playlist.size()) {
 						serverConfig.PlaylistIndex = idx;
@@ -3700,90 +3911,59 @@ namespace Jazz2::Multiplayer
 				}
 			}
 			return true;
-#if defined(WITH_LEVEL_PACKS) && defined(WITH_THREADS)
-		} else if (line == "/packs"_s || line.hasPrefix("/packs "_s)) {
-			if (isAdmin) {
-				ProcessLevelPacksCommand(peer, line.exceptPrefix(6).trimmed());
+		} else if (line == "/admin"_s || line.hasPrefix("/admin "_s)) {
+			if (isAllowed(AdminRights::All)) {
+				ProcessAdminCommand(peer, line.exceptPrefix(6).trimmed());
 			}
 			return true;
-#endif
 		} else if (line == "/focus"_s || line.hasPrefix("/focus "_s)) {
-			if (isAdmin) {
+			if (isAllowed(AdminRights::Players)) {
 				ProcessSpectateFocusCommand(peer, line.exceptPrefix(6).trimmed());
 			}
 			return true;
 		} else if (line.hasPrefix("/ip "_s)) {
-			if (isAdmin) {
-				if (auto playerName = line.exceptPrefix("/ip "_s)) {
-					std::int32_t playerIndex = (playerName.hasPrefix('#') ? stou32(&playerName[1], playerName.size() - 1) : -1);
-
-					for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
-						if (playerIndex >= 0 ? (peerDesc->Player && peerDesc->Player->_playerIndex == playerIndex) : (peerDesc->PlayerName == playerName)) {
-							std::size_t length;
-							if (peerDesc->RemotePeer) {
-								length = formatInto(infoBuffer, "{} ({}) is connected from {}", peerDesc->PlayerName,
-									NetworkManager::UuidToString(peerDesc->UniquePlayerID), _networkManager->AddressToString(peerDesc->RemotePeer));
-							} else {
-								length = formatInto(infoBuffer, "{} is connected locally", peerDesc->PlayerName);
-							}
-							SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
-							break;
-						}
+			if (isAllowed(AdminRights::Bans)) {
+				if (auto peerDesc = findPlayer(line.exceptPrefix("/ip "_s).trimmed())) {
+					std::size_t length;
+					if (peerDesc->RemotePeer) {
+						length = formatInto(infoBuffer, "{} ({}) is connected from {}", peerDesc->PlayerName,
+							NetworkManager::UuidToString(peerDesc->UniquePlayerID), _networkManager->AddressToString(peerDesc->RemotePeer));
+					} else {
+						length = formatInto(infoBuffer, "{} is connected locally", peerDesc->PlayerName);
 					}
+					SendMessage(peer, UI::MessageLevel::Confirm, { infoBuffer, length });
 				}
 			}
 			return true;
 		} else if (line.hasPrefix("/kick "_s)) {
-			if (isAdmin) {
-				if (auto playerName = line.exceptPrefix("/kick "_s)) {
-					std::int32_t playerIndex = (playerName.hasPrefix('#') ? stou32(&playerName[1], playerName.size() - 1) : -1);
-
-					for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
-						if (peerDesc->RemotePeer) {
-							if (playerIndex >= 0 ? (peerDesc->Player && peerDesc->Player->_playerIndex == playerIndex) : (peerDesc->PlayerName == playerName)) {
-								_networkManager->Kick(peerDesc->RemotePeer, Reason::Kicked);
-								break;
-							}
-						}
-					}
+			if (isAllowed(AdminRights::Players)) {
+				auto peerDesc = findPlayer(line.exceptPrefix("/kick "_s).trimmed());
+				if (peerDesc != nullptr && peerDesc->RemotePeer && canActAgainst(*peerDesc)) {
+					_networkManager->Kick(peerDesc->RemotePeer, Reason::Kicked);
 				}
 			}
 			return true;
 		} else if (line == "/kill"_s) {
-			auto peers = _networkManager->GetPeers();
-			auto it = peers->find(peer);
-			if (it != peers->end()) {
-				InvokeAsync([peer = it->second]() {
-					if (peer->Player) {
-						peer->Player->TakeDamage(INT32_MAX, 0.0f, true);
-					}
-				});
+			auto peerDesc = (peer ? _networkManager->GetPeerDescriptor(peer) : _networkManager->GetPeerDescriptor(LocalPeer));
+			if (peerDesc != nullptr && peerDesc->Player != nullptr) {
+				peerDesc->Player->TakeDamage(INT32_MAX, 0.0f, true);
 			}
 			return true;
 		} else if (line.hasPrefix("/kill "_s)) {
-			if (isAdmin) {
-				if (auto playerName = line.exceptPrefix("/kill "_s)) {
-					std::int32_t playerIndex = (playerName.hasPrefix('#') ? stou32(&playerName[1], playerName.size() - 1) : -1);
-
-					for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
-						if (peerDesc->Player) {
-							if (playerIndex >= 0 ? (peerDesc->Player->_playerIndex == playerIndex) : (peerDesc->PlayerName == playerName)) {
-								// TODO: Don't count it as a death
-								std::uint32_t prevDeaths = peerDesc->Deaths;
-								peerDesc->Player->TakeDamage(INT32_MAX, 0.0f, true);
-								peerDesc->Deaths = prevDeaths;
-								break;
-							}
-						}
-					}
+			if (isAllowed(AdminRights::Players)) {
+				auto peerDesc = findPlayer(line.exceptPrefix("/kill "_s).trimmed());
+				if (peerDesc != nullptr && peerDesc->Player != nullptr && canActAgainst(*peerDesc)) {
+					// TODO: Don't count it as a death
+					std::uint32_t prevDeaths = peerDesc->Deaths;
+					peerDesc->Player->TakeDamage(INT32_MAX, 0.0f, true);
+					peerDesc->Deaths = prevDeaths;
 				}
 			}
 			return true;
 		} else if (line.hasPrefix("/vote "_s)) {
 			if (_activePoll != VoteType::None) {
-				if (isAdmin && line == "/vote cancel"_s) {
-					_activePoll = VoteType::None;
-					SendMessageToAllPlayers(ServerMessage(ServerMessageType::PollCancelled));
+				if (HasAdminRights(rights, AdminRights::Rounds) && line == "/vote cancel"_s) {
+					CancelPoll();
 					return true;
 				} else {
 					SendMessage(peer, UI::MessageLevel::Error, ServerMessage(ServerMessageType::PollAlreadyActive,
@@ -3819,7 +3999,7 @@ namespace Jazz2::Multiplayer
 				_activePoll = type;
 				_activePollTimeLeft = 60.0f * FrameTimer::FramesPerSecond;
 
-				for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+				for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 					peerDesc->VotedYes = (playerPeer == peer);
 				}
 				return true;
@@ -3828,16 +4008,14 @@ namespace Jazz2::Multiplayer
 			}
 		} else if (line == "/yes"_s) {
 			if (_activePoll != VoteType::None) {
-				auto peers = _networkManager->GetPeers();
-				auto it = peers->find(peer);
-				if (it != peers->end()) {
-					if (!it->second->VotedYes) {
-						it->second->VotedYes = true;
+				auto peerDesc = (peer ? _networkManager->GetPeerDescriptor(peer) : _networkManager->GetPeerDescriptor(LocalPeer));
+				if (peerDesc != nullptr) {
+					if (!peerDesc->VotedYes) {
+						peerDesc->VotedYes = true;
 						SendMessage(peer, UI::MessageLevel::Confirm, ServerMessage(ServerMessageType::PollVoted));
 					} else {
 						SendMessage(peer, UI::MessageLevel::Confirm, ServerMessage(ServerMessageType::PollAlreadyVoted));
 					}
-
 				}
 			} else {
 				SendMessage(peer, UI::MessageLevel::Error, ServerMessage(ServerMessageType::PollNotActive));
@@ -3875,6 +4053,506 @@ namespace Jazz2::Multiplayer
 		}
 
 		SendServerMessage(peer, ServerMessageDisplay::Console, level, ServerMessage(ServerMessageType::Text, message));
+	}
+
+	void MpLevelHandler::SendPrivateMessage(const Peer& peer, StringView message)
+	{
+		if (!peer.IsValid() && ContentResolver::Get().IsHeadless()) {
+			// Only to the terminal, the log can go to a file
+			std::fwrite(message.data(), 1, message.size(), stdout);
+			std::fputc('\n', stdout);
+			std::fflush(stdout);
+			return;
+		}
+
+		// Neither the server nor the client writes this level to the log
+		SendMessage(peer, UI::MessageLevel::Info, message);
+	}
+
+	void MpLevelHandler::ProcessAdminCommand(const Peer& peer, StringView args)
+	{
+		auto* administration = _networkManager->GetAdministration();
+		if (administration == nullptr) {
+			return;
+		}
+
+		auto describeRights = [](AdminRights rights) -> String {
+			return (rights == AdminRights::All ? String("all rights"_s) : rights == AdminRights::None ? String("no rights"_s) : AdminRightsToString(rights));
+		};
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+
+		if (args.empty()) {
+#if defined(WITH_ADMIN_PANEL)
+			if (!peer && CanOpenAdministration() && !ContentResolver::Get().IsHeadless()) {
+				OpenAdministration();
+				return;
+			}
+#endif
+			SendMessage(peer, UI::MessageLevel::Confirm, "The host is always an admin, see also /admin list"_s);
+			return;
+		}
+		if (args == "list"_s) {
+			auto peers = _networkManager->GetPeers();
+			SendMessage(peer, UI::MessageLevel::Confirm, format("{} admin groups", std::uint32_t(serverConfig.AdminGroups.size())));
+			for (const AdminGroup& group : serverConfig.AdminGroups) {
+				String members;
+				for (auto& [otherPeer, otherPeerDesc] : peers) {
+					if (otherPeerDesc->RemotePeer && otherPeerDesc->HasAdminKey && group.HasKey &&
+						std::memcmp(otherPeerDesc->AdminKey.data(), group.Key.data(), group.Key.size()) == 0) {
+						members = String(members + (members.empty() ? " - logged in: "_s : ", "_s) + otherPeerDesc->PlayerName);
+					}
+				}
+				SendMessage(peer, UI::MessageLevel::Confirm, format("{} - {}{}{}", group.Name, describeRights(group.Rights),
+					group.HasKey ? ""_s : " - without a password"_s, members));
+			}
+			SendMessage(peer, UI::MessageLevel::Confirm, format("{} admins listed by ID", std::uint32_t(serverConfig.AdminUniquePlayerIDs.size())));
+			for (const auto& [adminId, adminRights] : serverConfig.AdminUniquePlayerIDs) {
+				String playerName;
+				for (auto& [otherPeer, otherPeerDesc] : peers) {
+					if (otherPeerDesc->RemotePeer && NetworkManager::UuidToString(otherPeerDesc->UniquePlayerID) == adminId) {
+						playerName = String(" - connected as "_s + otherPeerDesc->PlayerName);
+						break;
+					}
+				}
+				SendMessage(peer, UI::MessageLevel::Confirm, format("{} - {}{}", adminId,
+					adminRights.empty() || adminRights == "*"_s ? "all rights"_s : StringView(adminRights), playerName));
+			}
+			return;
+		}
+
+		if (args.hasPrefix("group "_s)) {
+			auto actionParts = args.exceptPrefix("group "_s).trimmedPrefix().partition(' ');
+			auto nameParts = actionParts[2].trimmed().partition(' ');
+			StringView action = actionParts[0];
+			StringView name = nameParts[0];
+			StringView rightsList = nameParts[2].trimmed();
+
+			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+			if (peer && peerDesc == nullptr) {
+				return;
+			}
+			AdminActor actor = (peerDesc != nullptr ? ServerAdministration::GetActor(*peerDesc) : AdminActor{ "Server"_s, AdminRights::All, {} });
+			AdminGroupResult result;
+			String password;
+			if (action == "add"_s && !name.empty()) {
+				AdminRights rights = AdminRights::Players;
+				if (!rightsList.empty() && !TryParseAdminRights(rightsList, rights)) {
+					SendMessage(peer, UI::MessageLevel::Error, "Rights are spectate, view-players, players, bans, rounds, view-config, config, packs, or * for all of them"_s);
+					return;
+				}
+				result = administration->AddGroup(name, rights, password);
+				if (result == AdminGroupResult::Success) {
+					SendMessage(peer, UI::MessageLevel::Confirm, format("Admin group \"{}\" was added with {}", name, describeRights(rights)));
+				}
+			} else if (action == "password"_s && !name.empty()) {
+				result = administration->ResetGroupPassword(actor, name, password);
+			} else if (action == "remove"_s && !name.empty()) {
+				result = administration->RemoveGroup(actor, name);
+				if (result == AdminGroupResult::Success) {
+					SendMessage(peer, UI::MessageLevel::Confirm, format("Admin group \"{}\" was removed", name));
+				}
+			} else {
+				SendMessage(peer, UI::MessageLevel::Error, "Usage: /admin group add <name> [<rights>], /admin group password <name>, /admin group remove <name>"_s);
+				return;
+			}
+
+			switch (result) {
+				case AdminGroupResult::Success: {
+					// Writing the file takes a while, somebody else could get the same peer meanwhile
+					if (!password.empty() && _networkManager->GetPeerDescriptor(peer) == peerDesc) {
+						SendPrivateMessage(peer, format("New password of admin group \"{}\", it won't be shown again: {}", name, password));
+					}
+					break;
+				}
+				case AdminGroupResult::InvalidName: SendMessage(peer, UI::MessageLevel::Error, "This name can't be used for an admin group"_s); break;
+				case AdminGroupResult::AlreadyExists: SendMessage(peer, UI::MessageLevel::Error, "There's already an admin group with this name"_s); break;
+				case AdminGroupResult::NotFound: SendMessage(peer, UI::MessageLevel::Error, "There's no admin group with this name"_s); break;
+				case AdminGroupResult::NotSaved: SendMessage(peer, UI::MessageLevel::Error, "The configuration file can't be changed, the reason is in the log"_s); break;
+				case AdminGroupResult::Unavailable: SendMessage(peer, UI::MessageLevel::Error, "A password can't be created on this device"_s); break;
+				case AdminGroupResult::Yourself: SendMessage(peer, UI::MessageLevel::Error, "You have your own rights from this group"_s); break;
+			}
+			return;
+		}
+
+		SendMessage(peer, UI::MessageLevel::Error, "Usage: /admin list, /admin group <add/password/remove> <name>"_s);
+	}
+
+	bool MpLevelHandler::ProcessLocalAdminCommand(StringView args)
+	{
+		if (args == "list"_s || args == "group"_s || args.hasPrefix("group "_s)) {
+			return false;
+		}
+
+		auto peerDesc = _networkManager->GetPeerDescriptor(LocalPeer);
+		if (args.empty()) {
+#if defined(WITH_ADMIN_PANEL)
+			if (CanOpenAdministration()) {
+				OpenAdministration();
+				return true;
+			}
+#endif
+			if (peerDesc != nullptr && peerDesc->Rights != AdminRights::None) {
+				// TRANSLATORS: Reply in the console to the /admin command, {} is a list of rights that isn't translated, or * for all of them, keep /admin logout as it is
+				_console->WriteLine(UI::MessageLevel::Info, _f("You are an admin of this server with rights \"{}\", type /admin logout to log out", AdminRightsToString(peerDesc->Rights)));
+			} else {
+				// The ID of the player can be enough, the server asks for a password otherwise
+				_networkManager->LoginAsAdmin({});
+			}
+		} else if (args == "logout"_s) {
+			if (peerDesc != nullptr && peerDesc->Rights != AdminRights::None) {
+				_networkManager->LogoutAsAdmin();
+			} else {
+				// TRANSLATORS: Reply in the console to the /admin logout command
+				_console->WriteLine(UI::MessageLevel::Info, _("You aren't an admin of this server"));
+			}
+		} else {
+			// It could be a password, so it's neither shown nor sent
+			// TRANSLATORS: Reply in the console if a player typed something after the /admin command, keep /admin as it is
+			_console->WriteLine(UI::MessageLevel::Info, _("Type only /admin, you'll be asked for the password then"));
+		}
+		return true;
+	}
+
+	void MpLevelHandler::OnAdminStatusChanged(AdminLoginResult result)
+	{
+		auto peerDesc = _networkManager->GetPeerDescriptor(LocalPeer);
+		bool hasRights = (peerDesc != nullptr && peerDesc->Rights != AdminRights::None);
+
+		switch (result) {
+			case AdminLoginResult::LoggedIn: {
+				// TRANSLATORS: Message in the console after a successful login, {} is a list of rights that isn't translated, or * for all of them
+				_console->WriteLine(UI::MessageLevel::Info, _f("You are an admin of this server now, your rights are \"{}\"", AdminRightsToString(peerDesc->Rights)));
+#if defined(WITH_ADMIN_PANEL)
+				if (_console->IsVisible()) {
+					// The password was typed there right now, so the player is waiting for it
+					OpenAdministration();
+				}
+#endif
+				break;
+			}
+			case AdminLoginResult::LoggedOut: {
+				// TRANSLATORS: Message in the console after the /admin logout command, keep /admin as it is
+				_console->WriteLine(UI::MessageLevel::Info, _("You aren't an admin of this server anymore, type /admin to log in again"));
+				break;
+			}
+			case AdminLoginResult::NotAdmin: {
+				if (_console->IsVisible()) {
+					// TRANSLATORS: Message in the console before a password is typed
+					_console->WriteLine(UI::MessageLevel::Info, _("Type the admin password and press Enter, only stars are shown instead of it"));
+					_console->AskPassword([this](StringView password) {
+						if (!_networkManager->LoginAsAdmin(password)) {
+							// TRANSLATORS: Message in the console if the password is too long or there isn't enough memory
+							_console->WriteLine(UI::MessageLevel::Error, _("This password can't be used"));
+						}
+					});
+				}
+				break;
+			}
+			case AdminLoginResult::InvalidPassword: {
+				if (!ShowConnectionNotices()) {
+					// TRANSLATORS: Message in the console after a wrong password of an admin was typed
+					_console->WriteLine(UI::MessageLevel::Error, _("Invalid admin password"));
+				}
+				break;
+			}
+			case AdminLoginResult::TooManyAttempts: {
+				// TRANSLATORS: Message in the console if a password of an admin was typed too many times
+				_console->WriteLine(UI::MessageLevel::Error, _("Too many attempts to log in, try it again in a minute"));
+				break;
+			}
+			default: {
+				if (hasRights) {
+					// TRANSLATORS: Message in the console if somebody changed rights of the player, {} is a list of rights that isn't translated, or * for all of them
+					_console->WriteLine(UI::MessageLevel::Info, _f("Your admin rights were changed to \"{}\"", AdminRightsToString(peerDesc->Rights)));
+				} else {
+					// TRANSLATORS: Message in the console if somebody took all admin rights from the player
+					_console->WriteLine(UI::MessageLevel::Info, _("Your admin rights were removed"));
+				}
+				break;
+			}
+		}
+	}
+
+	void MpLevelHandler::ProcessPlaylistCommand(const Peer& peer, StringView args)
+	{
+		if (args == "list"_s) {
+			SmallVector<AdminPreset, 0> presets;
+			PlaylistPresets::GetAll(presets);
+			if (presets.empty()) {
+				SendMessage(peer, UI::MessageLevel::Confirm, "No playlists are saved, use \"/playlist save <name>\""_s);
+				return;
+			}
+			SendMessage(peer, UI::MessageLevel::Confirm, "List of saved playlists:"_s);
+			for (const AdminPreset& preset : presets) {
+				SendMessage(peer, UI::MessageLevel::Confirm, format("{}\t │ {} rounds", preset.Name, preset.EntryCount));
+			}
+			return;
+		}
+
+		bool isLoad = args.hasPrefix("load "_s);
+		StringView name = args.exceptPrefix(5).trimmed();
+		if (!PlaylistPresets::IsValidName(name)) {
+			SendMessage(peer, UI::MessageLevel::Error, "This name can't be used"_s);
+			return;
+		}
+		auto* administration = _networkManager->GetAdministration();
+		if (administration == nullptr) {
+			return;
+		}
+
+		auto peerDesc = (peer ? _networkManager->GetPeerDescriptor(peer) : nullptr);
+		if (peer && peerDesc == nullptr) {
+			return;
+		}
+		AdminActor actor = (peerDesc != nullptr ? ServerAdministration::GetActor(*peerDesc) : AdminActor{ "Server"_s, AdminRights::All, {} });
+		AdminActionResult result = (isLoad ? administration->LoadPreset(actor, name) : administration->SaveCurrentPlaylist(actor, name));
+		switch (result) {
+			case AdminActionResult::Success: {
+				if (isLoad) {
+					SendMessage(peer, UI::MessageLevel::Confirm, format("Playlist \"{}\" was loaded", name));
+					RestartPlaylist();
+				} else {
+					SendMessage(peer, UI::MessageLevel::Confirm, format("Playlist \"{}\" was saved", name));
+				}
+				break;
+			}
+			case AdminActionResult::NotFound: SendMessage(peer, UI::MessageLevel::Error, format("There's no playlist \"{}\", use \"/playlist list\"", name)); break;
+			case AdminActionResult::AlreadyExists: SendMessage(peer, UI::MessageLevel::Error, format("Playlist \"{}\" already exists", name)); break;
+			case AdminActionResult::Invalid: SendMessage(peer, UI::MessageLevel::Error, "The playlist is empty or it can't be read"_s); break;
+			default: SendMessage(peer, UI::MessageLevel::Error, "The file can't be written, the reason is in the log"_s); break;
+		}
+	}
+
+	void MpLevelHandler::ShowDueAnnouncements()
+	{
+		auto* administration = _networkManager->GetAdministration();
+		if (administration == nullptr || administration->GetAnnouncements().GetItems().empty()) {
+			return;
+		}
+
+		SmallVector<Announcement, 0> due;
+		administration->GetAnnouncements().TakeDue(DateTime::UtcNow(), due);
+		if (due.empty() || _networkManager->GetPeerCount() == 0) {
+			// Nobody would see it
+			return;
+		}
+		for (const Announcement& announcement : due) {
+			ShowAnnouncement(announcement.Message, announcement.IsAlert);
+		}
+	}
+
+	void MpLevelHandler::ShowAnnouncement(StringView message, bool isAlert)
+	{
+		String text = StringUtils::replaceAll(message, "{ServerName}"_s, _networkManager->GetServerConfiguration().ServerName);
+		text = StringUtils::replaceAll(text, "{PlayerCount}"_s, format("{}", _networkManager->GetPeerCount()));
+		if (isAlert) {
+			ShowAlertToAllPlayers(text);
+		} else {
+			SendMessageToAll(text, true);
+		}
+	}
+
+#if defined(WITH_ADMIN_PANEL)
+	bool MpLevelHandler::CanOpenAdministration() const
+	{
+		return (!_isLocalSession && _networkManager->GetAdminClient()->CanOpenPage(AdminPage::Overview));
+	}
+
+	void MpLevelHandler::OpenAdministration()
+	{
+		if (CanOpenAdministration()) {
+			if (_console->IsVisible()) {
+				HideConsole();
+			}
+			_root->OpenAdministration();
+		}
+	}
+#endif
+
+	bool MpLevelHandler::KillPlayer(PeerDescriptor& peerDesc)
+	{
+		if (peerDesc.Player == nullptr) {
+			return false;
+		}
+		// TODO: Don't count it as a death
+		std::uint32_t prevDeaths = peerDesc.Deaths;
+		peerDesc.Player->TakeDamage(INT32_MAX, 0.0f, true);
+		peerDesc.Deaths = prevDeaths;
+		return true;
+	}
+
+	bool MpLevelHandler::MovePlayerToTeam(PeerDescriptor& peerDesc, std::uint8_t team)
+	{
+		return (peerDesc.Player != nullptr && team < GetTeamCountForAdmins() && ChangePlayerTeam(peerDesc.Player, team, true));
+	}
+
+	bool MpLevelHandler::FocusSpectatorsOn(const PeerDescriptor* peerDesc)
+	{
+		if (peerDesc == nullptr) {
+			if (_spectateFocusActorId != SpectateFreeCamera) {
+				SetSpectateFocus(SpectateFreeCamera);
+				SendMessageToAllPlayers(ServerMessage(ServerMessageType::SpectateFocusEnded));
+			}
+			return true;
+		}
+		if (peerDesc->Player == nullptr || peerDesc->IsSpectating != SpectateMode::None) {
+			return false;
+		}
+		SetSpectateFocus((std::uint32_t)peerDesc->Player->_playerIndex);
+		SendMessageToAllPlayers(ServerMessage(ServerMessageType::SpectateFocusStarted, peerDesc->PlayerName));
+		return true;
+	}
+
+	void MpLevelHandler::SendAdminMessage(const Peer& peer, StringView adminName, StringView message)
+	{
+		SendMessage(peer, UI::MessageLevel::Chat, ServerMessage(ServerMessageType::PrivateMessage, adminName, message));
+	}
+
+	void MpLevelHandler::FillOverview(AdminOverview& overview)
+	{
+		overview.LevelName = _levelName;
+		overview.FrameTimeUs = std::uint32_t(theApplication().GetFrameTimer().GetLastFrameDuration() * 1000000.0f);
+		overview.RoundState = std::uint8_t(_levelState);
+		overview.RoundSecsLeft = (_gameTimeLeft > 0.0f ? std::uint32_t(_gameTimeLeft * FrameTimer::SecondsPerFrame) : 0);
+	}
+
+	void MpLevelHandler::FillPlayer(const PeerDescriptor& peerDesc, AdminPlayer& player)
+	{
+		player.SuspicionPercent = std::uint32_t(std::clamp(peerDesc.AntiCheat.Suspicion * 100.0f / AntiCheatKickThreshold, 0.0f, 999.0f));
+		if (peerDesc.Player == nullptr) {
+			player.Flags |= AdminPlayer::LoadingFlag;
+			return;
+		}
+		player.PlayerIndex = (std::uint32_t)peerDesc.Player->_playerIndex;
+		player.Character = std::uint8_t(peerDesc.Player->GetPlayerType());
+		player.IdleSecs = std::uint32_t(peerDesc.IdleElapsedFrames * FrameTimer::SecondsPerFrame);
+		player.Kills = peerDesc.Kills;
+		player.Deaths = peerDesc.Deaths;
+		player.Health = std::uint32_t(std::max<std::int32_t>(peerDesc.Player->GetHealth(), 0));
+		player.MaxHealth = std::uint32_t(std::max<std::int32_t>(peerDesc.Player->GetMaxHealth(), 0));
+		if (GetTeamCountForAdmins() != 0) {
+			player.Team = peerDesc.Team;
+		}
+		if (peerDesc.IsSpectating != SpectateMode::None) {
+			player.Flags |= AdminPlayer::SpectatorFlag;
+		}
+	}
+
+	std::uint8_t MpLevelHandler::GetTeamCountForAdmins()
+	{
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		return (IsTeamGameMode(serverConfig.GameMode) ? serverConfig.TeamCount : 0);
+	}
+
+	void MpLevelHandler::FillRound(AdminRound& round)
+	{
+		round.LevelName = _levelName;
+		round.State = std::uint8_t(_levelState);
+		round.SecsLeft = (_gameTimeLeft > 0.0f ? std::uint32_t(_gameTimeLeft * FrameTimer::SecondsPerFrame) : 0);
+		round.HasPoll = (_activePoll != VoteType::None);
+	}
+
+	void MpLevelHandler::UpdateRoundOptions(const RoundOptions& round)
+	{
+		auto& serverConfig = _networkManager->GetServerConfiguration();
+		bool enablesBalance = (round.AutoBalanceTeams && !serverConfig.AutoBalanceTeams);
+		bool changesTreasure = (round.TotalTreasureCollected != serverConfig.TotalTreasureCollected);
+		static_cast<RoundOptions&>(serverConfig) = round;
+		if (changesTreasure) {
+			_autoWeightTreasure = (serverConfig.TotalTreasureCollected == 0);
+		}
+		SynchronizeGameMode();
+		if (enablesBalance) {
+			RebalanceTeams(false);
+		}
+	}
+
+	bool MpLevelHandler::RestartRound(StringView levelName)
+	{
+		String nextLevel = (levelName.empty() ? _levelName : ContentResolver::Get().ResolveLevelName(levelName));
+		if (!levelName.empty() && !ContentResolver::Get().LevelExists(nextLevel)) {
+			return false;
+		}
+		// What was planned before would replace the level right away
+		_enqueuedPlaylistChange = false;
+
+		LevelInitialization levelInit;
+		PrepareNextLevelInitialization(levelInit);
+		levelInit.LevelName = Death::move(nextLevel);
+		levelInit.LastExitType = ExitType::Normal;
+		HandleLevelChange(Death::move(levelInit));
+		return true;
+	}
+
+	bool MpLevelHandler::StartNextRound()
+	{
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (!serverConfig.Playlist.empty() && serverConfig.PlaylistIndex >= 0) {
+			// Playlist is active: advance to the next entry (wraps around)
+			return SkipInPlaylist();
+		}
+
+		// Otherwise load the level definition's next level (PrepareNextLevelInitialization resolves it
+		// against the current episode). The current round's outcome is intentionally not evaluated.
+		LevelInitialization levelInit;
+		PrepareNextLevelInitialization(levelInit);
+		if (levelInit.LevelName.empty() || !ContentResolver::Get().LevelExists(levelInit.LevelName)) {
+			return false;
+		}
+		LOGD("Skipping to next level \"{}\"", levelInit.LevelName);
+		levelInit.LastExitType = ExitType::Normal;
+		HandleLevelChange(Death::move(levelInit));
+		return true;
+	}
+
+	bool MpLevelHandler::SkipCountdown()
+	{
+		if (_levelState != LevelState::PreGame || _players.size() < _networkManager->GetServerConfiguration().MinPlayerCount) {
+			return false;
+		}
+		_gameTimeLeft = 0.0f;
+		return true;
+	}
+
+	bool MpLevelHandler::CancelPoll()
+	{
+		if (_activePoll == VoteType::None) {
+			return false;
+		}
+		_activePoll = VoteType::None;
+		SendMessageToAllPlayers(ServerMessage(ServerMessageType::PollCancelled));
+		return true;
+	}
+
+	bool MpLevelHandler::PlayPlaylistEntry(std::uint32_t fileIndex)
+	{
+		auto& serverConfig = _networkManager->GetServerConfiguration();
+		for (std::size_t i = 0; i < serverConfig.Playlist.size(); i++) {
+			if (serverConfig.Playlist[i].FileIndex == fileIndex) {
+				if (!ContentResolver::Get().LevelExists(ContentResolver::Get().ResolveLevelName(serverConfig.Playlist[i].LevelName))) {
+					return false;
+				}
+				serverConfig.PlaylistIndex = std::int32_t(i);
+				return ApplyFromPlaylist();
+			}
+		}
+		return false;
+	}
+
+	void MpLevelHandler::OnConfigurationChanged()
+	{
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		SetWelcomeMessage(serverConfig.WelcomeMessage);
+	}
+
+	bool MpLevelHandler::ShowConnectionNotices()
+	{
+		ConnectionNotices notices = _networkManager->TakeConnectionNotices();
+		if ((notices & ConnectionNotices::AdminLoginRefused) != ConnectionNotices::None) {
+			// TRANSLATORS: Warning in the console if the password of an admin was changed on the server, keep /admin as it is
+			_console->WriteLine(UI::MessageLevel::Warning, _("Your saved admin password isn't valid anymore, type /admin to log in again"));
+		}
+		return (notices != ConnectionNotices::None);
 	}
 
 	void MpLevelHandler::SendMessageToAll(StringView message, bool asChatFromServer)
@@ -3922,17 +4600,20 @@ namespace Jazz2::Multiplayer
 		packet.WriteVariableUint32((std::uint32_t)data.size());
 		packet.Write(data.data(), (std::uint32_t)data.size());
 		bool targetFound = false;
-		_networkManager->SendTo([this, toClientID, &targetFound](const Peer& peer) {
+		_networkManager->SendTo([this, toClientID, data, &targetFound](const Peer& peer) {
 			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
 			if (peerDesc == nullptr || !peerDesc->IsAuthenticated || peerDesc->LevelState == PeerLevelState::Unknown) {
 				return false;
 			}
 			std::int64_t clientID = peerDesc->ClientID;
-			if (toClientID > 0) {
-				targetFound |= (clientID == toClientID);
-				return (clientID == toClientID);
+			if (toClientID > 0 ? clientID != toClientID : (toClientID < 0 && clientID == -std::int64_t(toClientID))) {
+				return false;
 			}
-			return (toClientID == 0 || clientID != -std::int64_t(toClientID));
+			targetFound |= (toClientID > 0);
+#if defined(WITH_ANGELSCRIPT)
+			_scripts->AddPacketToSandbox(peerDesc->ClientID, data);
+#endif
+			return true;
 		}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ScriptPacket, packet);
 		// A packet for one client fails when there's no such client
 		return (toClientID <= 0 || targetFound);
@@ -4035,14 +4716,11 @@ namespace Jazz2::Multiplayer
 				// TRANSLATORS: Message shown to all players in Capture the Flag, first {} is player name, second {} is the team color name in English (Blue, Red, Green or Yellow), keep the leading line breaks
 				return _f("\n\n{} took the {} flag!", message.GetText(0), team(1));
 			case ServerMessageType::CtfFlagReturned:
-				// TRANSLATORS: Message shown to all players in Capture the Flag when a dropped flag is returned to its base, {} is the team color name in English (Blue, Red, Green or Yellow), keep the leading line breaks
+				// TRANSLATORS: Message shown to all players in Capture the Flag when the flag carrier dies or leaves, which returns the flag to its base, {} is the team color name in English (Blue, Red, Green or Yellow), keep the leading line breaks
 				return _f("\n\nThe {} flag was returned", team(0));
 			case ServerMessageType::CtfFlagCaptured:
 				// TRANSLATORS: Message shown to all players in Capture the Flag, both {} are team color names in English (Blue, Red, Green or Yellow), keep the leading line breaks
 				return _f("\n\n{} team captured the {} flag!", team(0), team(1));
-			case ServerMessageType::CtfFlagDropped:
-				// TRANSLATORS: Message shown to all players in Capture the Flag when the flag carrier dies, {} is the team color name in English (Blue, Red, Green or Yellow), keep the leading line breaks
-				return _f("\n\nThe {} flag was dropped", team(0));
 			case ServerMessageType::RaceFinishedFirst:
 				// TRANSLATORS: Message shown to all players in a multiplayer race when the first player finishes, first {} is player name, second {} is number of seconds left for the others, keep the line breaks
 				return _f("\n\n{} finished the race!\n{} seconds remaining", message.GetText(0), message.GetNumber(1));
@@ -4173,6 +4851,19 @@ namespace Jazz2::Multiplayer
 			case ServerMessageType::SpectateFocusNotPlaying:
 				// TRANSLATORS: Reply in the console to the /focus command of a server admin, {} is player name
 				return _f("{} is not in the game, spectators can only watch players", message.GetText(0));
+			case ServerMessageType::CommandNotAllowed:
+				// TRANSLATORS: Reply in the console to a command that only some admins can use
+				return _("You aren't allowed to use this command");
+			case ServerMessageType::PrivateMessage:
+				// TRANSLATORS: Message in the console an admin sent only to this player, first {} is name of the admin, second {} is the message, keep \f[...] formatting as it is
+				return _f("\f[c:#907060]{} (only to you):\f[/c] {}", message.GetText(0), message.GetText(1));
+			case ServerMessageType::ChatMuted: {
+				StringView timeLeft = message.GetText(0);
+				StringView reason = message.GetText(1);
+				// TRANSLATORS: Reply in the console if an admin doesn't let the player write messages, {} is the time left (e.g. "1h 30m")
+				String text = (timeLeft.empty() ? String(_("You aren't allowed to write messages here")) : _f("You aren't allowed to write messages here for another {}", timeLeft));
+				return (reason.empty() ? text : String(text + " - "_s + reason));
+			}
 
 			case ServerMessageType::PollStartedRestart:
 				// TRANSLATORS: Message in the console of all players in multiplayer, keep /yes and \f[...] formatting as it is
@@ -4283,6 +4974,7 @@ namespace Jazz2::Multiplayer
 		auto* mpPlayer = static_cast<MpPlayer*>(player);
 		auto peerDesc = mpPlayer->GetPeerDescriptor();
 		std::uint32_t playerIndex = mpPlayer->_playerIndex;
+
 		// A client that doesn't run the script of the level only watches it, by whatever way it would join
 		if ((mode & SpectateMode::Mask) == SpectateMode::None && IsScriptMissingFor(*peerDesc)) {
 			return;
@@ -4295,6 +4987,10 @@ namespace Jazz2::Multiplayer
 		// explicitly, because RemotePlayerOnServer overrides it to return an empty struct.
 		peerDesc->CarryOver = mpPlayer->Player::PrepareLevelCarryOver();
 		peerDesc->HasCarryOver = true;
+		bool wasPlaying = (peerDesc->IsSpectating == SpectateMode::None);
+		if (wasPlaying) {
+			peerDesc->CarriedHealth = (IsCompetitiveRoundRunning() ? std::max<std::int32_t>(player->_health, 0) : 0);
+		}
 
 		// Remove player from active players list
 		for (std::size_t i = 0; i < _players.size(); i++) {
@@ -4344,6 +5040,7 @@ namespace Jazz2::Multiplayer
 		}
 
 		if ((mode & SpectateMode::Mask) != SpectateMode::None) {
+			// Admins aren't marked, a client knows its rights and they can change meanwhile, see IsSpectateFreeCameraAllowed()
 			if (serverConfig.EnableFreeCamera) {
 				peerDesc->IsSpectating |= SpectateMode::FreeCamera;
 			}
@@ -4368,6 +5065,7 @@ namespace Jazz2::Multiplayer
 				Vector3i((std::int32_t)spawnPosition.X, (std::int32_t)spawnPosition.Y, PlayerZ - playerIndex),
 				playerParams));
 			ApplyInitialHealth(ptr);
+			ApplyCarriedHealth(ptr);
 
 			// This used to be assigned to the previous (destroyed) actor, so the new one kept the default and could
 			// always move - a spectator revived when a round starts (typically everyone who finished the previous
@@ -4389,6 +5087,11 @@ namespace Jazz2::Multiplayer
 		}
 
 		peerDesc->Player = ptr;
+		// The last position is the one of the previous actor
+		peerDesc->AntiCheat.Movement.Reset();
+		for (auto& move : peerDesc->AntiCheat.UnexplainedMoves) {
+			move.CanBeReturned = false;
+		}
 		_players.push_back(ptr);
 
 		_suppressRemoting = true;
@@ -4482,6 +5185,14 @@ namespace Jazz2::Multiplayer
 			ptr->SetInvulnerability(serverConfig.SpawnInvulnerableSecs * FrameTimer::FramesPerSecond, Actors::Player::InvulnerableType::Blinking);
 		}
 
+		if (wasPlaying && (mode & SpectateMode::Mask) != SpectateMode::None && _levelState == LevelState::Running) {
+			// What the others need to win doesn't stay with a spectator
+			DropAllTreasure(*peerDesc, playerPos);
+			if (_gameMode != nullptr) {
+				_gameMode->OnPlayerLeft(*this);
+			}
+		}
+
 		if DEATH_UNLIKELY(_levelState == LevelState::WaitingForMinPlayers) {
 			// Spectators don't count towards the minimum, so this changes how many players are still missing. Only a
 			// joining or leaving peer updated it before, so a spectator who joined the game didn't start the round.
@@ -4497,14 +5208,10 @@ namespace Jazz2::Multiplayer
 		}
 
 		if (_isServer) {
-			// Collected first, the peer map stays locked while iterating and SetPlayerSpectateMode() looks up peers
-			SmallVector<std::pair<Peer, std::shared_ptr<PeerDescriptor>>, 4> localPeers;
-			for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
-				if (!peerDesc->RemotePeer && peerDesc->Player) {
-					localPeers.emplace_back(playerPeer, peerDesc);
+			for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
+				if (peerDesc->RemotePeer) {
+					continue;
 				}
-			}
-			for (auto& [playerPeer, peerDesc] : localPeers) {
 				// The same rules as for a remote player (see HandleClientPacketPlayerSpectateRequest())
 				bool isSpectating = ((peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
 				if (peerDesc->Player == nullptr || enable == isSpectating || (!enable && !CanLeaveSpectateMode(playerPeer, *peerDesc))) {
@@ -4522,7 +5229,7 @@ namespace Jazz2::Multiplayer
 
 	bool MpLevelHandler::IsSpectating()
 	{
-		for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+		for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 			if (!peerDesc->RemotePeer && peerDesc->Player) {
 				return (peerDesc->IsSpectating != SpectateMode::None);
 			}
@@ -4567,19 +5274,24 @@ namespace Jazz2::Multiplayer
 
 	StringView MpLevelHandler::GetSpectateFollowPlayerName() const
 	{
-		if (_spectateFollowActorId == SpectateFreeCamera) {
+		return GetSpectatablePlayerName(_spectateFollowActorId);
+	}
+
+	StringView MpLevelHandler::GetSpectatablePlayerName(std::uint32_t actorId) const
+	{
+		if (actorId == SpectateFreeCamera) {
 			return {};
 		}
 
 		if (_isServer) {
 			for (auto* player : _players) {
-				if (player->_playerIndex == _spectateFollowActorId) {
+				if ((std::uint32_t)player->_playerIndex == actorId) {
 					auto peerDesc = static_cast<const MpPlayer*>(player)->GetPeerDescriptor();
 					return (peerDesc != nullptr ? StringView(peerDesc->PlayerName) : StringView{});
 				}
 			}
 		} else {
-			auto it = _playerNames.find(_spectateFollowActorId);
+			auto it = _playerNames.find(actorId);
 			if (it != _playerNames.end()) {
 				return it->second.Name;
 			}
@@ -4590,25 +5302,58 @@ namespace Jazz2::Multiplayer
 
 	std::uint8_t MpLevelHandler::GetSpectateFollowPlayerTeam() const
 	{
-		if (_spectateFollowActorId == SpectateFreeCamera) {
+		return GetSpectatablePlayerTeam(_spectateFollowActorId);
+	}
+
+	std::uint8_t MpLevelHandler::GetSpectatablePlayerTeam(std::uint32_t actorId) const
+	{
+		if (actorId == SpectateFreeCamera) {
 			return 0;
 		}
 
 		if (_isServer) {
 			for (auto* player : _players) {
-				if (player->_playerIndex == _spectateFollowActorId) {
+				if ((std::uint32_t)player->_playerIndex == actorId) {
 					auto peerDesc = static_cast<const MpPlayer*>(player)->GetPeerDescriptor();
 					return (peerDesc != nullptr ? peerDesc->Team : (std::uint8_t)0);
 				}
 			}
 		} else {
-			auto it = _playerNames.find(_spectateFollowActorId);
+			auto it = _playerNames.find(actorId);
 			if (it != _playerNames.end()) {
 				return it->second.Team;
 			}
 		}
 
 		return 0;
+	}
+
+	void MpLevelHandler::GetSpectatablePlayerState(std::uint32_t actorId, bool& isBusy, std::uint8_t& modeFlags) const
+	{
+		constexpr RemotePlayerOnServer::PlayerFlags BusyFlags = RemotePlayerOnServer::PlayerFlags::InMenu | RemotePlayerOnServer::PlayerFlags::InConsole;
+
+		isBusy = false;
+		modeFlags = 0;
+		if (_isServer) {
+			for (auto* player : _players) {
+				if ((std::uint32_t)player->_playerIndex == actorId) {
+					auto peerDesc = static_cast<const MpPlayer*>(player)->GetPeerDescriptor();
+					if (peerDesc != nullptr) {
+						modeFlags = peerDesc->ModeFlags;
+					}
+					if (auto* remotePlayer = runtime_cast<RemotePlayerOnServer>(player)) {
+						isBusy = ((remotePlayer->Flags & BusyFlags) != RemotePlayerOnServer::PlayerFlags::None);
+					}
+					break;
+				}
+			}
+		} else {
+			auto it = _playerNames.find(actorId);
+			if (it != _playerNames.end()) {
+				isBusy = ((it->second.Flags & 0x01) != 0);
+				modeFlags = it->second.ModeFlags;
+			}
+		}
 	}
 
 	bool MpLevelHandler::TryGetSpectatablePlayerPos(std::uint32_t actorId, Vector2f& pos) const
@@ -4620,7 +5365,9 @@ namespace Jazz2::Multiplayer
 				}
 				auto peerDesc = static_cast<const MpPlayer*>(player)->GetPeerDescriptor();
 				if (peerDesc != nullptr && peerDesc->IsSpectating == SpectateMode::None) {
-					pos = player->GetPos();
+					// Where it's drawn
+					auto* remotePlayer = runtime_cast<RemotePlayerOnServer>(player);
+					pos = (remotePlayer != nullptr ? remotePlayer->GetDisplayPos() : player->GetPos());
 					return true;
 				}
 				break;
@@ -4706,6 +5453,37 @@ namespace Jazz2::Multiplayer
 		_spectateFollowActorId = (next == count ? SpectateFreeCamera : candidates[next]);
 	}
 
+#if defined(WITH_ADMIN_PANEL)
+	bool MpLevelHandler::WatchPlayer(std::uint32_t actorId)
+	{
+		Vector2f pos;
+		if (!IsSpectateAvailable() || !TryGetSpectatablePlayerPos(actorId, pos)) {
+			return false;
+		}
+		_spectateWantedActorId = actorId;
+		// Does nothing if the player spectates already
+		RequestSpectateMode(true);
+		return true;
+	}
+
+	void MpLevelHandler::UpdateWantedSpectate()
+	{
+		if (_spectateWantedActorId == SpectateFreeCamera || _players.empty()) {
+			return;
+		}
+		// A client learns from the server that it spectates
+		for (auto* player : _players) {
+			auto* mpPlayer = static_cast<MpPlayer*>(player);
+			auto peerDesc = mpPlayer->GetPeerDescriptor();
+			if (IsLocalPlayer(player) && peerDesc != nullptr && (peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None) {
+				_spectateFollowActorId = _spectateWantedActorId;
+				_spectateWantedActorId = SpectateFreeCamera;
+				break;
+			}
+		}
+	}
+#endif
+
 	void MpLevelHandler::RequestJoinFromSpectate(Actors::Player* player)
 	{
 		if (!_isServer) {
@@ -4717,10 +5495,9 @@ namespace Jazz2::Multiplayer
 		// Deferred, it's called while the actors are updated and it replaces the actor of the player
 		std::int32_t playerIndex = player->_playerIndex;
 		InvokeAsync([this, playerIndex]() {
-			// Looked up first, the peer map stays locked while iterating and SetPlayerSpectateMode() looks up peers
 			Peer localPeer;
 			std::shared_ptr<PeerDescriptor> localPeerDesc;
-			for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 				if (!peerDesc->RemotePeer && peerDesc->Player != nullptr && peerDesc->Player->_playerIndex == playerIndex) {
 					localPeer = playerPeer;
 					localPeerDesc = peerDesc;
@@ -4734,12 +5511,17 @@ namespace Jazz2::Multiplayer
 		});
 	}
 
+	bool MpLevelHandler::HasAdminFreeCamera(const PeerDescriptor& peerDesc) const
+	{
+		return (HasAdminRights(peerDesc.Rights, AdminRights::Spectate) || (_isServer && !peerDesc.RemotePeer));
+	}
+
 	bool MpLevelHandler::IsSpectateFreeCameraAllowed(const Actors::Player* player) const
 	{
 		auto peerDesc = static_cast<const MpPlayer*>(player)->GetPeerDescriptor();
 		// Until the spectate state arrives from the server, nothing is known about the flag
 		if (peerDesc == nullptr || (peerDesc->IsSpectating & SpectateMode::Mask) == SpectateMode::None ||
-			(peerDesc->IsSpectating & SpectateMode::FreeCamera) != SpectateMode::None) {
+			(peerDesc->IsSpectating & SpectateMode::FreeCamera) != SpectateMode::None || HasAdminFreeCamera(*peerDesc)) {
 			return true;
 		}
 
@@ -4802,6 +5584,16 @@ namespace Jazz2::Multiplayer
 			SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::ScriptsDisabledHelp));
 			return false;
 		}
+		if (_levelState == LevelState::Running && peerDesc.Player != nullptr && IsPlayerEliminated(peerDesc.Player)) {
+			// Out until the next round, whichever way the player started spectating
+			SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::CannotJoinNow));
+			return false;
+		}
+		if (peerDesc.RespawnCooldownFrames > 0.0f) {
+			// Every respawn is protected for a while, so they can't be chained
+			SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::CannotJoinNow));
+			return false;
+		}
 		if ((peerDesc.IsSpectating & SpectateMode::Mask) != SpectateMode::Forced) {
 			return true;
 		}
@@ -4816,6 +5608,30 @@ namespace Jazz2::Multiplayer
 			return false;
 		}
 		return true;
+	}
+
+	bool MpLevelHandler::IsCompetitiveRoundRunning() const
+	{
+		return (_levelState == LevelState::Running && _networkManager->GetServerConfiguration().GameMode != MpGameMode::Cooperation);
+	}
+
+	void MpLevelHandler::StartRespawnCooldown(PeerDescriptor& peerDesc) const
+	{
+		constexpr float MinRoundCooldownSecs = 10.0f;
+		// Nothing is gained by it out of a round, but each respawn still creates a new player for everybody
+		constexpr float MinCooldownSecs = 1.0f;
+		float invulnerableSecs = (float)_networkManager->GetServerConfiguration().SpawnInvulnerableSecs;
+		peerDesc.RespawnCooldownFrames = (IsCompetitiveRoundRunning() ? std::max(MinRoundCooldownSecs, invulnerableSecs * 2.0f)
+			: MinCooldownSecs) * FrameTimer::FramesPerSecond;
+	}
+
+	void MpLevelHandler::ApplyCarriedHealth(MpPlayer* player)
+	{
+		auto peerDesc = player->GetPeerDescriptor();
+		if (peerDesc->CarriedHealth > 0 && IsCompetitiveRoundRunning()) {
+			player->_health = std::min(player->_health, peerDesc->CarriedHealth);
+		}
+		peerDesc->CarriedHealth = 0;
 	}
 
 	void MpLevelHandler::MoveIdlePlayerToSpectate(const Peer& peer)
@@ -4876,7 +5692,7 @@ namespace Jazz2::Multiplayer
 		std::uint32_t actorId = SpectateFreeCamera;
 		String playerName;
 		bool isPlaying = false;
-		for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+		for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 			if (peerDesc->Player != nullptr && (playerIndex >= 0 ? (peerDesc->Player->_playerIndex == playerIndex) : (peerDesc->PlayerName == arg))) {
 				actorId = (std::uint32_t)peerDesc->Player->_playerIndex;
 				playerName = peerDesc->PlayerName;
@@ -4905,7 +5721,7 @@ namespace Jazz2::Multiplayer
 
 		// The admins keep their own camera, one of them set the focus. Players of the server are its admins too.
 		auto peerDesc = static_cast<const MpPlayer*>(player)->GetPeerDescriptor();
-		if (peerDesc == nullptr || peerDesc->IsAdmin || (_isServer && !peerDesc->RemotePeer)) {
+		if (peerDesc == nullptr || peerDesc->IsAdmin() || HasAdminFreeCamera(*peerDesc)) {
 			return false;
 		}
 
@@ -4932,346 +5748,578 @@ namespace Jazz2::Multiplayer
 		_inGameLobby->Show();
 	}
 
-	bool MpLevelHandler::OnPeerDisconnected(const Peer& peer)
+	bool MpLevelHandler::OnPeerDisconnected(const Peer& peer, Reason reason)
+	{
+		if (!_isServer) {
+			return false;
+		}
+
+		if (auto peerDesc = _networkManager->GetPeerDescriptor(peer)) {
+			// Stops everything that still works for the peer, the rest belongs to the main thread
+			bool wasAuthenticated = peerDesc->IsAuthenticated.exchange(false);
+			InvokeAsync([this, peer, peerDesc = Death::move(peerDesc), reason, wasAuthenticated]() {
+				RemovePeer(peer, peerDesc, reason, wasAuthenticated);
+			});
+		}
+		return true;
+	}
+
+	void MpLevelHandler::RemovePeer(const Peer& peer, const std::shared_ptr<PeerDescriptor>& peerDesc, Reason reason, bool wasAuthenticated)
 	{
 		constexpr Vector2f OutOfBounds = Vector2f(-1000000.0f, -1000000.0f);
 
-		if (_isServer) {
-			if (auto peerDesc = _networkManager->GetPeerDescriptor(peer)) {
-				bool wasAuthenticated = peerDesc->IsAuthenticated;
-				peerDesc->IsAuthenticated = false;
-				peerDesc->LevelState = PeerLevelState::Unknown;
-
-				// A peer that never authenticated (e.g. kicked for an incompatible version or a wrong password) was
-				// never announced as connected and has no name yet, so its leaving is not announced either
-				if (wasAuthenticated) {
-					InvokeAsync([this, peerDesc]() mutable {
-						// TRANSLATORS: Message in the console in multiplayer, {} is player name, keep \f[...] formatting as it is
-						_console->WriteLine(UI::MessageLevel::Info, _f("\f[c:#d0705d]{}\f[/c] disconnected", peerDesc->PlayerName));
-					});
-
-					MemoryStream packet(10 + peerDesc->PlayerName.size());
-					packet.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::Disconnected);
-					packet.WriteVariableUint64(peer.GetId());
-					packet.WriteValue<std::uint8_t>((std::uint8_t)peerDesc->PlayerName.size());
-					packet.Write(peerDesc->PlayerName.data(), (std::uint32_t)peerDesc->PlayerName.size());
-
-					_networkManager->SendTo([otherPeer = peer](const Peer& peer) {
-						return (peer != otherPeer);
-					}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PeerSetProperty, packet);
-				}
-
-				if (MpPlayer* player = peerDesc->Player) {
-					std::int32_t playerIndex = player->_playerIndex;
-					Vector2f pos = player->_pos;
-
-					// Snapshot the player's progression so it can be restored if the peer reconnects within the
-					// retention window (NetworkManager keeps the descriptor by unique player ID after disconnect).
-					// Call Player::PrepareLevelCarryOver() directly - RemotePlayerOnServer overrides it to return an
-					// empty struct, but the server tracks the real score/lives/weapons for it.
-					peerDesc->CarryOver = player->Player::PrepareLevelCarryOver();
-					peerDesc->HasCarryOver = true;
-					peerDesc->DisconnectedSince = TimeStamp::Now();
-
-					for (std::size_t i = 0; i < _players.size(); i++) {
-						if (_players[i] == player) {
-							_players.eraseUnordered(i);
-							break;
-						}
-					}
-#if defined(WITH_ANGELSCRIPT)
-					if (_scripts != nullptr) {
-						_scripts->OnPlayerRemoved(player);
-					}
-#endif
-
-					// Move the player out of the bounds to avoid triggering events
-					player->_pos = OutOfBounds;
-					// ... including everything on the way there, which the swept collision tests would
-					// otherwise walk through
-					player->ResetPathTracking();
-					player->SetState(Actors::ActorState::IsDestroyed, true);
-
-					MemoryStream packet(4);
-					packet.WriteVariableUint32(playerIndex);
-
-					_networkManager->SendTo([otherPeer = peer](const Peer& peer) {
-						return (peer != otherPeer);
-					}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::DestroyRemoteActor, packet);
-
-					InvokeAsync([this, playerIndex]() {
-						ForgetReplicatedActor((std::uint32_t)playerIndex);
-					});
-
-					const auto& serverConfig = _networkManager->GetServerConfiguration();
-					if (_levelState == LevelState::WaitingForMinPlayers) {
-						std::int32_t playerCount = GetNonSpectatePlayerCount();
-						_waitingForPlayerCount = (std::int32_t)serverConfig.MinPlayerCount - playerCount;
-						InvokeAsync([this]() {
-							SendLevelStateToAllPlayers();
-						});
-					} else if (_levelState == LevelState::Running && (serverConfig.GameMode == MpGameMode::TreasureHunt || serverConfig.GameMode == MpGameMode::TeamTreasureHunt)) {
-						// Drop all collected treasure
-						if (serverConfig.GameMode == MpGameMode::TreasureHunt || serverConfig.GameMode == MpGameMode::TeamTreasureHunt) {
-							std::uint32_t treasureLost = peerDesc->TreasureCollected;
-							if (treasureLost > 0) {
-								peerDesc->TreasureCollected = 0;
-
-								InvokeAsync([this, treasureLost, pos]() {
-									for (std::uint32_t i = 0; i < treasureLost; i++) {
-										float dir = (Random().NextBool() ? -1.0f : 1.0f);
-										float force = Random().Next(10.0f, 20.0f);
-										Vector3f spawnPos = Vector3f(pos.X, pos.Y, MainPlaneZ);
-										std::uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] = { 0, 0x04 };
-										auto actor = _eventSpawner.SpawnEvent(EventType::Gem, spawnParams, Actors::ActorState::None, spawnPos.As<std::int32_t>());
-										if (actor != nullptr) {
-											actor->AddExternalForce(dir * force, force);
-											AddActor(actor);
-										}
-									}
-								});
-							}
-						}
-
-						if (_autoWeightTreasure) {
-							SynchronizeGameMode();
-						}
-					}
-
-					// A player leaving a team mode can unbalance the teams; rebalance if enabled
-					if (_levelState == LevelState::Running && IsTeamGameMode(serverConfig.GameMode)) {
-						InvokeAsync([this]() {
-							RebalanceTeams(false);
-						});
-					}
-
-					// A player leaving mid-round can satisfy a win condition (last-man-standing elimination, or a team
-					// being emptied), which is otherwise only re-checked on kills/laps/captures
-					if (_levelState == LevelState::Running) {
-						InvokeAsync([this]() {
-							CheckGameEnds();
-						});
-					}
-
-					if (_activeBoss != nullptr && _nextLevelType == ExitType::None) {
-						// If a boss is active and the last player left, roll everything back
-						bool anyoneAlive = false;
-						for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
-							if (peerDesc->Player && peerDesc->Player != player && peerDesc->Player->_health > 0) {
-								anyoneAlive = true;
-								break;
-							}
-						}
-
-						if (!anyoneAlive) {
-							Vector2f checkpointPos = player->_checkpointPos;
-							InvokeAsync([this, player, checkpointPos]() {
-								if (_activeBoss->OnPlayerDied()) {
-									_activeBoss = nullptr;
-								}
-
-								LimitCameraView(nullptr, checkpointPos, 0, 0);
-
-								LOGI("Rolling back to checkpoint");
-								for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
-									if (peerDesc->Player && peerDesc->Player != player) {
-										peerDesc->Player->Respawn(checkpointPos);
-
-										if (peerDesc->RemotePeer) {
-											peerDesc->LastUpdated = UINT64_MAX;
-											static_cast<PlayerOnServer*>(peerDesc->Player)->_canTakeDamage = false;
-
-											MemoryStream packet2(12);
-											packet2.WriteVariableUint32(peerDesc->Player->_playerIndex);
-											packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(checkpointPos.X * 512.0f));
-											packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(checkpointPos.Y * 512.0f));
-											_networkManager->SendTo(peerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerRespawn, packet2);
-										}
-									}
-								}
-
-								RollbackLevelState();
-								BeginPlayMusic(_musicDefaultPath);
-							});
-						}
-					}
-				}
-
-				CalculatePositionInRound();
-			}
-			return true;
+		auto& antiCheat = peerDesc->AntiCheat;
+		if (wasAuthenticated && !antiCheat.Kicked && antiCheat.Suspicion > 0.0f) {
+			// Otherwise leaving and joining again would be enough to get rid of it
+			float elapsedSecs = (GetAntiCheatTimeMs() - antiCheat.SuspicionUpdatedMs) / 1000.0f;
+			_networkManager->RememberSuspicion(*peerDesc, antiCheat.Suspicion - elapsedSecs * PeerDescriptor::SuspicionDecayPerSec, false);
 		}
 
-		return false;
+		peerDesc->LevelState = PeerLevelState::Unknown;
+		if (wasAuthenticated && peerDesc->JoinAnnounced) {
+			if (auto* administration = _networkManager->GetAdministration()) {
+				administration->OnPeerLeft(*peerDesc);
+			}
+		}
+
+		// A peer that never authenticated (e.g. kicked for an incompatible version or a wrong password) was
+		// never announced as connected and has no name yet, so its leaving is not announced either
+		if (wasAuthenticated && peerDesc->JoinAnnounced) {
+			// TRANSLATORS: Message in the console in multiplayer, {} is player name, keep \f[...] formatting as it is
+			_console->WriteLine(UI::MessageLevel::Info, _f("\f[c:#d0705d]{}\f[/c] disconnected", peerDesc->PlayerName));
+
+			MemoryStream packet(10 + peerDesc->PlayerName.size());
+			packet.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::Disconnected);
+			packet.WriteVariableUint64(peerDesc->ClientID);
+			packet.WriteValue<std::uint8_t>((std::uint8_t)peerDesc->PlayerName.size());
+			packet.Write(peerDesc->PlayerName.data(), (std::uint32_t)peerDesc->PlayerName.size());
+
+			_networkManager->SendTo([this](const Peer& otherPeer) {
+				auto otherPeerDesc = _networkManager->GetPeerDescriptor(otherPeer);
+				return (otherPeerDesc && otherPeerDesc->IsAuthenticated);
+			}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PeerSetProperty, packet);
+		}
+
+		MpPlayer* player = peerDesc->Player;
+		if (player == nullptr) {
+			peerDesc->RemotePeer = {};
+			CalculatePositionInRound();
+			return;
+		}
+
+		std::int32_t playerIndex = player->_playerIndex;
+		Vector2f pos = player->_pos;
+
+		// Snapshot the player's progression so it can be restored if the peer reconnects within the
+		// retention window (NetworkManager keeps the descriptor by unique player ID after disconnect).
+		// Call Player::PrepareLevelCarryOver() directly - RemotePlayerOnServer overrides it to return an
+		// empty struct, but the server tracks the real score/lives/weapons for it.
+		peerDesc->CarryOver = player->Player::PrepareLevelCarryOver();
+		peerDesc->HasCarryOver = true;
+		if (peerDesc->IsSpectating == SpectateMode::None) {
+			peerDesc->CarriedHealth = std::max<std::int32_t>(player->_health, 0);
+		}
+
+		for (std::size_t i = 0; i < _players.size(); i++) {
+			if (_players[i] == player) {
+				_players.eraseUnordered(i);
+				break;
+			}
+		}
+#if defined(WITH_ANGELSCRIPT)
+		if (_scripts != nullptr) {
+			_scripts->OnPlayerRemoved(player);
+		}
+#endif
+
+		// Move the player out of the bounds to avoid triggering events
+		player->_pos = OutOfBounds;
+		// ... including everything on the way there, which the swept collision tests would
+		// otherwise walk through
+		player->ResetPathTracking();
+		player->SetState(Actors::ActorState::IsDestroyed, true);
+
+		MemoryStream packet(4);
+		packet.WriteVariableUint32(playerIndex);
+
+		_networkManager->SendTo([this](const Peer& otherPeer) {
+			auto otherPeerDesc = _networkManager->GetPeerDescriptor(otherPeer);
+			return (otherPeerDesc && otherPeerDesc->LevelState >= PeerLevelState::LevelSynchronized);
+		}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::DestroyRemoteActor, packet);
+
+		ForgetReplicatedActor((std::uint32_t)playerIndex);
+
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (_levelState == LevelState::WaitingForMinPlayers) {
+			_waitingForPlayerCount = (std::int32_t)serverConfig.MinPlayerCount - GetNonSpectatePlayerCount();
+			SendLevelStateToAllPlayers();
+		} else if (_levelState == LevelState::Running) {
+			DropAllTreasure(*peerDesc, pos);
+		}
+
+		Vector2f checkpointPos = player->_checkpointPos;
+
+		// The actor is destroyed at the end of the frame, so nothing may reach it through the descriptor anymore
+		peerDesc->Player = nullptr;
+		peerDesc->RemotePeer = {};
+		_networkManager->RetainDisconnectedPeer(peerDesc, reason);
+
+		if (_levelState == LevelState::Running) {
+			// A player leaving a team mode can unbalance the teams; rebalance if enabled
+			if (IsTeamGameMode(serverConfig.GameMode)) {
+				RebalanceTeams(false);
+			}
+			// A player leaving mid-round can satisfy a win condition (last-man-standing elimination, or a team
+			// being emptied), which is otherwise only re-checked on kills/laps/captures
+			if (_gameMode != nullptr) {
+				_gameMode->OnPlayerLeft(*this);
+			}
+			CheckGameEnds();
+		}
+
+		if (_activeBoss != nullptr && _nextLevelType == ExitType::None) {
+			// If a boss is active and the last player left, roll everything back
+			bool anyoneAlive = false;
+			for (auto* otherPlayer : _players) {
+				if (otherPlayer->_health > 0) {
+					anyoneAlive = true;
+					break;
+				}
+			}
+
+			if (!anyoneAlive) {
+				if (_activeBoss->OnPlayerDied()) {
+					_activeBoss = nullptr;
+				}
+
+				LimitCameraView(nullptr, checkpointPos, 0, 0);
+
+				LOGI("Rolling back to checkpoint");
+				for (auto& [otherPeer, otherPeerDesc] : _networkManager->GetPeers()) {
+					if (otherPeerDesc->Player) {
+						otherPeerDesc->Player->Respawn(checkpointPos);
+
+						if (otherPeerDesc->RemotePeer) {
+							SuspendPlayerUpdates(*otherPeerDesc, checkpointPos);
+							static_cast<PlayerOnServer*>(otherPeerDesc->Player)->_canTakeDamage = false;
+
+							MemoryStream packet2(12);
+							packet2.WriteVariableUint32(otherPeerDesc->Player->_playerIndex);
+							packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(checkpointPos.X * 512.0f));
+							packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(checkpointPos.Y * 512.0f));
+							_networkManager->SendTo(otherPeerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerRespawn, packet2);
+						}
+					}
+				}
+
+				RollbackLevelState();
+				BeginPlayMusic(_musicDefaultPath);
+			}
+		}
+
+		CalculatePositionInRound();
 	}
 
+	void MpLevelHandler::DropAllTreasure(PeerDescriptor& peerDesc, Vector2f pos)
+	{
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (serverConfig.GameMode != MpGameMode::TreasureHunt && serverConfig.GameMode != MpGameMode::TeamTreasureHunt) {
+			return;
+		}
+
+		std::uint32_t treasureLost = peerDesc.TreasureCollected;
+		peerDesc.TreasureCollected = 0;
+		for (std::uint32_t i = 0; i < treasureLost; i++) {
+			float dir = (Random().NextBool() ? -1.0f : 1.0f);
+			float force = Random().NextFloat(10.0f, 20.0f);
+			Vector3f spawnPos = Vector3f(pos.X, pos.Y, MainPlaneZ);
+			std::uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] = { 0, 0x04 };
+			auto actor = _eventSpawner.SpawnEvent(EventType::Gem, spawnParams, Actors::ActorState::None, spawnPos.As<std::int32_t>());
+			if (actor != nullptr) {
+				actor->AddExternalForce(dir * force, force);
+				AddActor(actor);
+			}
+		}
+
+		if (_autoWeightTreasure) {
+			SynchronizeGameMode();
+		}
+	}
+
+	void MpLevelHandler::OnReplacing()
+	{
+		// Also stops the streaming of assets, whose packets would otherwise mix with those of the next level
+		*_ignorePackets = true;
+
+		LevelHandler::OnReplacing();
+
+		// The next level releases the graphics used here, but another thread can still hold this one for a while, so nothing
+		// of it can be updated or drawn anymore
+		_rootNode->SetParent(nullptr);
+		for (auto& viewport : _assignedViewports) {
+			if (viewport->_combineRenderer != nullptr) {
+				viewport->_combineRenderer->SetParent(nullptr);
+			}
+		}
+		if (_hud != nullptr) {
+			_hud->SetParent(nullptr);
+		}
+		if (_console != nullptr) {
+			_console->SetParent(nullptr);
+		}
+	}
 
 	bool MpLevelHandler::OnPacketReceived(const Peer& peer, std::uint8_t channelId, std::uint8_t packetType, ArrayView<const std::uint8_t> data)
 	{
-		if DEATH_UNLIKELY(_ignorePackets) {
+		if DEATH_UNLIKELY(*_ignorePackets) {
 			// IRootController is probably going to load a new level in a moment, so ignore all packets now
 			return false;
 		}
 
 		if (_isServer) {
-			// Basic per-peer flood mitigation: drop packets from a peer that exceeds a generous rate within a 1s
-			// window. Legit clients stay far under this (position updates are ~30/s), so it only trips on a flood.
-			// Runs on the single network thread, so these per-peer counters need no additional lock.
-			constexpr std::uint32_t MaxPacketsPerPeerPerSecond = 300;
-			if (auto floodPeerDesc = _networkManager->GetPeerDescriptor(peer)) {
-				Clock& c = nCine::clock();
-				std::uint64_t nowMs = c.Now() * 1000 / c.GetFrequency();
-				if (nowMs - floodPeerDesc->PacketRateWindowStart >= 1000) {
-					floodPeerDesc->PacketRateWindowStart = nowMs;
-					floodPeerDesc->PacketRateCount = 0;
-				}
-				floodPeerDesc->PacketRateCount++;
-				if (floodPeerDesc->PacketRateCount > MaxPacketsPerPeerPerSecond) {
-					if (floodPeerDesc->PacketRateCount == MaxPacketsPerPeerPerSecond + 1) {
-						LOGW("Peer \"{}\" [{}] exceeded the packet rate limit, dropping further packets this second", floodPeerDesc->PlayerName, peer);
-					}
-					return true;
-				}
+			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+			if DEATH_UNLIKELY(peerDesc == nullptr || !peerDesc->IsAuthenticated) {
+				// Only a ping and the authentication are accepted before that, NetworkManager handles both
+				return true;
 			}
 
-			switch ((ClientPacketType)packetType) {
-				case ClientPacketType::Rpc: return HandleClientPacketRpc(peer, data);
-				case ClientPacketType::Auth: return HandleClientPacketAuth(peer, data);
-				case ClientPacketType::LevelReady: return HandleClientPacketLevelReady(peer, data);
-				case ClientPacketType::ChatMessage: return HandleClientPacketChatMessage(peer, data);
-				case ClientPacketType::ScriptPacket: return HandleClientPacketScriptPacket(peer, data);
-				case ClientPacketType::ValidateAssetsResponse: return HandleClientPacketValidateAssetsResponse(peer, data);
-				case ClientPacketType::PlayerReady: return HandleClientPacketPlayerReady(peer, data);
-				case ClientPacketType::ForceResyncActors: return HandleClientPacketForceResyncActors(peer, data);
-				case ClientPacketType::PlayerUpdate: return HandleClientPacketPlayerUpdate(peer, data);
-				case ClientPacketType::PlayerKeyPress: return HandleClientPacketPlayerKeyPress(peer, data);
-				case ClientPacketType::PlayerChangeWeaponRequest: return HandleClientPacketPlayerChangeWeaponRequest(peer, data);
-				case ClientPacketType::PlayerSpectateRequest: return HandleClientPacketPlayerSpectateRequest(peer, data);
-				case ClientPacketType::PlayerChangeCharacter: return HandleClientPacketPlayerChangeCharacter(peer, data);
-				case ClientPacketType::PlayerChangeTeamRequest: return HandleClientPacketPlayerChangeTeamRequest(peer, data);
-				case ClientPacketType::PlayerAckWarped: return HandleClientPacketPlayerAckWarped(peer, data);
-				case ClientPacketType::PlayerScriptedFire: return HandleClientPacketPlayerScriptedFire(peer, data);
-				case ClientPacketType::PlayerScriptedHit: return HandleClientPacketPlayerScriptedHit(peer, data);
+			// Everything a client can change belongs to the main thread, the buffer is freed as soon as this returns
+			Array<std::uint8_t> buffer{NoInit, data.size()};
+			if (!data.empty()) {
+				std::memcpy(buffer.data(), data.data(), data.size());
 			}
-		} else {
-			switch ((ServerPacketType)packetType) {
-				case ServerPacketType::Rpc: return HandleServerPacketRpc(peer, data);
-				case ServerPacketType::PeerSetProperty: return HandleServerPacketPeerSetProperty(peer, data);
-				case ServerPacketType::LoadLevel: return HandleServerPacketLoadLevel(peer, data);
-				case ServerPacketType::LevelSetProperty: return HandleServerPacketLevelSetProperty(peer, data);
-				case ServerPacketType::ShowInGameLobby: return HandleServerPacketShowInGameLobby(peer, data);
-				case ServerPacketType::FadeOut: return HandleServerPacketFadeOut(peer, data);
-				case ServerPacketType::PlaySfx: return HandleServerPacketPlaySfx(peer, data);
-				case ServerPacketType::PlayCommonSfx: return HandleServerPacketPlayCommonSfx(peer, data);
-				case ServerPacketType::ServerMessage: return HandleServerPacketServerMessage(peer, data);
-				case ServerPacketType::ChatMessage: return HandleServerPacketChatMessage(peer, data);
-				case ServerPacketType::ScriptPacket: return HandleServerPacketScriptPacket(peer, data);
-				case ServerPacketType::SyncTileMap: return HandleServerPacketSyncTileMap(peer, data);
-				case ServerPacketType::SetTrigger: return HandleServerPacketSetTrigger(peer, data);
-				case ServerPacketType::AdvanceTileAnimation: return HandleServerPacketAdvanceTileAnimation(peer, data);
-				case ServerPacketType::CreateDebris: return HandleServerPacketCreateDebris(peer, data);
-				case ServerPacketType::CreateEffect: return HandleServerPacketCreateEffect(peer, data);
-				case ServerPacketType::PlayScriptEffect: return HandleServerPacketPlayScriptEffect(peer, data);
-				case ServerPacketType::StopSfx: return HandleServerPacketStopSfx(peer, data);
-				case ServerPacketType::CreateControllablePlayer: return HandleServerPacketCreateControllablePlayer(peer, data);
-				case ServerPacketType::CreateRemoteActor: return HandleServerPacketCreateRemoteActor(peer, data);
-				case ServerPacketType::CreateMirroredActor: return HandleServerPacketCreateMirroredActor(peer, data);
-				case ServerPacketType::DestroyRemoteActor: return HandleServerPacketDestroyRemoteActor(peer, data);
-				case ServerPacketType::UpdateAllActors: return HandleServerPacketUpdateAllActors(peer, data);
-				case ServerPacketType::ChangeRemoteActorMetadata: return HandleServerPacketChangeRemoteActorMetadata(peer, data);
-				case ServerPacketType::MarkRemoteActorAsPlayer: return HandleServerPacketMarkRemoteActorAsPlayer(peer, data);
-				case ServerPacketType::UpdatePositionsInRound: return HandleServerPacketUpdatePositionsInRound(peer, data);
-				case ServerPacketType::SyncMinimapTrack: return HandleServerPacketSyncMinimapTrack(peer, data);
-				case ServerPacketType::SyncTeamScores: return HandleServerPacketSyncTeamScores(peer, data);
-				case ServerPacketType::SyncScoreboard: return HandleServerPacketSyncScoreboard(peer, data);
-				case ServerPacketType::SyncRoundResults: return HandleServerPacketSyncRoundResults(peer, data);
-				case ServerPacketType::SyncGameModeObjects: return HandleServerPacketSyncGameModeObjects(peer, data);
-				case ServerPacketType::UpdateObjectDraws: return HandleServerPacketUpdateObjectDraws(peer, data);
-				case ServerPacketType::PlayerSetProperty: return HandleServerPacketPlayerSetProperty(peer, data);
-				case ServerPacketType::PlayerResetProperties: return HandleServerPacketPlayerResetProperties(peer, data);
-				case ServerPacketType::PlayerRespawn: return HandleServerPacketPlayerRespawn(peer, data);
-				case ServerPacketType::PlayerMoveInstantly: return HandleServerPacketPlayerMoveInstantly(peer, data);
-				case ServerPacketType::PlayerEmitWeaponFlare: return HandleServerPacketPlayerEmitWeaponFlare(peer, data);
-				case ServerPacketType::PlayerChangeWeapon: return HandleServerPacketPlayerChangeWeapon(peer, data);
-				case ServerPacketType::PlayerTakeDamage: return HandleServerPacketPlayerTakeDamage(peer, data);
-				case ServerPacketType::PlayerPush: return HandleServerPacketPlayerPush(peer, data);
-				case ServerPacketType::PlayerActivateSpring: return HandleServerPacketPlayerActivateSpring(peer, data);
-				case ServerPacketType::PlayerWarpIn: return HandleServerPacketPlayerWarpIn(peer, data);
-				case ServerPacketType::PlayerApplyScriptChanges: return HandleServerPacketPlayerApplyScriptChanges(peer, data);
-				case ServerPacketType::PlayerScriptedFire: return HandleServerPacketPlayerScriptedFire(peer, data);
-				case ServerPacketType::PlayerStopScriptedBullet: return HandleServerPacketPlayerStopScriptedBullet(peer, data);
-			}
+			// The main thread gets to all packets of a frame at once, by its time a slow frame of the server would look like
+			// a jump of the player to the anti-cheat
+			std::uint64_t receivedMs = GetAntiCheatTimeMs();
+			InvokeAsync([this, peer, peerDesc = Death::move(peerDesc), packetType, receivedMs, buffer = Death::move(buffer)]() {
+				// The peer can be gone by now, and its handle can already belong to somebody else
+				if (_networkManager->GetPeerDescriptor(peer) == peerDesc) {
+					FrameStatistics::ScopedTimer timer("Net packets");
+					HandleClientPacket(peer, packetType, buffer, receivedMs);
+				}
+			});
+			return true;
+		}
+
+		if (DelayServerPacket(peer, packetType, data)) {
+			return true;
+		}
+		return HandleServerPacket(peer, packetType, data, 0, false);
+	}
+
+	bool MpLevelHandler::HandleServerPacket(const Peer& peer, std::uint8_t packetType, ArrayView<const std::uint8_t> data, std::int64_t sentTime, bool isDelayed)
+	{
+		switch ((ServerPacketType)packetType) {
+			case ServerPacketType::Rpc: return HandleServerPacketRpc(peer, data);
+			case ServerPacketType::PeerSetProperty: return HandleServerPacketPeerSetProperty(peer, data);
+			case ServerPacketType::LoadLevel: return HandleServerPacketLoadLevel(peer, data);
+			case ServerPacketType::LevelSetProperty: return HandleServerPacketLevelSetProperty(peer, data);
+			case ServerPacketType::ShowInGameLobby: return HandleServerPacketShowInGameLobby(peer, data);
+			case ServerPacketType::FadeOut: return HandleServerPacketFadeOut(peer, data);
+			case ServerPacketType::PlaySfx: return HandleServerPacketPlaySfx(peer, data);
+			case ServerPacketType::PlayCommonSfx: return HandleServerPacketPlayCommonSfx(peer, data);
+			case ServerPacketType::ServerMessage: return HandleServerPacketServerMessage(peer, data);
+			case ServerPacketType::ChatMessage: return HandleServerPacketChatMessage(peer, data);
+			case ServerPacketType::ScriptPacket: return HandleServerPacketScriptPacket(peer, data);
+			case ServerPacketType::SyncTileMap: return HandleServerPacketSyncTileMap(peer, data);
+			case ServerPacketType::SetTrigger: return HandleServerPacketSetTrigger(peer, data);
+			case ServerPacketType::AdvanceTileAnimation: return HandleServerPacketAdvanceTileAnimation(peer, data);
+			case ServerPacketType::CreateDebris: return HandleServerPacketCreateDebris(peer, data);
+			case ServerPacketType::CreateEffect: return HandleServerPacketCreateEffect(peer, data);
+			case ServerPacketType::PlayScriptEffect: return HandleServerPacketPlayScriptEffect(peer, data);
+			case ServerPacketType::StopSfx: return HandleServerPacketStopSfx(peer, data);
+			case ServerPacketType::CreateControllablePlayer: return HandleServerPacketCreateControllablePlayer(peer, data);
+			case ServerPacketType::CreateRemoteActor: return HandleServerPacketCreateRemoteActor(peer, data);
+			case ServerPacketType::CreateMirroredActor: return HandleServerPacketCreateMirroredActor(peer, data);
+			case ServerPacketType::DestroyRemoteActor: return HandleServerPacketDestroyRemoteActor(peer, data);
+			case ServerPacketType::UpdateAllActors: return HandleServerPacketUpdateAllActors(peer, data, sentTime, isDelayed);
+			case ServerPacketType::ChangeRemoteActorMetadata: return HandleServerPacketChangeRemoteActorMetadata(peer, data);
+			case ServerPacketType::MarkRemoteActorAsPlayer: return HandleServerPacketMarkRemoteActorAsPlayer(peer, data);
+			case ServerPacketType::UpdatePositionsInRound: return HandleServerPacketUpdatePositionsInRound(peer, data);
+			case ServerPacketType::SyncMinimapTrack: return HandleServerPacketSyncMinimapTrack(peer, data);
+			case ServerPacketType::SyncTeamScores: return HandleServerPacketSyncTeamScores(peer, data);
+			case ServerPacketType::SyncScoreboard: return HandleServerPacketSyncScoreboard(peer, data);
+			case ServerPacketType::SyncRoundResults: return HandleServerPacketSyncRoundResults(peer, data);
+			case ServerPacketType::SyncGameModeObjects: return HandleServerPacketSyncGameModeObjects(peer, data);
+			case ServerPacketType::UpdateObjectDraws: return HandleServerPacketUpdateObjectDraws(peer, data);
+			case ServerPacketType::PlayerSetProperty: return HandleServerPacketPlayerSetProperty(peer, data);
+			case ServerPacketType::PlayerResetProperties: return HandleServerPacketPlayerResetProperties(peer, data);
+			case ServerPacketType::PlayerRespawn: return HandleServerPacketPlayerRespawn(peer, data);
+			case ServerPacketType::PlayerMoveInstantly: return HandleServerPacketPlayerMoveInstantly(peer, data);
+			case ServerPacketType::PlayerEmitWeaponFlare: return HandleServerPacketPlayerEmitWeaponFlare(peer, data);
+			case ServerPacketType::PlayerChangeWeapon: return HandleServerPacketPlayerChangeWeapon(peer, data);
+			case ServerPacketType::PlayerTakeDamage: return HandleServerPacketPlayerTakeDamage(peer, data);
+			case ServerPacketType::PlayerPush: return HandleServerPacketPlayerPush(peer, data);
+			case ServerPacketType::PlayerActivateSpring: return HandleServerPacketPlayerActivateSpring(peer, data);
+			case ServerPacketType::PlayerWarpIn: return HandleServerPacketPlayerWarpIn(peer, data);
+			case ServerPacketType::PlayerApplyScriptChanges: return HandleServerPacketPlayerApplyScriptChanges(peer, data);
+			case ServerPacketType::PlayerScriptedFire: return HandleServerPacketPlayerScriptedFire(peer, data);
+			case ServerPacketType::PlayerStopScriptedBullet: return HandleServerPacketPlayerStopScriptedBullet(peer, data);
 		}
 
 		return false;
 	}
 
-	bool MpLevelHandler::HandleClientPacketRpc(const Peer& peer, ArrayView<const std::uint8_t> data)
+	bool MpLevelHandler::DelayServerPacket(const Peer& peer, std::uint8_t packetType, ArrayView<const std::uint8_t> data)
 	{
-		// The actor RPC handler can mutate arbitrary game state, so run it on the main thread rather than the
-		// network thread. The packet buffer is freed as soon as this returns, so copy it into an owned buffer.
-		Array<std::uint8_t> buffer{NoInit, data.size()};
-		if (data.size() > 0) {
-			std::memcpy(buffer.data(), data.data(), data.size());
+		bool isDelayed = _delaysPackets.load(std::memory_order_relaxed);
+		if (!isDelayed) {
+			std::unique_lock lock(_delayedPacketsLock);
+			if (_delayedPackets.empty() && !_isHandlingDelayedPacket) {
+				return false;
+			}
 		}
 
-		InvokeAsync([this, peer, buffer = Death::move(buffer)]() {
-			MemoryStream packet(buffer);
-			std::uint32_t actorId = packet.ReadVariableUint32();
+		// Also after spectating ends, until all of them are handled, so they stay in order and on one thread at a time
+		DelayedPacket packet;
+		packet.Sender = peer;
+		packet.DueTime = StateInterpolationBuffer::Now() + (isDelayed ? StateInterpolationBuffer::ServerDelay : 0);
+		packet.SentTime = (isDelayed && packetType == (std::uint8_t)ServerPacketType::UpdateAllActors ? TakeSpectatedPositions(data) : 0);
+		packet.Data = Array<std::uint8_t>{NoInit, data.size()};
+		if (!data.empty()) {
+			std::memcpy(packet.Data.data(), data.data(), data.size());
+		}
+		packet.Type = packetType;
+		packet.IsDelayed = isDelayed;
 
-			// Looked up on the main thread - actors are also removed on the main thread, so a found
-			// pointer is valid for the duration of this callback
-			Actors::ActorBase* remotingActor = nullptr;
-			{
-				std::unique_lock lock(_lock);
-				for (const auto& [actor, remotingActorInfo] : _remotingActors) {
-					if (remotingActorInfo.ActorID == actorId) {
-						remotingActor = actor;
-						break;
+		std::unique_lock lock(_delayedPacketsLock);
+		_delayedPackets.push_back(Death::move(packet));
+		return true;
+	}
+
+	void MpLevelHandler::HandleDelayedPackets()
+	{
+		// Without spectating, nothing waits anymore
+		bool waits = _delaysPackets.load(std::memory_order_relaxed);
+		std::int64_t now = StateInterpolationBuffer::Now();
+		SmallVector<DelayedPacket, 0> packets;
+		{
+			// Taken at once, there can be thousands of them. Those that come meanwhile are left for the next frame
+			std::unique_lock lock(_delayedPacketsLock);
+			std::size_t count = 0;
+			while (count < _delayedPackets.size() && (!waits || _delayedPackets[count].DueTime <= now)) {
+				count++;
+			}
+			if (count == 0) {
+				return;
+			}
+			packets.reserve(count);
+			for (std::size_t i = 0; i < count; i++) {
+				packets.push_back(Death::move(_delayedPackets[i]));
+			}
+			_delayedPackets.erase(_delayedPackets.begin(), _delayedPackets.begin() + count);
+			_isHandlingDelayedPacket = true;
+		}
+
+		for (const DelayedPacket& packet : packets) {
+			if (!*_ignorePackets) {
+				HandleServerPacket(packet.Sender, packet.Type, packet.Data, packet.SentTime, packet.IsDelayed);
+			}
+		}
+
+		std::unique_lock lock(_delayedPacketsLock);
+		_isHandlingDelayedPacket = false;
+	}
+
+	void MpLevelHandler::HandleDelayedActors()
+	{
+		std::int64_t now = StateInterpolationBuffer::Now();
+		std::size_t count = 0;
+		while (count < _delayedActors.size() && (!_delaysPackets || _delayedActors[count].DueTime <= now)) {
+			const DelayedActor& delayedActor = _delayedActors[count++];
+			if (delayedActor.IsDestroyed) {
+				delayedActor.Actor->SetState(Actors::ActorState::IsDestroyed, true);
+			} else {
+				AddActor(delayedActor.Actor);
+			}
+		}
+		_delayedActors.erase(_delayedActors.begin(), _delayedActors.begin() + count);
+	}
+
+	std::int64_t MpLevelHandler::TakeSpectatedPositions(ArrayView<const std::uint8_t> data)
+	{
+		MemoryStream packetCompressed(data);
+		DeflateStream packet(packetCompressed);
+		std::uint32_t update = packet.ReadVariableUint32();
+		/*std::uint64_t elapsedFrames =*/ packet.ReadVariableUint64();
+		std::int64_t sentTime = _serverClock.ToLocal((std::int64_t)packet.ReadVariableUint64(), StateInterpolationBuffer::Now());
+		std::uint32_t actorCount = packet.ReadVariableUint32();
+		if (_lastSpectatedUpdate >= update && (actorCount & 1) == 0) {
+			return sentTime;
+		}
+		_lastSpectatedUpdate = update;
+
+		struct SpectatedPosition {
+			std::uint32_t ActorID;
+			Vector2f Pos;
+			bool IsWarped;
+		};
+		SmallVector<SpectatedPosition, 0> positions;
+		SmallVector<LightEmitter, MaxRemotedLights> lights;
+		for (std::uint32_t i = 0; i < std::min(actorCount >> 1, MaxUpdatedActorCount); i++) {
+			std::uint32_t actorId;
+			PendingActorUpdate actorUpdate;
+			if (!ReadActorUpdate(packet, actorId, actorUpdate, lights)) {
+				break;
+			}
+			if (actorUpdate.HasPosition) {
+				positions.push_back({ actorId, actorUpdate.Pos, (actorUpdate.Flags & 0x40) != 0 });
+			}
+		}
+
+		// Which of them are players is known only to the main thread
+		InvokeAsync([this, positions = Death::move(positions), sentTime]() {
+			std::unique_lock lock(_lock);
+			for (const SpectatedPosition& position : positions) {
+				auto it = (_playerNames.contains(position.ActorID) ? _remoteActors.find(position.ActorID) : _remoteActors.end());
+				if (it == _remoteActors.end()) {
+					continue;
+				}
+				if (auto* remoteActor = runtime_cast<Actors::Multiplayer::RemoteActor>(it->second.get())) {
+					if (position.IsWarped) {
+						remoteActor->WarpPositionWithServer(position.Pos, sentTime);
+					} else {
+						remoteActor->SyncPositionWithServer(position.Pos, sentTime);
 					}
 				}
 			}
-
-			if DEATH_LIKELY(remotingActor != nullptr) {
-				LOGD("[MP] ClientPacketType::Rpc [{}] - id: {}, {} bytes", peer, actorId, buffer.size() - packet.GetPosition());
-				remotingActor->OnPacketReceived(packet);
-			} else {
-				LOGW("[MP] ClientPacketType::Rpc [{}] - id: {}, {} bytes - Actor not found", peer, actorId, buffer.size() - packet.GetPosition());
-			}
 		});
-		return true;
+		return sentTime;
+	}
+
+	bool MpLevelHandler::HandleClientPacket(const Peer& peer, std::uint8_t packetType, ArrayView<const std::uint8_t> data, std::uint64_t receivedMs)
+	{
+		// Far above what any client sends, CheckPacketRate() limits only all packets together
+		constexpr float MaxRequestsAtOnce = 20.0f, RequestsPerSec = 4.0f;
+		constexpr float MaxUpdatesAtOnce = 180.0f, UpdatesPerSec = 90.0f;
+
+		if (auto peerDesc = _networkManager->GetPeerDescriptor(peer)) {
+			bool isAllowed = true;
+			switch ((ClientPacketType)packetType) {
+				case ClientPacketType::ValidateAssetsResponse:
+				case ClientPacketType::LevelReady:
+				case ClientPacketType::PlayerReady:
+				case ClientPacketType::PlayerChangeCharacter:
+				case ClientPacketType::PlayerChangeTeamRequest:
+				case ClientPacketType::PlayerSpectateRequest:
+					isAllowed = peerDesc->RequestBudget.TryTake(MaxRequestsAtOnce, RequestsPerSec, receivedMs);
+					break;
+				case ClientPacketType::PlayerUpdate:
+					isAllowed = peerDesc->UpdateBudget.TryTake(MaxUpdatesAtOnce, UpdatesPerSec, receivedMs);
+					break;
+				default: break;
+			}
+			if DEATH_UNLIKELY(!isAllowed) {
+				LOGD("[MP] Dropped packet type {} [{}] - Too many of them", packetType, peer);
+				return true;
+			}
+		}
+
+		switch ((ClientPacketType)packetType) {
+			case ClientPacketType::Auth: return HandleClientPacketAuth(peer, data);
+			case ClientPacketType::LevelReady: return HandleClientPacketLevelReady(peer, data);
+			case ClientPacketType::ChatMessage: return HandleClientPacketChatMessage(peer, data);
+			case ClientPacketType::AdminRequest: {
+				if (auto* administration = _networkManager->GetAdministration()) {
+					administration->HandleRequest(peer, data);
+				}
+				return true;
+			}
+			case ClientPacketType::ScriptPacket: return HandleClientPacketScriptPacket(peer, data);
+			case ClientPacketType::ValidateAssetsResponse: return HandleClientPacketValidateAssetsResponse(peer, data);
+			case ClientPacketType::PlayerReady: return HandleClientPacketPlayerReady(peer, data);
+			case ClientPacketType::ForceResyncActors: return HandleClientPacketForceResyncActors(peer, data);
+			case ClientPacketType::PlayerUpdate: return HandleClientPacketPlayerUpdate(peer, data, receivedMs);
+			case ClientPacketType::PlayerKeyPress: return HandleClientPacketPlayerKeyPress(peer, data, receivedMs);
+			case ClientPacketType::PlayerChangeWeaponRequest: return HandleClientPacketPlayerChangeWeaponRequest(peer, data);
+			case ClientPacketType::PlayerSpectateRequest: return HandleClientPacketPlayerSpectateRequest(peer, data);
+			case ClientPacketType::PlayerChangeCharacter: return HandleClientPacketPlayerChangeCharacter(peer, data);
+			case ClientPacketType::PlayerChangeTeamRequest: return HandleClientPacketPlayerChangeTeamRequest(peer, data);
+			case ClientPacketType::PlayerAckWarped: return HandleClientPacketPlayerAckWarped(peer, data);
+			case ClientPacketType::PlayerScriptedFire: return HandleClientPacketPlayerScriptedFire(peer, data);
+			case ClientPacketType::PlayerScriptedHit: return HandleClientPacketPlayerScriptedHit(peer, data);
+		}
+
+		LOGD("[MP] Unexpected packet type {} [{}]", packetType, peer);
+		return false;
 	}
 
 	bool MpLevelHandler::HandleClientPacketAuth(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
 		if (auto peerDesc = _networkManager->GetPeerDescriptor(peer)) {
-			peerDesc->LevelState = PeerLevelState::ValidatingAssets;
+			BeginPeerJoin(peer, *peerDesc);
+		}
+		return true;
+	}
 
-			InvokeAsync([this, peerDesc]() mutable {
-				// TRANSLATORS: Message in the console in multiplayer, {} is player name, keep \f[...] formatting as it is
-				_console->WriteLine(UI::MessageLevel::Info, _f("\f[c:#d0705d]{}\f[/c] connected", peerDesc->PlayerName));
-			});
-
-			if (auto* webhook = _networkManager->GetWebhook()) {
-				auto& serverConfig = _networkManager->GetServerConfiguration();
-				webhook->OnPlayerConnected(peerDesc->PlayerName, _networkManager->GetPeerCount(), serverConfig.MaxPlayerCount);
-			}
-
-			MemoryStream packet(10 + peerDesc->PlayerName.size());
-			packet.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::Connected);
-			packet.WriteVariableUint64(peer.GetId());
-			packet.WriteValue<std::uint8_t>((std::uint8_t)peerDesc->PlayerName.size());
-			packet.Write(peerDesc->PlayerName.data(), (std::uint32_t)peerDesc->PlayerName.size());
-
-			_networkManager->SendTo([otherPeer = peer](const Peer& peer) {
-				return (peer != otherPeer);
-			}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PeerSetProperty, packet);
+	void MpLevelHandler::ReplaceLostConnection(const Peer& peer, PeerDescriptor& peerDesc)
+	{
+		auto lostPeerDesc = _networkManager->FindLostConnection(peer, peerDesc.UniquePlayerID);
+		if (lostPeerDesc == nullptr) {
+			return;
 		}
 
-		MemoryStream packet;
-		InitializeValidateAssetsPacket(packet);
-		_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ValidateAssets, packet);
-		return true;
+		Peer lostPeer = lostPeerDesc->RemotePeer;
+		LOGI("Peer \"{}\" [{}] replaces its lost connection [{}]", peerDesc.PlayerName, peer, lostPeer);
+		if (lostPeerDesc->IsAuthenticated.exchange(false)) {
+			// The same as if it has just timed out, so the progression is kept
+			RemovePeer(lostPeer, lostPeerDesc, Reason::ConnectionLost, true);
+			_networkManager->RestoreProgression(peer, peerDesc);
+			lostPeerDesc->HasCarryOver = false;
+
+			// The new peer authenticated before the suspicion of the lost one was remembered
+			const auto& lostAntiCheat = lostPeerDesc->AntiCheat;
+			if (lostAntiCheat.Suspicion > peerDesc.AntiCheat.Suspicion) {
+				peerDesc.AntiCheat.Suspicion = lostAntiCheat.Suspicion;
+				peerDesc.AntiCheat.SuspicionUpdatedMs = lostAntiCheat.SuspicionUpdatedMs;
+				peerDesc.AntiCheat.IncidentStartMs = lostAntiCheat.IncidentStartMs;
+				peerDesc.AntiCheat.IncidentViolations = lostAntiCheat.IncidentViolations;
+			}
+		}
+		_networkManager->Kick(lostPeer, Reason::ConnectionLost);
+	}
+
+	void MpLevelHandler::BeginPeerJoin(const Peer& peer, PeerDescriptor& peerDesc)
+	{
+		if (peerDesc.JoinAnnounced) {
+			// It authenticated while the level was loading and it was already picked up when the level was ready
+			return;
+		}
+
+		peerDesc.JoinAnnounced = true;
+		ReplaceLostConnection(peer, peerDesc);
+		if (auto* administration = _networkManager->GetAdministration()) {
+			administration->OnPeerJoined(peer, peerDesc);
+		}
+		peerDesc.LevelState = PeerLevelState::ValidatingAssets;
+
+		// TRANSLATORS: Message in the console in multiplayer, {} is player name, keep \f[...] formatting as it is
+		_console->WriteLine(UI::MessageLevel::Info, _f("\f[c:#d0705d]{}\f[/c] connected", peerDesc.PlayerName));
+
+		if (auto webhook = _networkManager->GetWebhook()) {
+			auto& serverConfig = _networkManager->GetServerConfiguration();
+			webhook->OnPlayerConnected(peerDesc.PlayerName, _networkManager->GetPeerCount(), serverConfig.MaxPlayerCount);
+		}
+
+		MemoryStream packet(10 + peerDesc.PlayerName.size());
+		packet.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::Connected);
+		packet.WriteVariableUint64(peerDesc.ClientID);
+		packet.WriteValue<std::uint8_t>((std::uint8_t)peerDesc.PlayerName.size());
+		packet.Write(peerDesc.PlayerName.data(), (std::uint32_t)peerDesc.PlayerName.size());
+
+		_networkManager->SendTo([this, self = peer](const Peer& peer) {
+			if (peer == self) {
+				return false;
+			}
+			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+			return (peerDesc && peerDesc->IsAuthenticated);
+		}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PeerSetProperty, packet);
+
+		if (_levelState != LevelState::InitialUpdatePending) {
+			MemoryStream packetAssets;
+			InitializeValidateAssetsPacket(packetAssets);
+			_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ValidateAssets, packetAssets);
+		}
 	}
 
 	bool MpLevelHandler::HandleClientPacketLevelReady(const Peer& peer, ArrayView<const std::uint8_t> data)
@@ -5281,50 +6329,56 @@ namespace Jazz2::Multiplayer
 
 		LOGD("[MP] ClientPacketType::LevelReady [{}] - flags: 0x{:.2x}", peer, flags);
 
-		if (auto peerDesc = _networkManager->GetPeerDescriptor(peer)) {
-			bool enableLedgeClimb = (flags & 0x02) != 0;
-			peerDesc->EnableLedgeClimb = enableLedgeClimb;
-			if (peerDesc->LevelState < PeerLevelState::LevelLoaded) {
-				peerDesc->LevelState = PeerLevelState::LevelLoaded;
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->LevelState < PeerLevelState::StreamingMissingAssets) {
+			// Sent for the previous level, or by a client that skipped the validation of assets
+			LOGW("[MP] ClientPacketType::LevelReady [{}] - Invalid state", peer);
+			return true;
+		}
 
-				// The boss health is only broadcasted when it changes, which this peer just missed - invalidate the
-				// last-sent value so the next frame resends it (and the peer can show the bar for a boss already
-				// being fought). Rebroadcasting to everyone is harmless, the packet is a few bytes. The value is
-				// owned by the main thread (OnEndFrame), so don't touch it from here directly.
-				InvokeAsync([this]() {
-					_activeBossHealth = -1;
-				});
-			}
+		peerDesc->EnableLedgeClimb = ((flags & 0x02) != 0);
+		if (peerDesc->LevelState >= PeerLevelState::LevelLoaded) {
+			return true;
+		}
+		peerDesc->LevelState = PeerLevelState::LevelLoaded;
 
-			// The peer learns its own number and whether it's an admin in every level, level scripts use both
-			MemoryStream packetId(15);
-			packetId.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::ClientID);
-			packetId.WriteVariableUint64(peer.GetId());
-			packetId.WriteVariableUint32(peerDesc->ClientID);
-			packetId.WriteValue<std::uint8_t>(peerDesc->IsAdmin ? 0x01 : 0x00);
-			_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PeerSetProperty, packetId);
+		// The boss health is only broadcasted when it changes, which this peer just missed - invalidate the
+		// last-sent value so the next frame resends it (and the peer can show the bar for a boss already
+		// being fought). Rebroadcasting to everyone is harmless, the packet is a few bytes.
+		_activeBossHealth = -1;
 
-			if (peerDesc->PreferredPlayerType == PlayerType::None) {
-				auto& serverConfig = _networkManager->GetServerConfiguration();
+		// The peer learns its own number in every level, level scripts use it
+		MemoryStream packetId(14);
+		packetId.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::ClientID);
+		packetId.WriteVariableUint64(peerDesc->ClientID);
+		packetId.WriteVariableUint32(peerDesc->ClientID);
+		_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PeerSetProperty, packetId);
 
-				// Show in-game lobby only to newly connected players
-				std::uint8_t flags = 0x01 | 0x02 | 0x04; // Set Visibility | Show | SetWelcomeMessage
-				std::uint8_t allowedCharacters = serverConfig.AllowedPlayerTypes;
+		if (peerDesc->PreferredPlayerType == PlayerType::None) {
+			auto& serverConfig = _networkManager->GetServerConfiguration();
 
-				MemoryStream packet(6 + serverConfig.WelcomeMessage.size());
-				packet.WriteValue<std::uint8_t>(flags);
-				packet.WriteValue<std::uint8_t>(allowedCharacters);
-				packet.WriteVariableUint32(serverConfig.WelcomeMessage.size());
-				packet.Write(serverConfig.WelcomeMessage.data(), serverConfig.WelcomeMessage.size());
+			// Show in-game lobby only to newly connected players
+			std::uint8_t flags = 0x01 | 0x02 | 0x04; // Set Visibility | Show | SetWelcomeMessage
+			std::uint8_t allowedCharacters = serverConfig.AllowedPlayerTypes;
 
-				_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ShowInGameLobby, packet);
-			}
+			MemoryStream packet(6 + serverConfig.WelcomeMessage.size());
+			packet.WriteValue<std::uint8_t>(flags);
+			packet.WriteValue<std::uint8_t>(allowedCharacters);
+			packet.WriteVariableUint32(serverConfig.WelcomeMessage.size());
+			packet.Write(serverConfig.WelcomeMessage.data(), serverConfig.WelcomeMessage.size());
+
+			_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ShowInGameLobby, packet);
 		}
 		return true;
 	}
 
 	bool MpLevelHandler::HandleClientPacketChatMessage(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
+		// The limit of the message a client accepts includes the name of the player and its formatting
+		constexpr std::uint32_t MaxLineLength = 1024 - 128;
+		constexpr float MaxLinesAtOnce = 6.0f;
+		constexpr float LinesPerSec = 1.0f;
+
 		MemoryStream packet(data);
 		std::uint32_t playerIndex = packet.ReadVariableUint32();
 
@@ -5337,17 +6391,37 @@ namespace Jazz2::Multiplayer
 		/*std::uint8_t reserved =*/ packet.ReadValue<std::uint8_t>();
 
 		std::uint32_t lineLength = packet.ReadVariableUint32();
-		if DEATH_UNLIKELY(lineLength == 0 || lineLength > 1024) {
+		if DEATH_UNLIKELY(lineLength == 0 || lineLength > MaxLineLength || std::int64_t(lineLength) > packet.GetSize() - packet.GetPosition()) {
 			LOGD("[MP] ClientPacketType::ChatMessage [{}] - Length out of bounds ({})", peer, lineLength);
+			return true;
+		}
+
+		// A few messages at once are fine, then one per second, everybody else would get all of them
+		if DEATH_UNLIKELY(!peerDesc->ChatBudget.TryTake(MaxLinesAtOnce, LinesPerSec, GetAntiCheatTimeMs())) {
+			LOGD("[MP] ClientPacketType::ChatMessage [{}] - Too many messages", peer);
 			return true;
 		}
 
 		String line{NoInit, lineLength};
 		packet.Read(line.data(), lineLength);
+		line = NetworkManager::SanitizeText(line);
+		if (line.empty()) {
+			return true;
+		}
+
+		if (!line.hasPrefix('/') || line.hasPrefix("/vote "_s)) {
+			if (auto* administration = _networkManager->GetAdministration()) {
+				if (const AccessEntry* mute = administration->FindMute(ServerAdministration::GetPlayerId(*peerDesc))) {
+					String timeLeft = (mute->Until.IsValid() ? DurationToString(mute->Until - DateTime::UtcNow()) : String());
+					SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::ChatMuted, timeLeft, mute->Reason));
+					return true;
+				}
+			}
+		}
 
 		if (line.hasPrefix('/')) {
 			SendMessage(peer, UI::MessageLevel::Echo, line);
-			ProcessCommand(peer, line, peerDesc->IsAdmin);
+			ProcessCommand(peer, line, peerDesc->Rights);
 			return true;
 		}
 
@@ -5356,15 +6430,10 @@ namespace Jazz2::Multiplayer
 			// server-authoritative and only synchronized down to the owning client afterwards
 			SendMessage(peer, UI::MessageLevel::Echo, line);
 			if (IsCheatingAllowed(peerDesc->Player)) {
-				// The cheat mutates game state, so it has to run on the main thread, and it affects only the
-				// player that invoked it
-				InvokeAsync([this, peerDesc, line = Death::move(line)]() {
-					if (peerDesc->Player != nullptr) {
-						Actors::Player* targets[] = { peerDesc->Player };
-						_cheatsUsed = true;
-						ApplyCheat(line, targets);
-					}
-				});
+				// The cheat affects only the player that invoked it
+				Actors::Player* targets[] = { peerDesc->Player };
+				_cheatsUsed = true;
+				ApplyCheat(line, targets);
 			} else {
 				SendMessage(peer, UI::MessageLevel::Error, ServerMessage(ServerMessageType::CheatsNotAllowed));
 			}
@@ -5372,7 +6441,7 @@ namespace Jazz2::Multiplayer
 		}
 
 		String prefixedMessage;
-		if (peerDesc->IsAdmin) {
+		if (peerDesc->IsAdmin()) {
 			prefixedMessage = "\f[c:#907060]"_s + peerDesc->PlayerName + ":\f[/c] "_s + line;
 		} else {
 			prefixedMessage = "\f[c:#709060]"_s + peerDesc->PlayerName + ":\f[/c] "_s + line;
@@ -5389,13 +6458,11 @@ namespace Jazz2::Multiplayer
 			return (peerDesc && peerDesc->LevelState != PeerLevelState::Unknown);
 		}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::ChatMessage, packetOut);
 
-		if (auto* webhook = _networkManager->GetWebhook()) {
-			webhook->OnChatMessage(peerDesc->PlayerName, line, peerDesc->IsAdmin);
+		if (auto webhook = _networkManager->GetWebhook()) {
+			webhook->OnChatMessage(peerDesc->PlayerName, line, peerDesc->IsAdmin());
 		}
 
-		InvokeAsync([this, line = Death::move(prefixedMessage)]() mutable {
-			_console->WriteLine(UI::MessageLevel::Chat, Death::move(line));
-		});
+		_console->WriteLine(UI::MessageLevel::Chat, Death::move(prefixedMessage));
 		return true;
 	}
 
@@ -5411,7 +6478,7 @@ namespace Jazz2::Multiplayer
 
 		peerDesc->LevelState = PeerLevelState::StreamingMissingAssets;
 
-		bool success = true;
+		bool success = true, isOutdated = false;
 		SmallVector<RequiredAsset*> missingAssets;
 
 		MemoryStream packet(data);
@@ -5429,7 +6496,10 @@ namespace Jazz2::Multiplayer
 					break;
 				}
 				String path{NoInit, pathLength};
-				packet.Read(path.data(), pathLength);
+				if DEATH_UNLIKELY(packet.Read(path.data(), pathLength) != std::int64_t(pathLength)) {
+					success = false;
+					break;
+				}
 				std::int64_t size = packet.ReadVariableInt64();
 				std::uint32_t crc32 = packet.ReadValueAsLE<std::uint32_t>();
 
@@ -5437,7 +6507,10 @@ namespace Jazz2::Multiplayer
 				for (std::size_t j = 0; j < _requiredAssets.size(); j++) {
 					if (type == _requiredAssets[j].Type && path == _requiredAssets[j].Path) {
 						found = true;
-						if (size != _requiredAssets[j].Size || crc32 != _requiredAssets[j].Crc32) {
+						if (std::find(missingAssets.begin(), missingAssets.end(), &_requiredAssets[j]) != missingAssets.end()) {
+							// Each one only once, a repeated one would be streamed again
+							success = false;
+						} else if (size != _requiredAssets[j].Size || crc32 != _requiredAssets[j].Crc32) {
 							LOGD("[MP] ClientPacketType::ValidateAssetsResponse [{}] - \"{}\":{:.8x} is missing",
 								peer, _requiredAssets[j].Path, _requiredAssets[j].Crc32);
 							missingAssets.push_back(&_requiredAssets[j]);
@@ -5446,20 +6519,24 @@ namespace Jazz2::Multiplayer
 					}
 				}
 
-				if DEATH_UNLIKELY(!found) {
-					// This asset wasn't requested, something went wrong
-					success = false;
-				}
+				// This asset wasn't requested
+				isOutdated |= !found;
 			}
 		} else {
-			// Asset count mismatch, something went wrong
-			success = false;
+			isOutdated = true;
 		}
 
 		if DEATH_UNLIKELY(!success) {
 			// Peer response is corrupted
 			LOGW("[MP] ClientPacketType::ValidateAssetsResponse [{}] - Malformed packet", peer);
 			_networkManager->Kick(peer, Reason::InvalidParameter);
+			return true;
+		}
+
+		if (isOutdated) {
+			// The answer to the previous level was still on its way when the level changed, the right one comes after it
+			LOGI("[MP] ClientPacketType::ValidateAssetsResponse [{}] - Assets of another level", peer);
+			peerDesc->LevelState = PeerLevelState::ValidatingAssets;
 			return true;
 		}
 
@@ -5488,22 +6565,28 @@ namespace Jazz2::Multiplayer
 			_networkManager->Kick(peer, Reason::AssetStreamingNotAllowed);
 			return true;
 		}
-		
-#if defined(WITH_THREADS)
-		Thread streamingThread([_this = runtime_cast<MpLevelHandler>(shared_from_this()), peer, peerDesc = Death::move(peerDesc), missingAssets = Death::move(missingAssets)]() {
-#else
-		auto* _this = this;
-#endif
-			LOGI("Started streaming {} assets to peer \"{}\" [{}]", missingAssets.size(), peerDesc->PlayerName, peer);
+
+		SmallVector<RequiredAsset, 0> assets;
+		assets.reserve(missingAssets.size());
+		for (const RequiredAsset* asset : missingAssets) {
+			assets.push_back(*asset);
+		}
+
+		// The level can be gone before everything is sent, so only the callback at the end can use it
+		auto streamAssets = [this, root = _root, reference = weak_from_this(), networkManager = _networkManager, ignorePackets = _ignorePackets,
+			peer, peerDesc = Death::move(peerDesc), assets = Death::move(assets)]() mutable {
+			LOGI("Started streaming {} assets to peer \"{}\" [{}]", assets.size(), peerDesc->PlayerName, peer);
 			TimeStamp begin = TimeStamp::Now();
 
-			for (std::uint32_t i = 0; i < (std::uint32_t)missingAssets.size(); i++) {
-				if (!peerDesc->IsAuthenticated || _this->_ignorePackets) {
-					// Stop streaming if peer disconnects or handler has changed
+			// Stop streaming if peer disconnects, handler has changed or the server stops
+			auto shouldStop = [&peerDesc, &ignorePackets, networkManager]() {
+				return (!peerDesc->IsAuthenticated || *ignorePackets || networkManager->GetState() != NetworkState::Listening);
+			};
+
+			for (const RequiredAsset& asset : assets) {
+				if (shouldStop()) {
 					break;
 				}
-
-				const RequiredAsset& asset = *missingAssets[i];
 
 				MemoryStream packetBegin(14 + asset.Path.size());
 				packetBegin.WriteValue<std::uint8_t>(1);	// Begin
@@ -5511,16 +6594,24 @@ namespace Jazz2::Multiplayer
 				packetBegin.WriteVariableUint32((std::uint32_t)asset.Path.size());
 				packetBegin.Write(asset.Path.data(), (std::int64_t)asset.Path.size());
 				packetBegin.WriteVariableInt64(asset.Size);
-				_this->_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::StreamAsset, packetBegin);
+				networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::StreamAsset, packetBegin);
 
 				auto s = fs::Open(asset.FullPath, FileAccess::Read);
 				if (s->IsValid()) {
 					char buffer[8192];
 					while (true) {
-						if DEATH_UNLIKELY(!peerDesc->IsAuthenticated || _this->_ignorePackets) {
-							// Stop streaming if peer disconnects or handler has changed
+						if DEATH_UNLIKELY(shouldStop()) {
 							break;
 						}
+
+#if defined(WITH_THREADS)
+						// Paced by what the peer already has, otherwise all the files would wait for it in memory
+						constexpr std::size_t MaxUndeliveredBytes = 1024 * 1024;
+						if (networkManager->GetUndeliveredBytes(peer) > MaxUndeliveredBytes) {
+							Thread::Sleep(5);
+							continue;
+						}
+#endif
 
 						std::int64_t bytesRead = s->Read(buffer, sizeof(buffer));
 						if (bytesRead <= 0) {
@@ -5531,24 +6622,41 @@ namespace Jazz2::Multiplayer
 						packetChunk.WriteValue<std::uint8_t>(2);	// Chunk
 						packetChunk.WriteVariableInt64(bytesRead);
 						packetChunk.Write(buffer, bytesRead);
-						_this->_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::StreamAsset, packetChunk);
+						networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::StreamAsset, packetChunk);
 					}
 				}
 
 				MemoryStream packetEnd(1);
 				packetEnd.WriteValue<std::uint8_t>(3);	// End
-				_this->_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::StreamAsset, packetEnd);
+				networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::StreamAsset, packetEnd);
+			}
+
+			if (shouldStop()) {
+				LOGI("Stopped streaming assets to peer \"{}\" [{}] after {:.1f} ms", peerDesc->PlayerName, peer, begin.GetMillisecondsSince());
+				return;
 			}
 
 			LOGI("Finished streaming {} assets to peer \"{}\" [{}] - took {:.1f} ms",
-			missingAssets.size(), peerDesc->PlayerName, peer, begin.GetMillisecondsSince());
-			if (peerDesc->IsAuthenticated && !_this->_ignorePackets) {
-				MemoryStream packet;
-				_this->InitializeLoadLevelPacket(packet);
-				_this->_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::LoadLevel, packet);
-			}
+				assets.size(), peerDesc->PlayerName, peer, begin.GetMillisecondsSince());
+			root->InvokeAsync(reference, [this, peer, peerDesc = Death::move(peerDesc)]() {
+				if (peerDesc->IsAuthenticated && !*_ignorePackets) {
+					MemoryStream packet;
+					InitializeLoadLevelPacket(packet);
+					_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::LoadLevel, packet);
+				}
+			});
+		};
+
 #if defined(WITH_THREADS)
-		});
+		Thread streamingThread(Death::move(streamAssets));
+		if DEATH_UNLIKELY(!streamingThread) {
+			LOGE("Failed to stream assets to peer [{}], because a thread cannot be created", peer);
+			_networkManager->Kick(peer, Reason::AssetStreamingNotAllowed);
+			return true;
+		}
+		_networkManager->AddThread(Death::move(streamingThread));
+#else
+		streamAssets();
 #endif
 
 		return true;
@@ -5571,7 +6679,16 @@ namespace Jazz2::Multiplayer
 			return true;
 		}
 
+		// The client offers only the allowed ones, but the configuration can change while the lobby is open
+		std::uint8_t allowedPlayerTypes = _networkManager->GetServerConfiguration().AllowedPlayerTypes;
+		if DEATH_UNLIKELY((allowedPlayerTypes & (1 << ((std::int32_t)preferredPlayerType - (std::int32_t)PlayerType::Jazz))) == 0) {
+			LOGW("[MP] ClientPacketType::PlayerReady [{}] - Player type {} not allowed", peer, preferredPlayerType);
+			preferredPlayerType = ((allowedPlayerTypes & 0x01) || !(allowedPlayerTypes & 0x06) ? PlayerType::Jazz
+				: ((allowedPlayerTypes & 0x02) ? PlayerType::Spaz : PlayerType::Lori));
+		}
+
 		peerDesc->PreferredPlayerType = preferredPlayerType;
+		peerDesc->IdleElapsedFrames = 0.0f;
 		// Honor the requested team unless it was forced by the server (admin/rebalance); ResolveTeam()
 		// applies it (balanced) when the player is spawned in ApplyGameModeToPlayer()
 		if (!peerDesc->TeamLocked) {
@@ -5580,23 +6697,15 @@ namespace Jazz2::Multiplayer
 
 		LOGI("[MP] ClientPacketType::PlayerReady [{}] - name: \"{}\", type: {}, team: {}", peer, peerDesc->PlayerName, preferredPlayerType, preferredTeam);
 
-		InvokeAsync([this, peer]() {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if (!peerDesc || peerDesc->LevelState < PeerLevelState::LevelLoaded || peerDesc->LevelState > PeerLevelState::LevelSynchronized) {
-				LOGW("[MP] ClientPacketType::PlayerReady [{}] - Invalid state", peer);
-				return;
-			}
-			if (peerDesc->LevelState == PeerLevelState::LevelSynchronized) {
-				peerDesc->LevelState = PeerLevelState::PlayerReady;
-			}
-		});
+		if (peerDesc->LevelState == PeerLevelState::LevelSynchronized) {
+			peerDesc->LevelState = PeerLevelState::PlayerReady;
+		}
 		return true;
 	}
 
 	bool MpLevelHandler::HandleClientPacketForceResyncActors(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
 		LOGD("[MP] ClientPacketType::ForceResyncActors [{}] - update: {}", peer, _lastUpdated);
-		std::unique_lock lock(_lock);
 		for (const auto& otherPeer : _forceResyncPeers) {
 			if (otherPeer == peer) {
 				return true;
@@ -5606,7 +6715,29 @@ namespace Jazz2::Multiplayer
 		return true;
 	}
 
-	bool MpLevelHandler::HandleClientPacketPlayerUpdate(const Peer& peer, ArrayView<const std::uint8_t> data)
+	void MpLevelHandler::WriteScriptInputs(MemoryStream& packet) const
+	{
+#if defined(WITH_ANGELSCRIPT)
+		if (_scripts == nullptr) {
+			return;
+		}
+
+		std::int32_t lastTick = std::max<std::int32_t>(_scripts->GetNextTick() - 1, 0);
+		// The last change is always there, so it's known what is held
+		std::size_t first = _scriptKeyChanges.size();
+		while (first > 0 && (first == _scriptKeyChanges.size() || lastTick - _scriptKeyChanges[first].first < ScriptInputsTicks)) {
+			first--;
+		}
+		packet.WriteVariableUint32((std::uint32_t)lastTick);
+		packet.WriteValue<std::uint8_t>((std::uint8_t)(_scriptKeyChanges.size() - first));
+		for (std::size_t i = first; i < _scriptKeyChanges.size(); i++) {
+			packet.WriteVariableInt32(lastTick - _scriptKeyChanges[i].first);
+			packet.WriteVariableUint32(_scriptKeyChanges[i].second);
+		}
+#endif
+	}
+
+	bool MpLevelHandler::HandleClientPacketPlayerUpdate(const Peer& peer, ArrayView<const std::uint8_t> data, std::uint64_t serverNowMs)
 	{
 		MemoryStream packet(data);
 		std::uint32_t playerIndex = packet.ReadVariableUint32();
@@ -5619,185 +6750,290 @@ namespace Jazz2::Multiplayer
 
 		// TODO: Special move
 
-		// The packet is parsed here (its backing buffer is freed as soon as this returns), but the state
-		// is applied on the main thread so it doesn't race the simulation - only plain values are captured.
-		InvokeAsync([this, peer, playerIndex, now, posX, posY, speedX, speedY, flags]() mutable {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
-				return;
+		// See WriteScriptInputs()
+		std::int32_t scriptTick = -1;
+		SmallVector<std::pair<std::int32_t, std::uint32_t>, 4> scriptKeys;
+		if (packet.GetPosition() < packet.GetSize()) {
+			scriptTick = (std::int32_t)std::min(packet.ReadVariableUint32(), (std::uint32_t)INT32_MAX);
+			std::size_t count = std::min((std::size_t)packet.ReadValue<std::uint8_t>(), ScriptInputsCount);
+			for (std::size_t i = 0; i < count && packet.GetPosition() < packet.GetSize(); i++) {
+				std::int64_t keysTick = (std::int64_t)scriptTick - packet.ReadVariableInt32();
+				std::uint32_t pressedKeys = packet.ReadVariableUint32();
+				scriptKeys.push_back({ (std::int32_t)std::clamp<std::int64_t>(keysTick, 0, INT32_MAX), pressedKeys });
 			}
+		}
 
-			// Drop stale/out-of-order updates (unreliable channel), and everything sent before a
-			// server-initiated warp/respawn is acknowledged (LastUpdated is parked at UINT64_MAX until then,
-			// so the client's pre-warp positions never reach the teleport check below)
-			if DEATH_UNLIKELY(peerDesc->LastUpdated >= now) {
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
+			return true;
+		}
 
-			auto* remotePlayerOnServer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player);
-			if DEATH_UNLIKELY(remotePlayerOnServer == nullptr) {
-				return;
-			}
-
-			// Anti-cheat: both the client and the server simulate this player, and their views of it always deviate a
-			// little (latency, jitter, a different frame rate), so nothing here is treated as cheating on its own -
-			// a violation only adds to a suspicion score that decays over time, see ReportCheatViolation(). Only a clear
-			// violation is also corrected, because a correction snaps the client back, and a bound below what the
-			// physics really produces would rubber-band honest players.
-			constexpr float MaxPlausibleStep = 600.0f;	// Base movement budget on top of the speed-based one (px)
-			const float maxPlausibleSpeed = GetMaxPlausibleSpeed();
-			std::uint64_t serverNowMs = GetAntiCheatTimeMs();
-			auto& antiCheat = peerDesc->AntiCheat;
-
-			peerDesc->LastUpdated = now;
-
-			CheckClientClockDrift(peer, *peerDesc, now, serverNowMs);
-
-			// A spectator's position is just its camera - it isn't simulated, isn't sent to anyone else and jumps across
-			// the level every time they lock onto another player, so there is nothing to cheat and nothing to check.
-			// A dead player isn't synced at all (see SyncWithServer()).
-			bool isSpectating = ((peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
-			bool checkMovement = (!isSpectating && remotePlayerOnServer->_health > 0);
-
-			Vector2f reportedPos = Vector2f(posX, posY);
-			Vector2f acceptedPos = reportedPos;
-			float acceptedSpeedX = speedX, acceptedSpeedY = speedY;
-			bool corrected = false;
-
-			if (std::abs(acceptedSpeedX) > maxPlausibleSpeed || std::abs(acceptedSpeedY) > maxPlausibleSpeed) {
-				// The speed only drives the server-side simulation of this player until the next update, so clamping it
-				// is enough and the client isn't corrected. It's sent in every update, so it's counted once per second.
-				if (checkMovement && serverNowMs - antiCheat.SpeedViolationMs >= 1000) {
-					antiCheat.SpeedViolationMs = serverNowMs;
-					char details[64];
-					std::size_t length = formatInto(details, "speed {:.1f}, {:.1f}", acceptedSpeedX, acceptedSpeedY);
-					ReportCheatViolation(peer, *peerDesc, CheatViolation::ImplausibleSpeed, 0.5f, { details, length });
-				}
-				acceptedSpeedX = std::clamp(acceptedSpeedX, -maxPlausibleSpeed, maxPlausibleSpeed);
-				acceptedSpeedY = std::clamp(acceptedSpeedY, -maxPlausibleSpeed, maxPlausibleSpeed);
-			}
-
-			if (!checkMovement) {
-				antiCheat.ResetMovement(reportedPos);
+		if (TrackUpdateArrival(peerDesc->AntiCheat, serverNowMs)) {
+			if (peerDesc->LastUpdated != UINT64_MAX && peerDesc->AntiCheat.Movement.HasLastPos()) {
+				peerDesc->AntiCheat.GapStartPos = peerDesc->AntiCheat.Movement.GetLastPos();
 			} else {
-				// The movement budget is refilled by the time elapsed on the server, not by the timestamps of the client,
-				// so a client can't earn a larger budget by lying about its clock. Unused budget accumulates (up to a
-				// limit), so a burst of updates after a network stall, which arrives as one large jump, is covered too.
-				float budgetPerSec = maxPlausibleSpeed * FrameTimer::FramesPerSecond;
-				float maxBudget = MaxPlausibleStep + budgetPerSec * AntiCheatBurstSecs;
-				if (antiCheat.MoveBudgetUpdatedMs == 0) {
-					antiCheat.MoveBudget = maxBudget;
-				} else {
-					float elapsedSecs = (serverNowMs - antiCheat.MoveBudgetUpdatedMs) / 1000.0f;
-					antiCheat.MoveBudget = std::min(antiCheat.MoveBudget + budgetPerSec * elapsedSecs, maxBudget);
+				peerDesc->AntiCheat.GapLengthMs = 0;
+			}
+		}
+
+		// Drop stale/out-of-order updates (unreliable channel), and everything sent before a
+		// server-initiated warp/respawn is acknowledged (LastUpdated is parked at UINT64_MAX until then,
+		// so the client's pre-warp positions never reach the teleport check below)
+		if DEATH_UNLIKELY(peerDesc->LastUpdated >= now || now > MaxClientTime) {
+			return true;
+		}
+
+		auto* remotePlayerOnServer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player);
+		if DEATH_UNLIKELY(remotePlayerOnServer == nullptr) {
+			return true;
+		}
+
+		FrameStatistics::ScopedTimer timer("Anti-cheat");
+
+		// Anti-cheat: both the client and the server simulate this player, and their views of it always deviate a
+		// little (latency, jitter, a different frame rate), so nothing here is treated as cheating on its own -
+		// a violation only adds to a suspicion score that decays over time, see ReportCheatViolation(). Only a clear
+		// violation is also corrected, because a correction snaps the client back, and a bound below what the
+		// physics really produces would rubber-band honest players.
+		const float maxPlausibleSpeed = GetMaxPlausibleSpeed();
+		auto& antiCheat = peerDesc->AntiCheat;
+
+		peerDesc->LastUpdated = now;
+
+		AntiCheatMode antiCheatMode = _networkManager->GetServerConfiguration().AntiCheat;
+		bool isStrict = (antiCheatMode == AntiCheatMode::Strict);
+
+		CheckClientClockDrift(peer, *peerDesc, now, serverNowMs);
+
+		// A spectator's position is just its camera - it isn't simulated, isn't sent to anyone else and jumps across
+		// the level every time they lock onto another player, so there is nothing to cheat and nothing to check.
+		// A dead player isn't synced at all (see SyncWithServer()).
+		bool isSpectating = ((peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
+		bool checkMovement = (!isSpectating && remotePlayerOnServer->_health > 0);
+
+		Vector2f reportedPos = Vector2f(posX, posY);
+		Vector2f acceptedPos = reportedPos;
+		float acceptedSpeedX = speedX, acceptedSpeedY = speedY;
+		bool corrected = false;
+
+		if (std::abs(acceptedSpeedX) > maxPlausibleSpeed || std::abs(acceptedSpeedY) > maxPlausibleSpeed) {
+			// The speed only drives the server-side simulation of this player until the next update, so clamping it
+			// is enough and the client isn't corrected. It's sent in every update, so it's counted once per second.
+			// A script can set any speed, it's limited only when the player moves by it.
+			if (checkMovement && serverNowMs - antiCheat.SpeedViolationMs >= 1000 && !GetMovementContext(peer, remotePlayerOnServer).HasScriptedSpeed) {
+				antiCheat.SpeedViolationMs = serverNowMs;
+				char details[64];
+				std::size_t length = formatInto(details, "speed {:.1f}, {:.1f}", acceptedSpeedX, acceptedSpeedY);
+				ReportCheatViolation(peer, *peerDesc, CheatViolation::ImplausibleSpeed, 0.5f, { details, length });
+			}
+			acceptedSpeedX = std::clamp(acceptedSpeedX, -maxPlausibleSpeed, maxPlausibleSpeed);
+			acceptedSpeedY = std::clamp(acceptedSpeedY, -maxPlausibleSpeed, maxPlausibleSpeed);
+		}
+
+		if (!checkMovement) {
+			antiCheat.Movement.Reset();
+			antiCheat.GapLengthMs = 0;
+			for (auto& move : antiCheat.UnexplainedMoves) {
+				move.CanBeReturned = false;
+			}
+		} else if (ReviewUnexplainedMoves(peer, *peerDesc, serverNowMs, acceptedPos)) {
+			corrected = true;
+		} else {
+			Vector2f serverPos = remotePlayerOnServer->_pos;
+			if (!antiCheat.Movement.HasLastPos()) {
+				// Just spawned, so it has to start where the server put it
+				antiCheat.Movement.Reset(serverPos, serverNowMs);
+				antiCheat.SpawnGraceUntilMs = serverNowMs + AntiCheatSpawnGraceMs;
+				antiCheat.SpawnReturnUntilMs = antiCheat.SpawnGraceUntilMs;
+				antiCheat.SpawnPos = serverPos;
+			}
+			if (antiCheat.SpawnGraceUntilMs != 0) {
+				if (serverNowMs < antiCheat.SpawnGraceUntilMs &&
+					(reportedPos - antiCheat.Movement.GetLastPos()).SqrLength() > AntiCheatSpawnDistance * AntiCheatSpawnDistance) {
+					return true;
 				}
-				antiCheat.MoveBudgetUpdatedMs = serverNowMs;
+				antiCheat.SpawnGraceUntilMs = 0;
+			}
 
-				// Either the last position the client reported or the server's view of the player (simulated further
-				// between the updates, and possibly pushed by the server) can explain the move, whichever is closer
-				Vector2f serverPos = remotePlayerOnServer->_pos;
-				float step = (reportedPos - serverPos).Length();
-				if (antiCheat.HasLastAcceptedPos) {
-					step = std::min(step, (reportedPos - antiCheat.LastAcceptedPos).Length());
+			// The server's own view of the player isn't an explanation of a move, because between the updates it's driven
+			// by the speed the client reported
+			Vector2f fromPos = antiCheat.Movement.GetLastPos();
+			bool isMoveKnown = antiCheat.Movement.HasLastPos();
+			const Scripting::PlayerMoves* scriptMoves = GetScriptPlayerMoves();
+			Scripting::PlayerScriptSandbox* scriptSandbox = GetScriptSandbox(*peerDesc, remotePlayerOnServer);
+			if (scriptMoves != nullptr) {
+				TrackScriptCallbacks(antiCheat, fromPos, reportedPos, antiCheat.Movement.GetElapsedMs(serverNowMs), serverNowMs);
+				if (remotePlayerOnServer->_carryingObject != nullptr) {
+					antiCheat.CarriedMs = serverNowMs;
 				}
+			}
+			MovementContext context = GetMovementContext(peer, remotePlayerOnServer);
+			MovementVerdict verdict = antiCheat.Movement.Check(context, reportedPos, serverNowMs, now);
 
-				if (step <= antiCheat.MoveBudget) {
-					antiCheat.MoveBudget -= step;
-				} else {
-					// The client takes warps on its own, so it may take a fast warp a moment before the server does - the
-					// server then performs the same warp instead, so a lap is counted and the other peers see a teleport.
-					// The warp parks the updates of this player until the client acknowledges it.
-					WarpFlags warpFlags;
-					Vector2f fromPos = (antiCheat.HasLastAcceptedPos ? antiCheat.LastAcceptedPos : serverPos);
-					if (IsPlausibleClientWarp(fromPos, reportedPos, antiCheat.MoveBudget, warpFlags)) {
-						LOGD("[MP] Player {} \"{}\" took a warp on the client first, warping on the server too", playerIndex, peerDesc->PlayerName);
-						remotePlayerOnServer->WarpToPosition(reportedPos, warpFlags | WarpFlags::Fast);
-						return;
-					}
+			if ((verdict.Violation != MovementViolation::None || verdict.MayBeWarp) && serverNowMs < antiCheat.SpawnReturnUntilMs &&
+				(reportedPos - antiCheat.SpawnPos).SqrLength() <= AntiCheatSpawnReturnDistance * AntiCheatSpawnReturnDistance) {
+				// The previous actor was near enough for its last updates to be accepted, only this one is from the spawned player
+				antiCheat.Movement.Reset(reportedPos, serverNowMs);
+				antiCheat.SpawnReturnUntilMs = 0;
+				isMoveKnown = false;
+				verdict = {};
+			}
 
-					float budget = antiCheat.MoveBudget;
-					float excess = step - budget;
-					antiCheat.MoveBudget = 0.0f;
-
-					char details[64];
-					std::size_t length = formatInto(details, "moved {} px, budget {} px", (std::int32_t)step, (std::int32_t)budget);
-					ReportCheatViolation(peer, *peerDesc, CheatViolation::ImplausibleMovement, 1.0f + std::min(excess / 256.0f, 3.0f), { details, length });
-
-					if (excess > AntiCheatMaxUncorrectedExcess) {
-						acceptedPos = serverPos;
-						corrected = true;
-					}
+			if (verdict.IsRejected() || (!isStrict && verdict.MayBeWarp)) {
+				// The client takes warps on its own, so it may take a fast warp a moment before the server does - the
+				// server then performs the same warp instead, so a lap is counted and the other peers see a teleport.
+				// The warp parks the updates of this player until the client acknowledges it.
+				WarpFlags warpFlags;
+				// It could run to the warp and also continue from its target since the last update. Both clocks have to agree on
+				// the time, otherwise a pause would be enough to get to any warp.
+				float distance = maxPlausibleSpeed * FrameTimer::FramesPerSecond * std::min(verdict.ElapsedMs, verdict.ElapsedClientMs) / 1000.0f;
+				if (isStrict) {
+					distance = std::min(distance, AntiCheatStrictWarpDistance);
+				}
+				if (verdict.Violation != MovementViolation::InsideWall && IsPlausibleClientWarp(fromPos, reportedPos, distance, warpFlags)) {
+					LOGD("[MP] Player {} \"{}\" took a warp on the client first, warping on the server too", playerIndex, peerDesc->PlayerName);
+					antiCheat.Movement.Reset(reportedPos, serverNowMs);
+					remotePlayerOnServer->WarpToPosition(reportedPos, warpFlags | WarpFlags::Fast);
+					return true;
 				}
 			}
 
-			if (!corrected) {
-				antiCheat.LastAcceptedPos = acceptedPos;
-				antiCheat.HasLastAcceptedPos = true;
-			} else {
-				// Snap the client back to the server position. Its updates that are already in flight still carry the
-				// rejected position, so they're dropped until it acknowledges the correction (the same grace as for
-				// a warp) - otherwise each of them would count as another violation.
-				peerDesc->LastUpdated = UINT64_MAX;
-				antiCheat.ResetMovement(acceptedPos);
-
-				MemoryStream packet2(20);
-				packet2.WriteVariableUint32(remotePlayerOnServer->_playerIndex);
-				packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(acceptedPos.X * 512.0f));
-				packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(acceptedPos.Y * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(acceptedSpeedX * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(acceptedSpeedY * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(remotePlayerOnServer->_externalForce.X * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(remotePlayerOnServer->_externalForce.Y * 512.0f));
-				_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerMoveInstantly, packet2);
+			// Before the verdict is changed below
+			bool isLongMove = (verdict.MayBeWarp || verdict.Violation == MovementViolation::TooFast || verdict.Violation == MovementViolation::Jump);
+			if (antiCheatMode == AntiCheatMode::Disabled) {
+				if (verdict.IsRejected()) {
+					antiCheat.Movement.Reset(reportedPos, serverNowMs);
+					verdict.Violation = MovementViolation::None;
+				}
 			}
-
-			constexpr RemotePlayerOnServer::PlayerFlags IdleFlags = RemotePlayerOnServer::PlayerFlags::InMenu | RemotePlayerOnServer::PlayerFlags::InConsole;
-			bool wasIdle = (remotePlayerOnServer->Flags & IdleFlags) != RemotePlayerOnServer::PlayerFlags::None;
-			bool isIdle = (flags & IdleFlags) != RemotePlayerOnServer::PlayerFlags::None;
-
-			remotePlayerOnServer->SyncWithServer(acceptedPos, Vector2f(acceptedSpeedX, acceptedSpeedY), flags);
-
-			if (wasIdle != isIdle) {
-				// Broadcast idle state to all other players
-				MemoryStream packet2(6);
-				packet2.WriteVariableUint32(playerIndex);
-				packet2.WriteValue<std::uint8_t>(isIdle ? 0x01 : 0x00);
-				packet2.WriteVariableUint32(0);
-
-				_networkManager->SendTo([this, self = peer](const Peer& peer) {
-					if (peer == self) {
-						return false;
+#if defined(WITH_ANGELSCRIPT)
+			else if (scriptMoves != nullptr && (verdict.MayBeWarp || verdict.Violation == MovementViolation::TooFast ||
+				verdict.Violation == MovementViolation::ThroughWall || verdict.Violation == MovementViolation::Jump ||
+				(verdict.Violation == MovementViolation::InsideWall && scriptSandbox != nullptr))) {
+				ScriptMoveMatch match = MatchScriptMove(antiCheat, fromPos, reportedPos, verdict.ElapsedMs, serverNowMs);
+				bool isUndecided = (scriptSandbox != nullptr && verdict.Violation != MovementViolation::None && match != ScriptMoveMatch::Triggered);
+				if (!isUndecided && match == ScriptMoveMatch::AnyPosition && isStrict && verdict.Violation == MovementViolation::TooFast) {
+					// A script teleports players from time to time, but a sped up player is too fast again and again
+					if (serverNowMs - antiCheat.ScriptJumpWindowMs > AntiCheatScriptJumpWindowMs) {
+						antiCheat.ScriptJumpWindowMs = serverNowMs;
+						antiCheat.ScriptJumpCount = 0;
 					}
-					auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-					return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelSynchronized);
-				}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::MarkRemoteActorAsPlayer, packet2);
+					antiCheat.ScriptJumpCount++;
+				}
+				if (!isUndecided && (match == ScriptMoveMatch::KnownPosition || match == ScriptMoveMatch::Triggered ||
+					(match == ScriptMoveMatch::AnyPosition && verdict.Violation != MovementViolation::None &&
+						(!isStrict || antiCheat.ScriptJumpCount < AntiCheatScriptJumpCount)))) {
+					antiCheat.Movement.Reset(reportedPos, serverNowMs);
+					verdict.Violation = MovementViolation::None;
+				} else if (isUndecided || (match == ScriptMoveMatch::None && verdict.Violation != MovementViolation::None && scriptMoves->CanChangePosition())) {
+					// The script isn't known to do it, but the client may be only ahead of the server, so it's accepted
+					// for now and judged a moment later
+					if (isUndecided && !verdict.MayBeWarp && verdict.Violation == MovementViolation::TooFast && !antiCheat.UnexplainedMoves.empty() &&
+						antiCheat.UnexplainedMoves.back().Verdict.Violation == MovementViolation::TooFast &&
+						serverNowMs - antiCheat.UnexplainedMoves.back().TimeMs < AntiCheatMoveViolationIntervalMs) {
+						// All of it has to be explained by the script, a player that is still too fast would make too many of them
+						antiCheat.UnexplainedMoves.back().Verdict.Amount += verdict.Amount;
+					} else if (antiCheat.UnexplainedMoves.size() < AntiCheatMaxUnexplainedMoves) {
+						bool isWall = (verdict.Violation == MovementViolation::ThroughWall || verdict.Violation == MovementViolation::InsideWall);
+						bool isPossible = (match != ScriptMoveMatch::None || (isWall &&
+							(scriptMoves->AllFlags & Scripting::PlayerMoveFlags::Walls) == Scripting::PlayerMoveFlags::Walls));
+						antiCheat.UnexplainedMoves.push_back({ verdict, fromPos, reportedPos, serverNowMs, true, isPossible });
+					}
+					antiCheat.Movement.ContinueAfterReject(reportedPos, verdict.Violation == MovementViolation::TooFast && !verdict.MayBeWarp);
+					verdict.Violation = MovementViolation::None;
+				}
 			}
-		});
+#endif
+			if (verdict.IsRejected()) {
+				acceptedPos = antiCheat.Movement.GetSafePos();
+				corrected = true;
+			}
+#if defined(WITH_ANGELSCRIPT)
+			if (scriptSandbox != nullptr) {
+				for (const auto& [tick, pressedKeys] : scriptKeys) {
+					scriptSandbox->AddKeys(tick, pressedKeys);
+				}
+				scriptSandbox->AddMove(isMoveKnown ? fromPos : reportedPos, reportedPos, now, scriptTick, isLongMove, serverNowMs);
+			}
+#endif
+
+			if (verdict.Violation == MovementViolation::MovedFrozen) {
+				// The key that thaws the player sooner may have been lost, so it's counted only once for every time it's frozen
+				if (antiCheat.FrozenReported) {
+					verdict.Violation = MovementViolation::None;
+				}
+				antiCheat.FrozenReported = true;
+			}
+
+			if (isStrict) {
+				CheckConnectionGaps(peer, *peerDesc, reportedPos, serverNowMs);
+			}
+
+			if (antiCheat.Movement.GetKeylessRunMs() >= AntiCheatKeylessRunMs && serverNowMs - antiCheat.KeylessRunLoggedMs >= AntiCheatNotifyIntervalMs) {
+				// Too weak to be counted, keys can get lost on the way and analog sticks don't have to use them at all
+				antiCheat.KeylessRunLoggedMs = serverNowMs;
+				LOGW("[AC] Player {} \"{}\" [{}] runs without holding any key for {} ms (not counted)", playerIndex, peerDesc->PlayerName,
+					peer, antiCheat.Movement.GetKeylessRunMs());
+			}
+
+			// Every rejected move is returned, but they aren't counted one by one - a single cause can make several of them
+			if (verdict.Violation != MovementViolation::None && serverNowMs - antiCheat.MoveViolationMs >= AntiCheatMoveViolationIntervalMs) {
+				ReportMoveViolation(peer, *peerDesc, verdict, fromPos, reportedPos, serverNowMs);
+			}
+		}
+
+		if (corrected) {
+			// Snap the client back to its last accepted position. Its updates that are already in flight still carry the
+			// rejected position, so they're dropped until it acknowledges the correction (the same grace as for
+			// a warp) - otherwise each of them would count as another violation.
+			SuspendPlayerUpdates(*peerDesc, acceptedPos, true);
+			SendPlayerMoveInstantly(peer, remotePlayerOnServer, acceptedPos, Vector2f(acceptedSpeedX, acceptedSpeedY));
+		}
+
+		constexpr RemotePlayerOnServer::PlayerFlags IdleFlags = RemotePlayerOnServer::PlayerFlags::InMenu | RemotePlayerOnServer::PlayerFlags::InConsole;
+		bool wasIdle = (remotePlayerOnServer->Flags & IdleFlags) != RemotePlayerOnServer::PlayerFlags::None;
+		bool isIdle = (flags & IdleFlags) != RemotePlayerOnServer::PlayerFlags::None;
+
+		remotePlayerOnServer->SyncWithServer(acceptedPos, Vector2f(acceptedSpeedX, acceptedSpeedY), flags,
+			now <= std::uint64_t(INT64_MAX / 1000) ? std::int64_t(now) * 1000 : -1);
+
+		if (wasIdle != isIdle) {
+			// Broadcast idle state to all other players
+			MemoryStream packet2(6);
+			packet2.WriteVariableUint32(playerIndex);
+			packet2.WriteValue<std::uint8_t>(isIdle ? 0x01 : 0x00);
+			packet2.WriteVariableUint32(0);
+
+			_networkManager->SendTo([this, self = peer](const Peer& peer) {
+				if (peer == self) {
+					return false;
+				}
+				auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+				return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelSynchronized);
+			}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::MarkRemoteActorAsPlayer, packet2);
+		}
 		return true;
 	}
 
-	bool MpLevelHandler::HandleClientPacketPlayerKeyPress(const Peer& peer, ArrayView<const std::uint8_t> data)
+	bool MpLevelHandler::HandleClientPacketPlayerKeyPress(const Peer& peer, ArrayView<const std::uint8_t> data, std::uint64_t serverNowMs)
 	{
 		MemoryStream packet(data);
 		std::uint32_t playerIndex = packet.ReadVariableUint32();
 		std::uint64_t pressedKeys = packet.ReadVariableUint64();
 
-		// Applied on the main thread; the remote player's input is read by the simulation there
-		InvokeAsync([this, peer, playerIndex, pressedKeys]() mutable {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
+			return true;
+		}
 
-			if (auto* remotePlayerOnServer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player)) {
-				std::uint32_t frameCount = theApplication().GetFrameCount();
-				if (remotePlayerOnServer->UpdatedFrame != frameCount) {
-					remotePlayerOnServer->UpdatedFrame = frameCount;
-					remotePlayerOnServer->PressedKeysLast = remotePlayerOnServer->PressedKeys;
-				}
-				remotePlayerOnServer->PressedKeys = pressedKeys;
+		if (auto* remotePlayerOnServer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player)) {
+			remotePlayerOnServer->PressedKeys = pressedKeys;
+
+			auto& antiCheat = peerDesc->AntiCheat;
+			if (antiCheat.UpdateArrivedMs != 0 && antiCheat.KeysInGapMs == 0 && serverNowMs >= antiCheat.UpdateArrivedMs + AntiCheatKeysInGapMs) {
+				antiCheat.KeysInGapMs = serverNowMs;
 			}
-		});
+		}
 
 		//LOGD("Player {} pressed 0x{:.8x}, last state was 0x{:.8x}", playerIndex, it->second.PressedKeys & 0xffffffffu, prevState);
 		return true;
@@ -5811,25 +7047,22 @@ namespace Jazz2::Multiplayer
 
 		LOGD("[MP] ClientPacketType::PlayerChangeWeaponRequest [{}] - playerIndex: {}, weaponType: {}", peer, playerIndex, weaponType);
 
-		// Applied on the main thread; touches the player weapon/ammo state read by the simulation
-		InvokeAsync([this, peer, playerIndex, weaponType]() mutable {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
-				LOGD("[MP] ClientPacketType::PlayerChangeWeaponRequest [{}] - Invalid playerIndex ({})", peer, playerIndex);
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
+			LOGD("[MP] ClientPacketType::PlayerChangeWeaponRequest [{}] - Invalid playerIndex ({})", peer, playerIndex);
+			return true;
+		}
 
-			const auto& playerAmmo = peerDesc->Player->GetWeaponAmmo();
-			if (weaponType >= playerAmmo.size() || playerAmmo[weaponType] == 0) {
-				LOGD("[MP] ClientPacketType::PlayerChangeWeaponRequest [{}] - playerIndex: {} - No ammo in selected weapon", peer, playerIndex);
+		const auto& playerAmmo = peerDesc->Player->GetWeaponAmmo();
+		if (weaponType >= playerAmmo.size() || playerAmmo[weaponType] == 0) {
+			LOGD("[MP] ClientPacketType::PlayerChangeWeaponRequest [{}] - playerIndex: {} - No ammo in selected weapon", peer, playerIndex);
 
-				// Request is denied, send the current weapon back to the client
-				HandlePlayerWeaponChanged(peerDesc->Player, Actors::Player::SetCurrentWeaponReason::Rollback);
-				return;
-			}
+			// Request is denied, send the current weapon back to the client
+			HandlePlayerWeaponChanged(peerDesc->Player, Actors::Player::SetCurrentWeaponReason::Rollback);
+			return true;
+		}
 
-			peerDesc->Player->SetCurrentWeapon((WeaponType)weaponType, Actors::Player::SetCurrentWeaponReason::User);
-		});
+		peerDesc->Player->SetCurrentWeapon((WeaponType)weaponType, Actors::Player::SetCurrentWeaponReason::User);
 		return true;
 	}
 
@@ -5841,40 +7074,45 @@ namespace Jazz2::Multiplayer
 
 		LOGD("[MP] ClientPacketType::PlayerSpectateRequest [{}] - playerIndex: {}, enable: {}", peer, playerIndex, enable);
 
-		// Applied on the main thread; SetPlayerSpectateMode mutates the active player list
-		InvokeAsync([this, peer, playerIndex, enable]() mutable {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
-				LOGD("[MP] ClientPacketType::PlayerSpectateRequest [{}] - Invalid playerIndex ({})", peer, playerIndex);
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
+			LOGD("[MP] ClientPacketType::PlayerSpectateRequest [{}] - Invalid playerIndex ({})", peer, playerIndex);
+			return true;
+		}
 
-			auto& serverConfig = _networkManager->GetServerConfiguration();
-			if (!serverConfig.EnableSpectate) {
-				// Spectate mode is disabled, deny the request
-				return;
-			}
-			bool isSpectating = ((peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
-			if ((enable != 0) == isSpectating) {
-				// Nothing to change - and asking to spectate again would turn a forced spectate mode into one the
-				// player can leave, while leaving it without spectating would respawn the player at a spawn point
-				return;
-			}
-			if (enable == 0 && !CanLeaveSpectateMode(peer, *peerDesc)) {
-				return;
-			}
+		auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (!serverConfig.EnableSpectate) {
+			// Spectate mode is disabled, deny the request
+			return true;
+		}
+		bool isSpectating = ((peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
+		if ((enable != 0) == isSpectating) {
+			// Nothing to change - and asking to spectate again would turn a forced spectate mode into one the
+			// player can leave, while leaving it without spectating would respawn the player at a spawn point
+			return true;
+		}
+		if (enable == 0 && !CanLeaveSpectateMode(peer, *peerDesc)) {
+			return true;
+		}
 
-			// An explicit request is activity, otherwise a player rejoining after an idle spectate would be moved back at once
-			peerDesc->IdleElapsedFrames = 0.0f;
+		// An explicit request is activity, otherwise a player rejoining after an idle spectate would be moved back at once
+		peerDesc->IdleElapsedFrames = 0.0f;
 
-			LOGI("Player {} \"{}\" [{}] {} spectating", playerIndex, peerDesc->PlayerName, peer, enable ? "started"_s : "stopped"_s);
-			SetPlayerSpectateMode(peerDesc->Player, enable ? SpectateMode::Requested : SpectateMode::None);
+		if (enable != 0 && peerDesc->Player->_health <= 0 && IsCompetitiveRoundRunning()) {
+			// The death has to be finished first, otherwise it would never count
+			return true;
+		}
 
-			if (enable) {
-				// A player entering spectate reduces the active count and can satisfy a win condition (e.g. elimination)
-				CheckGameEnds();
-			}
-		});
+		LOGI("Player {} \"{}\" [{}] {} spectating", playerIndex, peerDesc->PlayerName, peer, enable ? "started"_s : "stopped"_s);
+		SetPlayerSpectateMode(peerDesc->Player, enable ? SpectateMode::Requested : SpectateMode::None);
+		if (enable == 0) {
+			StartRespawnCooldown(*peerDesc);
+		}
+
+		if (enable) {
+			// A player entering spectate reduces the active count and can satisfy a win condition (e.g. elimination)
+			CheckGameEnds();
+		}
 		return true;
 	}
 
@@ -5884,39 +7122,43 @@ namespace Jazz2::Multiplayer
 		std::uint32_t playerIndex = packet.ReadVariableUint32();
 		PlayerType playerType = (PlayerType)packet.ReadValue<std::uint8_t>();
 
-		// Applied on the main thread; SetPlayerSpectateMode respawns/mutates the active player list
-		InvokeAsync([this, peer, playerIndex, playerType]() mutable {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
-				LOGD("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Invalid playerIndex ({})", peer, playerIndex);
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
+			LOGD("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Invalid playerIndex ({})", peer, playerIndex);
+			return true;
+		}
 
-			if DEATH_UNLIKELY(playerType != PlayerType::Jazz && playerType != PlayerType::Spaz && playerType != PlayerType::Lori) {
-				LOGW("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Invalid player type", peer);
-				return;
-			}
+		if DEATH_UNLIKELY(playerType != PlayerType::Jazz && playerType != PlayerType::Spaz && playerType != PlayerType::Lori) {
+			LOGW("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Invalid player type", peer);
+			return true;
+		}
 
-			auto& serverConfig = _networkManager->GetServerConfiguration();
-			if DEATH_UNLIKELY(!CanLeaveSpectateMode(peer, *peerDesc)) {
-				// Forced spectators (e.g., a racer who already finished) can't rejoin by changing character
-				LOGD("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Forced to spectate", peer);
-				return;
-			}
+		auto& serverConfig = _networkManager->GetServerConfiguration();
+		if DEATH_UNLIKELY(!CanLeaveSpectateMode(peer, *peerDesc)) {
+			// Forced spectators (e.g., a racer who already finished) can't rejoin by changing character
+			LOGD("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Forced to spectate", peer);
+			return true;
+		}
 
-			std::uint8_t typeBit = (std::uint8_t)(1 << ((std::int32_t)playerType - (std::int32_t)PlayerType::Jazz));
-			if DEATH_UNLIKELY((serverConfig.AllowedPlayerTypes & typeBit) == 0) {
-				LOGW("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Player type {} not allowed", peer, playerType);
-				return;
-			}
+		std::uint8_t typeBit = (std::uint8_t)(1 << ((std::int32_t)playerType - (std::int32_t)PlayerType::Jazz));
+		if DEATH_UNLIKELY((serverConfig.AllowedPlayerTypes & typeBit) == 0) {
+			LOGW("[MP] ClientPacketType::PlayerChangeCharacter [{}] - Player type {} not allowed", peer, playerType);
+			return true;
+		}
 
-			LOGI("Player {} \"{}\" [{}] changing character to {}", playerIndex, peerDesc->PlayerName, peer, playerType);
+		if (peerDesc->IsSpectating == SpectateMode::None && peerDesc->Player->_health <= 0) {
+			// The respawn that follows would be skipped, and with it everything that depends on the death
+			SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::CannotJoinNow));
+			return true;
+		}
 
-			// Respawn the player with the chosen character (also leaves spectate mode if currently spectating)
-			peerDesc->PreferredPlayerType = playerType;
-			peerDesc->IdleElapsedFrames = 0.0f;
-			SetPlayerSpectateMode(peerDesc->Player, SpectateMode::None);
-		});
+		LOGI("Player {} \"{}\" [{}] changing character to {}", playerIndex, peerDesc->PlayerName, peer, playerType);
+
+		// Respawn the player with the chosen character (also leaves spectate mode if currently spectating)
+		peerDesc->PreferredPlayerType = playerType;
+		peerDesc->IdleElapsedFrames = 0.0f;
+		SetPlayerSpectateMode(peerDesc->Player, SpectateMode::None);
+		StartRespawnCooldown(*peerDesc);
 		return true;
 	}
 
@@ -5933,17 +7175,11 @@ namespace Jazz2::Multiplayer
 
 		LOGI("Player {} \"{}\" [{}] requesting team change to {}", peerDesc->Player->_playerIndex, peerDesc->PlayerName, peer, requestedTeam);
 
-		InvokeAsync([this, peer, requestedTeam]() {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr) {
-				return;
-			}
-			if (ChangePlayerTeam(peerDesc->Player, requestedTeam, false)) {
-				SendMessage(peer, UI::MessageLevel::Info, ServerMessage(ServerMessageType::TeamJoined, ServerMessageTeam{peerDesc->Team}));
-			} else {
-				SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::CannotChangeTeam));
-			}
-		});
+		if (ChangePlayerTeam(peerDesc->Player, requestedTeam, false)) {
+			SendMessage(peer, UI::MessageLevel::Info, ServerMessage(ServerMessageType::TeamJoined, ServerMessageTeam{peerDesc->Team}));
+		} else {
+			SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::CannotChangeTeam));
+		}
 		return true;
 	}
 
@@ -5957,73 +7193,77 @@ namespace Jazz2::Multiplayer
 		float speedX = packet.ReadValueAsLE<std::int16_t>() / 512.0f;
 		float speedY = packet.ReadValueAsLE<std::int16_t>() / 512.0f;
 
-		InvokeAsync([this, peer, playerIndex, seqNum, posX, posY, speedX, speedY]() mutable {
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
-				LOGD("[MP] ClientPacketType::PlayerAckWarped [{}] - Invalid playerIndex ({})", peer, playerIndex);
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if DEATH_UNLIKELY(peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_playerIndex != playerIndex) {
+			LOGD("[MP] ClientPacketType::PlayerAckWarped [{}] - Invalid playerIndex ({})", peer, playerIndex);
+			return true;
+		}
 
-			auto* mpPlayer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player);
-			if DEATH_UNLIKELY(mpPlayer == nullptr) {
-				return;
-			}
+		auto* mpPlayer = runtime_cast<RemotePlayerOnServer>(peerDesc->Player);
+		if DEATH_UNLIKELY(mpPlayer == nullptr) {
+			return true;
+		}
 
-			// Only honor an acknowledgement when the server actually initiated a warp/respawn for this
-			// player - every such path parks LastUpdated at UINT64_MAX until the ack arrives. Otherwise a
-			// client could send this at will to force an arbitrary resync (teleport past the anti-cheat).
-			if (peerDesc->LastUpdated != UINT64_MAX) {
-				LOGD("[MP] ClientPacketType::PlayerAckWarped [{}] - No warp pending, ignoring", peer);
-				return;
-			}
+		// Only honor an acknowledgement when the server actually initiated a warp/respawn for this
+		// player - every such path parks LastUpdated at UINT64_MAX until the ack arrives. Otherwise a
+		// client could send this at will to force an arbitrary resync (teleport past the anti-cheat).
+		if (peerDesc->LastUpdated != UINT64_MAX || seqNum > MaxClientTime) {
+			LOGD("[MP] ClientPacketType::PlayerAckWarped [{}] - No warp pending, ignoring", peer);
+			return true;
+		}
 
-			// The client should acknowledge at (approximately) the position the server warped/respawned it to, which is
-			// the shadow's current authoritative position. The shadow is still simulated in the meantime (it may be
-			// falling), so the tolerance grows with the round-trip time.
-			std::uint32_t rttMs = _networkManager->GetRoundTripTimeMs(peer);
-			float maxAckDeviation = std::min(200.0f + GetMaxPlausibleSpeed() * FrameTimer::FramesPerSecond * (rttMs / 1000.0f), 800.0f);
-			Vector2f ackPos(posX, posY);
-			float ackDeviation = (ackPos - mpPlayer->_pos).Length();
-			if (ackDeviation > maxAckDeviation && mpPlayer->_health <= 0) {
-				// A dead player is not synced from the client at all and its respawn is acknowledged separately, so just
-				// keep the server position
-				ackPos = mpPlayer->_pos;
-			} else if (ackDeviation > maxAckDeviation) {
-				// Keep the warp pending and move the client to the authoritative position once more, it acknowledges
-				// that one again - the client value is never trusted
-				char details[64];
-				std::size_t length = formatInto(details, "acknowledged {} px away", (std::int32_t)ackDeviation);
+		// The client should acknowledge at (approximately) the position the server warped/respawned it to, or at the
+		// shadow's current authoritative position. The shadow is still simulated in the meantime (it may be falling), so
+		// the tolerance grows with the round-trip time, but a client that hanged for a moment is late by more than that.
+		std::uint32_t rttMs = _networkManager->GetRoundTripTimeMs(peer);
+		float maxAckDeviation = std::min(200.0f + GetMaxPlausibleSpeed() * FrameTimer::FramesPerSecond * (rttMs / 1000.0f), 800.0f);
+		Vector2f ackPos(posX, posY);
+		float ackDeviation = std::min((ackPos - mpPlayer->_pos).Length(), (ackPos - peerDesc->AntiCheat.SuspendedPos).Length());
+		if (ackDeviation > maxAckDeviation && mpPlayer->_health <= 0) {
+			// A dead player is not synced from the client at all and its respawn is acknowledged separately, so just
+			// keep the server position
+			ackPos = mpPlayer->_pos;
+		} else if (ackDeviation > maxAckDeviation) {
+			// Keep the warp pending and move the client to the authoritative position once more, it acknowledges
+			// that one again - the client value is never trusted
+			char details[64];
+			std::size_t length = formatInto(details, "acknowledged {} px away", (std::int32_t)ackDeviation);
+			if (_networkManager->GetServerConfiguration().AntiCheat == AntiCheatMode::Strict &&
+				MatchScriptMove(peerDesc->AntiCheat, peerDesc->AntiCheat.SuspendedPos, ackPos, 0, GetAntiCheatTimeMs()) == ScriptMoveMatch::None) {
+				// A client that hanged for a moment can be late with it, and its script can move it again
 				ReportCheatViolation(peer, *peerDesc, CheatViolation::WarpMismatch, 1.0f, { details, length });
-
-				MemoryStream packet2(20);
-				packet2.WriteVariableUint32(mpPlayer->_playerIndex);
-				packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(mpPlayer->_pos.X * 512.0f));
-				packet2.WriteValueAsLE<std::int32_t>((std::int32_t)(mpPlayer->_pos.Y * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_speed.X * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_speed.Y * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_externalForce.X * 512.0f));
-				packet2.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_externalForce.Y * 512.0f));
-				_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerMoveInstantly, packet2);
-				return;
 			}
 
-			LOGD("[MP] ClientPacketType::PlayerAckWarped [{}] - playerIndex: {}, seqNum: {}, x: {}, y: {}",
-				peer, playerIndex, seqNum, ackPos.X, ackPos.Y);
+			SuspendPlayerUpdates(*peerDesc, mpPlayer->_pos, true);
+			SendPlayerMoveInstantly(peer, mpPlayer, mpPlayer->_pos, mpPlayer->_speed);
+			return true;
+		}
 
-			peerDesc->LastUpdated = seqNum;
-			// The movement check continues from the acknowledged position with a full budget
-			peerDesc->AntiCheat.ResetMovement(ackPos);
-			mpPlayer->ForceResyncWithServer(ackPos, Vector2f(speedX, speedY));
-			mpPlayer->_canTakeDamage = true;
-			mpPlayer->_justWarped = true;
-		});
+		LOGD("[MP] ClientPacketType::PlayerAckWarped [{}] - playerIndex: {}, seqNum: {}, x: {}, y: {}",
+			peer, playerIndex, seqNum, ackPos.X, ackPos.Y);
+
+		peerDesc->LastUpdated = seqNum;
+		// The movement check continues from the acknowledged position, with a full budget if the server moved the player
+		auto& movement = peerDesc->AntiCheat.Movement;
+		if (movement.IsRejected() && (ackPos - movement.GetLastPos()).Length() <= maxAckDeviation) {
+			movement.ResumeAfterReject(ackPos);
+		} else {
+			movement.Reset(ackPos, GetAntiCheatTimeMs());
+		}
+		mpPlayer->ForceResyncWithServer(ackPos, Vector2f(speedX, speedY));
+		mpPlayer->_canTakeDamage = true;
+		mpPlayer->_justWarped = true;
+		// The client respawns with its own full health
+		if (mpPlayer->_health > 0) {
+			HandlePlayerSetHealth(mpPlayer, mpPlayer->_health);
+		}
 		return true;
 	}
 
 	bool MpLevelHandler::HandleServerPacketRpc(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
 		// The actor RPC handler can mutate arbitrary game state, so run it on the main thread rather than the
-		// network thread (mirrors HandleClientPacketRpc). The packet buffer is freed as soon as this returns,
+		// network thread. The packet buffer is freed as soon as this returns,
 		// so copy it into an owned buffer.
 		Array<std::uint8_t> buffer{NoInit, data.size()};
 		if (data.size() > 0) {
@@ -6062,8 +7302,7 @@ namespace Jazz2::Multiplayer
 			case PeerPropertyType::Connected:
 			case PeerPropertyType::Disconnected: {
 				std::uint8_t playerNameLength = packet.ReadValue<std::uint8_t>();
-				String playerName{NoInit, playerNameLength};
-				packet.Read(playerName.data(), playerNameLength);
+				String playerName = ReadString(packet, playerNameLength);
 
 				LOGD("[MP] ServerPacketType::PeerSetProperty - type: {}, peer: 0x{:.8x}, name: \"{}\"",
 					type, peerId, playerName);
@@ -6081,14 +7320,12 @@ namespace Jazz2::Multiplayer
 			}
 			case PeerPropertyType::Roasted: {
 				std::uint8_t victimNameLength = packet.ReadValue<std::uint8_t>();
-				String victimName{NoInit, victimNameLength};
-				packet.Read(victimName.data(), victimNameLength);
+				String victimName = ReadString(packet, victimNameLength);
 
 				DEATH_UNUSED std::uint64_t attackerPeerId = packet.ReadVariableUint64();
 
 				std::uint8_t attackerNameLength = packet.ReadValue<std::uint8_t>();
-				String attackerName{NoInit, attackerNameLength};
-				packet.Read(attackerName.data(), attackerNameLength);
+				String attackerName = ReadString(packet, attackerNameLength);
 
 				LOGD("[MP] ServerPacketType::PeerSetProperty - type: {}, victim: 0x{:.8x}, victim-name: \"{}\", attacker: 0x{:.8x}, attacker-name: \"{}\"",
 					type, peerId, victimName, attackerPeerId, attackerName);
@@ -6108,13 +7345,9 @@ namespace Jazz2::Multiplayer
 			}
 			case PeerPropertyType::ClientID: {
 				std::uint32_t clientID = packet.ReadVariableUint32();
-				std::uint8_t flags = packet.ReadValue<std::uint8_t>();
-				LOGD("[MP] ServerPacketType::PeerSetProperty - type: {}, clientID: {}, flags: 0x{:.2x}", type, clientID, flags);
-				InvokeAsync([this, clientID, flags]() {
+				LOGD("[MP] ServerPacketType::PeerSetProperty - type: {}, clientID: {}", type, clientID);
+				InvokeAsync([this, clientID]() {
 					_localClientID = clientID;
-					if (auto peerDesc = _networkManager->GetPeerDescriptor(LocalPeer)) {
-						peerDesc->IsAdmin = ((flags & 0x01) != 0);
-					}
 				});
 				break;
 			}
@@ -6125,7 +7358,7 @@ namespace Jazz2::Multiplayer
 	bool MpLevelHandler::HandleServerPacketLoadLevel(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
 		// Start to ignore all incoming packets, because they no longer belong to this handler
-		_ignorePackets = true;
+		*_ignorePackets = true;
 
 		LOGD("[MP] ServerPacketType::LoadLevel");
 		return false;
@@ -6258,8 +7491,11 @@ namespace Jazz2::Multiplayer
 					LOGW("[MP] ServerPacketType::LevelSetProperty::Music - Malformed packet");
 					return true;
 				}
-				String path{NoInit, pathLength};
-				packet.Read(path.data(), pathLength);
+				String path = ReadString(packet, pathLength);
+				if DEATH_UNLIKELY(!path.empty() && !Formats::LevelFile::IsSafeTileSetPath(path)) {
+					LOGW("[MP] ServerPacketType::LevelSetProperty::Music - Malformed packet");
+					return true;
+				}
 
 				LOGD("[MP] ServerPacketType::LevelSetProperty::Music - path: \"{}\", flags: {}", path, flags);
 
@@ -6273,13 +7509,12 @@ namespace Jazz2::Multiplayer
 			case LevelPropertyType::LevelText: {
 				std::uint32_t textId = packet.ReadVariableUint32();
 				std::uint32_t textLength = packet.ReadVariableUint32();
-				if DEATH_UNLIKELY(textLength > 8192) {
+				if DEATH_UNLIKELY(textId >= Formats::LevelTextsChunk::MaxTexts || textLength > 8192) {
 					// Refuse an implausibly long (attacker-controlled) length before allocating a buffer for it
 					LOGW("[MP] ServerPacketType::LevelSetProperty::LevelText - Malformed packet");
 					return true;
 				}
-				String text{NoInit, textLength};
-				packet.Read(text.data(), textLength);
+				String text = ReadString(packet, textLength);
 
 				LOGD("[MP] ServerPacketType::LevelSetProperty::LevelText - textId: {}, length: {}", textId, textLength);
 
@@ -6376,8 +7611,7 @@ namespace Jazz2::Multiplayer
 				LOGW("[MP] ServerPacketType::ShowInGameLobby - Malformed packet");
 				return true;
 			}
-			welcomeMessage = String(NoInit, welcomeMessageLength);
-			packet.Read(welcomeMessage.data(), welcomeMessageLength);
+			welcomeMessage = ReadString(packet, welcomeMessageLength);
 		}
 		if (flags & 0x08) {
 			// TODO: Welcome server logo
@@ -6456,8 +7690,7 @@ namespace Jazz2::Multiplayer
 			LOGW("[MP] ServerPacketType::PlaySfx - Malformed packet");
 			return true;
 		}
-		String identifier = String(NoInit, identifierLength);
-		packet.Read(identifier.data(), identifierLength);
+		String identifier = ReadString(packet, identifierLength);
 
 		// TODO: Use only lock here
 		InvokeAsync([this, actorId, flags, gain, pitch, identifier = Death::move(identifier)]() {
@@ -6492,8 +7725,7 @@ namespace Jazz2::Multiplayer
 			LOGW("[MP] ServerPacketType::StopSfx - Malformed packet");
 			return true;
 		}
-		String identifier = String(NoInit, identifierLength);
-		packet.Read(identifier.data(), identifierLength);
+		String identifier = ReadString(packet, identifierLength);
 
 		InvokeAsync([this, actorId, identifier = Death::move(identifier)]() {
 			StopTrackedSfx(actorId, identifier);
@@ -6561,8 +7793,7 @@ namespace Jazz2::Multiplayer
 			LOGW("[MP] ServerPacketType::PlayCommonSfx - Malformed packet");
 			return true;
 		}
-		String identifier(NoInit, identifierLength);
-		packet.Read(identifier.data(), identifierLength);
+		String identifier = ReadString(packet, identifierLength);
 
 		// TODO: Use only lock here
 		InvokeAsync([this, posX, posY, gain, pitch, identifier = Death::move(identifier)]() {
@@ -6584,18 +7815,13 @@ namespace Jazz2::Multiplayer
 		}
 		// Also from a client still in the lobby, as JJ2+ has it (a script asks the server for its state when the level loads)
 		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-		if DEATH_UNLIKELY(peerDesc == nullptr || !peerDesc->IsAuthenticated) {
+		if DEATH_UNLIKELY(peerDesc == nullptr) {
 			return true;
 		}
 
-		String bytes{NoInit, size};
-		packet.Read(bytes.data(), size);
-		std::int32_t fromClientID = std::int32_t(peerDesc->ClientID);
-		InvokeAsync([this, fromClientID, bytes = Death::move(bytes)]() {
-			if (_scripts != nullptr) {
-				_scripts->OnReceivePacket(fromClientID, arrayView(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
-			}
-		});
+		if (_scripts != nullptr) {
+			_scripts->OnReceivePacket(std::int32_t(peerDesc->ClientID), data.sliceSize(std::size_t(packet.GetPosition()), size));
+		}
 #endif
 		return true;
 	}
@@ -6611,8 +7837,7 @@ namespace Jazz2::Multiplayer
 			return true;
 		}
 
-		String bytes{NoInit, size};
-		packet.Read(bytes.data(), size);
+		String bytes = ReadString(packet, size);
 		InvokeAsync([this, fromClientID, bytes = Death::move(bytes)]() {
 			if (_scripts != nullptr) {
 				_scripts->OnReceivePacket(fromClientID, arrayView(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()));
@@ -6694,9 +7919,9 @@ namespace Jazz2::Multiplayer
 		fire.GunspotPos.Y = packet.ReadValueAsLE<float>();
 		fire.Angle = packet.ReadValueAsLE<float>();
 		// Nothing a client made up may get through as a number that isn't one
-		return (fire.Weapon < WeaponType::Count && std::isfinite(fire.AimAngle) && std::isfinite(fire.OwnerPos.X) && std::isfinite(fire.OwnerPos.Y) &&
-			std::isfinite(fire.OwnerSpeed.X) && std::isfinite(fire.OwnerSpeed.Y) && std::isfinite(fire.GunspotPos.X) &&
-			std::isfinite(fire.GunspotPos.Y) && std::isfinite(fire.Angle) && packet.GetPosition() <= packet.GetSize());
+		return (fire.Weapon < WeaponType::Count && isFinite(fire.AimAngle) && isFinite(fire.OwnerPos.X) && isFinite(fire.OwnerPos.Y) &&
+			isFinite(fire.OwnerSpeed.X) && isFinite(fire.OwnerSpeed.Y) && isFinite(fire.GunspotPos.X) &&
+			isFinite(fire.GunspotPos.Y) && isFinite(fire.Angle) && packet.GetPosition() <= packet.GetSize());
 	}
 
 	void MpLevelHandler::HandleScriptedFire(Actors::Player* player, const Scripting::ScriptedFire& fire, bool fromBehavior)
@@ -6753,84 +7978,83 @@ namespace Jazz2::Multiplayer
 			return true;
 		}
 
-		// Applied on the main thread, it makes actors and spends the ammo of the player
-		InvokeAsync([this, peer, fire]() mutable {
-			// How far from where the player is here it may have fired, the client is ahead by the delay of the network
-			constexpr float MaxOwnerDistance = 192.0f;
-			constexpr float MaxGunspotDistance = 64.0f;
-			constexpr float MaxOwnerSpeed = 32.0f;
-			// The bullets a client may fire at once and how many more each second, more than a script fires in a tick
-			constexpr float BudgetMax = 48.0f;
-			constexpr float BudgetPerSecond = 140.0f;
+		// How far from where the player is here it may have fired, the client is ahead by the delay of the network
+		constexpr float MaxOwnerDistance = 192.0f;
+		constexpr float MaxGunspotDistance = 64.0f;
+		constexpr float MaxOwnerSpeed = 32.0f;
+		// The bullets a client may fire at once and how many more each second, more than a script fires in a tick
+		constexpr float BudgetMax = 48.0f;
+		constexpr float BudgetPerSecond = 140.0f;
 
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if (_scripts == nullptr || peerDesc == nullptr || peerDesc->Player == nullptr) {
-				return;
-			}
-			MpPlayer* player = peerDesc->Player;
-			if (player->_health <= 0 || player->_playerType == PlayerType::Spectate || player->_frozenTimeLeft > 0.0f ||
-				(fire.OwnerPos - player->_pos).Length() > MaxOwnerDistance) {
-				LOGD("[MP] ClientPacketType::PlayerScriptedFire [{}] - Rejected for player {}", peer, player->GetPlayerIndex());
-				return;
-			}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if (_scripts == nullptr || peerDesc == nullptr || peerDesc->Player == nullptr) {
+			return true;
+		}
+		MpPlayer* player = peerDesc->Player;
+		if (player->_health <= 0 || player->_playerType == PlayerType::Spectate || player->_frozenTimeLeft > 0.0f ||
+			(fire.OwnerPos - player->_pos).Length() > MaxOwnerDistance) {
+			LOGD("[MP] ClientPacketType::PlayerScriptedFire [{}] - Rejected for player {}", peer, player->GetPlayerIndex());
+			return true;
+		}
 
-			auto [budgetIt, added] = _scriptedFireBudgets.try_emplace(player->GetPlayerIndex(), ScriptedFireBudget{BudgetMax, _elapsedFrames});
-			ScriptedFireBudget& budget = budgetIt->second;
-			budget.Tokens = std::min(BudgetMax, budget.Tokens + std::max(_elapsedFrames - budget.LastFrame, 0.0f) * BudgetPerSecond / FrameTimer::FramesPerSecond);
-			budget.LastFrame = _elapsedFrames;
-			if (budget.Tokens < 1.0f) {
-				LOGD("[MP] ClientPacketType::PlayerScriptedFire [{}] - Too many bullets of player {}", peer, player->GetPlayerIndex());
-				return;
-			}
-			budget.Tokens -= 1.0f;
+		auto [budgetIt, added] = _scriptedFireBudgets.try_emplace(player->GetPlayerIndex(), ScriptedFireBudget{BudgetMax, _elapsedFrames});
+		ScriptedFireBudget& budget = budgetIt->second;
+		budget.Tokens = std::min(BudgetMax, budget.Tokens + std::max(_elapsedFrames - budget.LastFrame, 0.0f) * BudgetPerSecond / FrameTimer::FramesPerSecond);
+		budget.LastFrame = _elapsedFrames;
+		if (budget.Tokens < 1.0f) {
+			LOGD("[MP] ClientPacketType::PlayerScriptedFire [{}] - Too many bullets of player {}", peer, player->GetPlayerIndex());
+			return true;
+		}
+		budget.Tokens -= 1.0f;
 
-			std::int32_t weaponIndex = std::int32_t(fire.Weapon);
-			if (!GetWeaponDefinition(fire.Weapon).Options.Allowed) {
-				return;
-			}
-			bool fromScript = ((fire.Flags & Scripting::ScriptedFire::FlagsType::FromScript) == Scripting::ScriptedFire::FlagsType::FromScript);
-			bool depleteAmmo = (!fromScript || (fire.Flags & Scripting::ScriptedFire::FlagsType::DepleteAmmo) == Scripting::ScriptedFire::FlagsType::DepleteAmmo);
-			bool requireAmmo = (!fromScript || (fire.Flags & Scripting::ScriptedFire::FlagsType::RequireAmmo) == Scripting::ScriptedFire::FlagsType::RequireAmmo);
-			auto& ammo = player->_inventory.WeaponAmmo[weaponIndex];
-			bool infinite = (fire.Weapon == WeaponType::Blaster || ammo == UINT16_MAX);
-			if (requireAmmo && !infinite && ammo == 0) {
-				return;
-			}
-			// The upgrades as the server knows them
-			fire.Upgrades = player->_inventory.WeaponUpgrades[weaponIndex];
+		std::int32_t weaponIndex = std::int32_t(fire.Weapon);
+		if (!GetWeaponDefinition(fire.Weapon).Options.Allowed) {
+			return true;
+		}
+		// Only a script decides whether its shots need ammo, so the client can't claim it for a script that never fires any
+		bool fromScript = ((fire.Flags & Scripting::ScriptedFire::FlagsType::FromScript) == Scripting::ScriptedFire::FlagsType::FromScript &&
+			_scripts->IsFiringBullets());
+		bool depleteAmmo = (!fromScript || (fire.Flags & Scripting::ScriptedFire::FlagsType::DepleteAmmo) == Scripting::ScriptedFire::FlagsType::DepleteAmmo);
+		bool requireAmmo = (!fromScript || (fire.Flags & Scripting::ScriptedFire::FlagsType::RequireAmmo) == Scripting::ScriptedFire::FlagsType::RequireAmmo);
+		auto& ammo = player->_inventory.WeaponAmmo[weaponIndex];
+		bool infinite = (fire.Weapon == WeaponType::Blaster || ammo == UINT16_MAX);
+		if (requireAmmo && !infinite && ammo == 0) {
+			return true;
+		}
+		// The upgrades as the server knows them
+		fire.Upgrades = player->_inventory.WeaponUpgrades[weaponIndex];
 
-			if ((fire.Flags & Scripting::ScriptedFire::FlagsType::Native) == Scripting::ScriptedFire::FlagsType::Native) {
-				// A weapon of the game `fireBullet()` fired there, the shots come to the client as the server's objects
-				if (fromScript) {
-					_scripts->FireNativeBulletOfClient(player, fire);
-				}
-				return;
+		if ((fire.Flags & Scripting::ScriptedFire::FlagsType::Native) == Scripting::ScriptedFire::FlagsType::Native) {
+			// A weapon of the game `fireBullet()` fired there, the shots come to the client as the server's objects
+			if (fromScript) {
+				_scripts->FireNativeBulletOfClient(player, fire);
 			}
-			if (!_scripts->IsScriptedWeapon(fire.Weapon)) {
-				return;
-			}
-			if ((fire.GunspotPos - fire.OwnerPos).Length() > MaxGunspotDistance) {
-				fire.GunspotPos = fire.OwnerPos;
-			}
-			if ((Vector2f(float(fire.InitialPos.X), float(fire.InitialPos.Y)) - fire.OwnerPos).Length() > MaxGunspotDistance) {
-				fire.InitialPos.X = std::int32_t(fire.OwnerPos.X);
-				fire.InitialPos.Y = std::int32_t(fire.OwnerPos.Y);
-			}
-			fire.OwnerSpeed.X = std::clamp(fire.OwnerSpeed.X, -MaxOwnerSpeed, MaxOwnerSpeed);
-			fire.OwnerSpeed.Y = std::clamp(fire.OwnerSpeed.Y, -MaxOwnerSpeed, MaxOwnerSpeed);
+			return true;
+		}
+		if (!_scripts->IsScriptedWeapon(fire.Weapon)) {
+			return true;
+		}
+		if ((fire.GunspotPos - fire.OwnerPos).Length() > MaxGunspotDistance) {
+			fire.GunspotPos = fire.OwnerPos;
+		}
+		if ((Vector2f(float(fire.InitialPos.X), float(fire.InitialPos.Y)) - fire.OwnerPos).Length() > MaxGunspotDistance) {
+			fire.InitialPos.X = std::int32_t(fire.OwnerPos.X);
+			fire.InitialPos.Y = std::int32_t(fire.OwnerPos.Y);
+		}
+		fire.OwnerSpeed.X = std::clamp(fire.OwnerSpeed.X, -MaxOwnerSpeed, MaxOwnerSpeed);
+		fire.OwnerSpeed.Y = std::clamp(fire.OwnerSpeed.Y, -MaxOwnerSpeed, MaxOwnerSpeed);
 
-			// The client spent the ammo already, the same is spent here (see Player::FireCurrentWeapon())
-			if (depleteAmmo && !infinite) {
-				ammo = std::uint16_t(ammo >= 256 ? ammo - 256 : 0);
-				if (ammo == 0) {
-					player->_inventory.WeaponUpgrades[weaponIndex] &= ~0x01;
-				}
+		// The client spent the ammo already, the same is spent here (see Player::FireCurrentWeapon())
+		if (depleteAmmo && !infinite) {
+			ammo = std::uint16_t(ammo >= 256 ? ammo - 256 : 0);
+			if (ammo == 0) {
+				player->_inventory.WeaponUpgrades[weaponIndex] &= ~0x01;
 			}
+		}
 
-			// What they hit is what the client reports (see HandleClientPacketPlayerScriptedHit())
-			_scripts->FireScriptedBullets(player->shared_from_this(), _scripts->GetScriptPlayerID(player), fire, false, true);
-			BroadcastScriptedFire(player->GetPlayerIndex(), fire, &peer);
-		});
+		// What they hit is what the client reports (see HandleClientPacketPlayerScriptedHit())
+		_scripts->FireScriptedBullets(player->shared_from_this(), _scripts->GetScriptPlayerID(player), fire, false, true);
+		BroadcastScriptedFire(player->GetPlayerIndex(), fire, &peer);
 #endif
 		return true;
 	}
@@ -6873,6 +8097,7 @@ namespace Jazz2::Multiplayer
 #if defined(WITH_ANGELSCRIPT)
 		constexpr std::uint32_t MaxObjects = 4096;
 		constexpr std::uint32_t MaxDrawsSize = 65536;
+		constexpr std::size_t MaxTotalSize = 4 * 1024 * 1024;
 
 		struct Entry {
 			std::uint32_t ActorID;
@@ -6890,15 +8115,20 @@ namespace Jazz2::Multiplayer
 
 		SmallVector<Entry, 0> entries;
 		entries.reserve(count);
+		std::size_t totalSize = 0;
 		for (std::uint32_t i = 0; i < count; i++) {
 			std::uint32_t actorId = packet.ReadVariableUint32();
 			std::uint32_t size = packet.ReadVariableUint32();
-			if DEATH_UNLIKELY(size > MaxDrawsSize) {
+			totalSize += size;
+			if DEATH_UNLIKELY(size > MaxDrawsSize || totalSize > MaxTotalSize) {
 				LOGW("[MP] ServerPacketType::UpdateObjectDraws - Malformed packet");
 				return true;
 			}
 			String bytes{NoInit, size};
-			packet.Read(bytes.data(), size);
+			if DEATH_UNLIKELY(packet.Read(bytes.data(), size) != std::int64_t(size)) {
+				LOGW("[MP] ServerPacketType::UpdateObjectDraws - Malformed packet");
+				return true;
+			}
 			entries.push_back({ actorId, Death::move(bytes) });
 		}
 
@@ -7004,8 +8234,8 @@ namespace Jazz2::Multiplayer
 			}
 			if (pending.MovesPlayer && player->_health > 0) {
 				// The updates of the client in flight still carry where it was, they'd take the player back
-				peerDesc->LastUpdated = UINT64_MAX;
-				peerDesc->AntiCheat.ResetMovement(player->_pos);
+				SuspendPlayerUpdates(*peerDesc, player->_pos);
+				peerDesc->AntiCheat.Movement.Reset(player->_pos, GetAntiCheatTimeMs());
 			}
 			MemoryStream packet(8 + pending.Changes.size() * sizeof(ScriptPlayerChangeData::Bytes));
 			packet.WriteVariableUint32(playerIndex);
@@ -7083,31 +8313,29 @@ namespace Jazz2::Multiplayer
 		std::int8_t slot = packet.ReadValue<std::int8_t>();
 		std::uint32_t actorId = packet.ReadVariableUint32();
 
-		InvokeAsync([this, peer, sequence, slot, actorId]() {
-			// How far from the bullet here the object may be, the client saw it where it was a moment ago
-			constexpr float MaxHitDistance = 224.0f;
+		// How far from the bullet here the object may be, the client saw it where it was a moment ago
+		constexpr float MaxHitDistance = 224.0f;
 
-			auto peerDesc = _networkManager->GetPeerDescriptor(peer);
-			if (_scripts == nullptr || peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_health <= 0) {
-				return;
-			}
-			Actors::ActorBase* target = nullptr;
-			{
-				std::unique_lock lock(_lock);
-				for (const auto& [actor, info] : _remotingActors) {
-					if (info.ActorID == actorId) {
-						target = actor;
-						break;
-					}
+		auto peerDesc = _networkManager->GetPeerDescriptor(peer);
+		if (_scripts == nullptr || peerDesc == nullptr || peerDesc->Player == nullptr || peerDesc->Player->_health <= 0) {
+			return true;
+		}
+		Actors::ActorBase* target = nullptr;
+		{
+			std::unique_lock lock(_lock);
+			for (const auto& [actor, info] : _remotingActors) {
+				if (info.ActorID == actorId) {
+					target = actor;
+					break;
 				}
 			}
-			if (target == nullptr || runtime_cast<Actors::Player>(target) != nullptr) {
-				return;
-			}
-			if (!_scripts->ApplyClientHit(peerDesc->Player, sequence, slot, target, MaxHitDistance)) {
-				LOGD("[MP] ClientPacketType::PlayerScriptedHit [{}] - Rejected hit of actor {}", peer, actorId);
-			}
-		});
+		}
+		if (target == nullptr || runtime_cast<Actors::Player>(target) != nullptr) {
+			return true;
+		}
+		if (!_scripts->ApplyClientHit(peerDesc->Player, sequence, slot, target, MaxHitDistance)) {
+			LOGD("[MP] ClientPacketType::PlayerScriptedHit [{}] - Rejected hit of actor {}", peer, actorId);
+		}
 #endif
 		return true;
 	}
@@ -7183,8 +8411,7 @@ namespace Jazz2::Multiplayer
 			return true;
 		}
 
-		String message{NoInit, messageLength};
-		packet.Read(message.data(), messageLength);
+		String message = ReadString(packet, messageLength);
 
 		if (level == UI::MessageLevel::Chat && playerIndex == _lastSpawnedActorId) {
 			level = UI::MessageLevel::Echo;
@@ -7259,9 +8486,40 @@ namespace Jazz2::Multiplayer
 		LOGD("[MP] ServerPacketType::SetTrigger - id: {}, state: {}", triggerId, newState);
 
 		InvokeAsync([this, triggerId, newState]() {
-			TileMap()->SetTrigger(triggerId, newState);
+			_serverTriggers.push_back({ triggerId, newState });
+			ApplyServerTriggers();
 		});
 		return true;
+	}
+
+	void MpLevelHandler::ApplyServerTriggers()
+	{
+		if (_serverTriggers.empty()) {
+			return;
+		}
+
+		// A script on the server can turn a trigger off right after it's turned on, and both changes can come in the same frame.
+		// The script here has to see each of them for at least one tick, otherwise it would do something else than the server.
+#if defined(WITH_ANGELSCRIPT)
+		std::int32_t nextTick = (_scripts != nullptr ? _scripts->GetNextTick() : -1);
+#else
+		constexpr std::int32_t nextTick = -1;
+#endif
+		if (_serverTriggersTick != nextTick || nextTick < 0) {
+			_serverTriggersTick = nextTick;
+			_serverTriggersInTick = 0;
+		}
+		std::size_t count = 0;
+		for (std::pair<std::uint8_t, bool> trigger : _serverTriggers) {
+			std::uint32_t mask = (trigger.first < Tiles::TileMap::TriggerCount && nextTick >= 0 ? (1u << trigger.first) : 0u);
+			if ((_serverTriggersInTick & mask) != 0) {
+				_serverTriggers[count++] = trigger;
+				continue;
+			}
+			_serverTriggersInTick |= mask;
+			TileMap()->SetTrigger(trigger.first, trigger.second);
+		}
+		_serverTriggers.resize(count);
 	}
 
 	bool MpLevelHandler::HandleServerPacketAdvanceTileAnimation(const Peer& peer, ArrayView<const std::uint8_t> data)
@@ -7281,6 +8539,9 @@ namespace Jazz2::Multiplayer
 
 	bool MpLevelHandler::HandleServerPacketCreateDebris(const Peer& peer, ArrayView<const std::uint8_t> data)
 	{
+		// More than any object breaks into
+		constexpr std::int32_t MaxSpriteDebris = 256;
+
 		MemoryStream packet(data);
 		std::uint8_t effect = packet.ReadValue<std::uint8_t>();
 		std::uint32_t actorId = packet.ReadVariableUint32();
@@ -7289,21 +8550,22 @@ namespace Jazz2::Multiplayer
 
 		if (effect == UINT8_MAX) {
 			AnimState state = (AnimState)packet.ReadVariableUint32();
-			std::int32_t count = packet.ReadVariableInt32();
+			std::int32_t count = std::clamp<std::int32_t>(packet.ReadVariableInt32(), 0, MaxSpriteDebris);
 			// A server of an older version doesn't send the elasticity, the debris bounces as it used to then
 			float elasticity = 0.8f;
 			if (packet.GetSize() - packet.GetPosition() >= std::int64_t(sizeof(float))) {
 				float value = packet.ReadValueAsLE<float>();
-				if (std::isfinite(value)) {
+				if (isFinite(value)) {
 					elasticity = std::clamp(value, 0.0f, 1.0f);
 				}
 			}
+			bool vanishAtRest = (packet.GetSize() - packet.GetPosition() >= 1 && packet.ReadValue<std::uint8_t>() != 0);
 
-			InvokeAsync([this, actorId, state, count, elasticity]() {
+			InvokeAsync([this, actorId, state, count, elasticity, vanishAtRest]() {
 				std::unique_lock lock(_lock);
 				auto it = _remoteActors.find(actorId);
 				if DEATH_LIKELY(it != _remoteActors.end()) {
-					it->second->CreateSpriteDebris(state, count, elasticity);
+					it->second->CreateSpriteDebris(state, count, elasticity, vanishAtRest);
 				} else {
 					LOGD("[MP] ServerPacketType::CreateDebris - actorId: {} - Actor not found", actorId);
 				}
@@ -7392,6 +8654,12 @@ namespace Jazz2::Multiplayer
 		_lastSpawnedActorId = playerIndex;
 
 		InvokeAsync([this, playerType, health, flags, teamId, posX, posY, hasCarryOver, carryOver]() {
+			if DEATH_UNLIKELY(!_players.empty()) {
+				// The server destroys the previous one first, a client has only one player
+				LOGW("[MP] ServerPacketType::CreateControllablePlayer - The player already exists");
+				return;
+			}
+
 			auto peerDesc = _networkManager->GetPeerDescriptor(LocalPeer);
 			// Stash the carried-over progression (online co-op level change / reconnect) on the descriptor
 			// before activating the player, so MpPlayer::OnActivatedAsync applies it after the base reset
@@ -7454,15 +8722,15 @@ namespace Jazz2::Multiplayer
 			LOGW("[MP] ServerPacketType::CreateRemoteActor - Malformed packet");
 			return true;
 		}
-		String metadataPath = String(NoInit, metadataLength);
-		packet.Read(metadataPath.data(), metadataLength);
+		String metadataPath = ReadString(packet, metadataLength);
 		AnimState anim = (AnimState)packet.ReadVariableUint32();
 		float rotation = packet.ReadValueAsLE<std::uint16_t>() * fRadAngle360 / UINT16_MAX;
 		float scaleX = (float)Half{packet.ReadValueAsLE<std::uint16_t>()};
 		float scaleY = (float)Half{packet.ReadValueAsLE<std::uint16_t>()};
 		Actors::ActorRendererType rendererType = (Actors::ActorRendererType)packet.ReadValue<std::uint8_t>();
 		std::uint8_t blendingPresetRaw = packet.ReadValue<std::uint8_t>();
-		if DEATH_UNLIKELY(blendingPresetRaw > (std::uint8_t)DrawableNode::BlendingPreset::Multiply) {
+		if DEATH_UNLIKELY(blendingPresetRaw > (std::uint8_t)DrawableNode::BlendingPreset::Multiply ||
+			(!metadataPath.empty() && !Formats::LevelFile::IsSafeTileSetPath(metadataPath))) {
 			LOGW("[MP] ServerPacketType::CreateRemoteActor - Malformed packet");
 			return true;
 		}
@@ -7502,6 +8770,9 @@ namespace Jazz2::Multiplayer
 
 			remoteActor->AssignMetadata(flags, state, metadataPath, anim, rotation, scaleX, scaleY, rendererType, blendingPreset);
 			remoteActor->SyncLightsWithServer(lights);
+			if (!_delaysPackets) {
+				remoteActor->ShowAsShot(metadataPath);
+			}
 
 			{
 				std::unique_lock lock(_lock);
@@ -7514,17 +8785,23 @@ namespace Jazz2::Multiplayer
 					const PendingActorUpdate& pending = pendingIt->second;
 					if (_lastUpdated - pending.Update <= MaxPendingAge) {
 						if (pending.HasPosition) {
-							remoteActor->SyncPositionWithServer(pending.Pos);
+							remoteActor->SyncPositionWithServer(pending.Pos, _delaysPackets ? StateInterpolationBuffer::Now() : pending.SentTime);
 						}
 						if (pending.HasAnimation) {
-							remoteActor->SyncAnimationWithServer(pending.Animation, pending.Rotation, pending.ScaleX, pending.ScaleY, pending.RendererType);
+							remoteActor->SyncAnimationWithServer(pending.Animation, (pending.Flags & 0x08) != 0);
 						}
 						remoteActor->SyncMiscWithServer(pending.Flags);
 					}
 					_pendingActorUpdates.erase(pendingIt);
 				}
 			}
-			AddActor(remoteActor);
+			if (_delaysPackets && !_playerNames.contains(actorId)) {
+				// A shot would be drawn in front of the player who fired it. It's also hidden at first, and it would jump then
+				remoteActor->SetAlwaysInterpolated(true);
+				_delayedActors.push_back({ StateInterpolationBuffer::Now() + StateInterpolationBuffer::ServerDelay, remoteActor, false });
+			} else {
+				AddActor(remoteActor);
+			}
 		});
 		return true;
 	}
@@ -7609,7 +8886,11 @@ namespace Jazz2::Multiplayer
 				if (!_players.empty()) {
 					_players[0]->CancelCarryingObject(it->second.get());
 				}
-				it->second->SetState(Actors::ActorState::IsDestroyed, true);
+				if (_delaysPackets && !_playerNames.contains(actorId)) {
+					_delayedActors.push_back({ StateInterpolationBuffer::Now() + StateInterpolationBuffer::ServerDelay, it->second, true });
+				} else {
+					it->second->SetState(Actors::ActorState::IsDestroyed, true);
+				}
 				_remoteActors.erase(it);
 				_playerNames.erase(actorId);
 #if defined(WITH_ANGELSCRIPT)
@@ -7624,12 +8905,51 @@ namespace Jazz2::Multiplayer
 		return true;
 	}
 
-	bool MpLevelHandler::HandleServerPacketUpdateAllActors(const Peer& peer, ArrayView<const std::uint8_t> data)
+	bool MpLevelHandler::ReadActorUpdate(Stream& packet, std::uint32_t& actorId, PendingActorUpdate& update, SmallVectorImpl<LightEmitter>& lights)
+	{
+		update = {};
+		actorId = packet.ReadVariableUint32();
+		update.Flags = packet.ReadValue<std::uint8_t>();
+		if DEATH_UNLIKELY(actorId == 0 && update.Flags == 0) {
+			// The end of the data, every player has the position in its flags
+			return false;
+		}
+
+		update.HasPosition = (update.Flags & 0x01) != 0;
+		if (update.HasPosition) {
+			update.Pos.X = packet.ReadValueAsLE<std::int32_t>() / 512.0f;
+			update.Pos.Y = packet.ReadValueAsLE<std::int32_t>() / 512.0f;
+		}
+
+		update.HasAnimation = (update.Flags & 0x02) != 0;
+		if (update.HasAnimation) {
+			auto& animation = update.Animation;
+			animation.State = (AnimState)packet.ReadVariableUint32();
+			animation.Rotation = packet.ReadValueAsLE<std::uint16_t>() * fRadAngle360 / UINT16_MAX;
+			animation.ScaleX = (float)Half{packet.ReadValueAsLE<std::uint16_t>()};
+			animation.ScaleY = (float)Half{packet.ReadValueAsLE<std::uint16_t>()};
+			animation.RendererType = (Actors::ActorRendererType)packet.ReadValue<std::uint8_t>();
+			animation.Alpha = packet.ReadValue<std::uint8_t>() / 255.0f;
+			animation.Starts = packet.ReadValue<std::uint8_t>();
+			std::uint32_t durationAndTransition = packet.ReadVariableUint32();
+			animation.DurationMs = std::min<std::uint32_t>(durationAndTransition >> 1, Actors::Multiplayer::RemotedAnimation::MaxDurationMs);
+			animation.IsTransition = (durationAndTransition & 1) != 0;
+			animation.Frame = packet.ReadVariableUint32();
+		}
+
+		lights.clear();
+		return ((update.Flags & 0x80) == 0 || DecodeRemotedLights(packet, lights));
+	}
+
+	bool MpLevelHandler::HandleServerPacketUpdateAllActors(const Peer& peer, ArrayView<const std::uint8_t> data, std::int64_t sentTime, bool isDelayed)
 	{
 		MemoryStream packetCompressed(data);
 		DeflateStream packet(packetCompressed);
+		// No level gets further, the time has no precision left there, and swinging vines count every tick since the beginning
+		constexpr std::uint64_t MaxElapsedFrames = 1 << 24;
 		std::uint32_t now = packet.ReadVariableUint32();
-		float elapsedFrames = (float)packet.ReadVariableUint64();
+		float elapsedFrames = (float)std::min(packet.ReadVariableUint64(), MaxElapsedFrames);
+		std::int64_t serverTime = (std::int64_t)packet.ReadVariableUint64();
 		std::uint32_t actorCount = packet.ReadVariableUint32();
 
 		bool forceResyncInvoked = (actorCount & 1) == 1;
@@ -7649,79 +8969,43 @@ namespace Jazz2::Multiplayer
 		_lastUpdated = now;
 		_elapsedFrames = lerp(_elapsedFrames, elapsedFrames + _networkManager->GetRoundTripTimeMs() * FrameTimer::FramesPerSecond * 0.002f, 0.05f);
 
-		actorCount >>= 1;
+		actorCount = std::min(actorCount >> 1, MaxUpdatedActorCount);
 
 		SmallVector<LightEmitter, MaxRemotedLights> lights;
-		// Lights can't be handed to the actors from here - this runs on the network thread and the renderer
-		// walks an actor's light list while it draws, so replacing it underneath would leave it iterating a
-		// freed buffer. They are collected into one flat block instead and applied on the main thread, the
-		// same way a newly created remote actor gets them. Everything else here only overwrites values.
+		// Nothing can be handed to the actors from here - this runs on the network thread, while the main thread
+		// updates and draws them. A renderer type change even switches the shader, rebuilding the uniforms that are
+		// being drawn, and the renderer walks the light list of an actor. It's all collected and applied there instead,
+		// the lights in one flat block, the same way a newly created remote actor gets them.
 		SmallVector<std::pair<std::uint32_t, std::uint32_t>, 16> pendingLightRanges;
 		SmallVector<LightEmitter, MaxRemotedLights> pendingLights;
-		// Animations too - a renderer type change switches the shader, rebuilding the uniforms the main thread draws
-		SmallVector<std::pair<std::uint32_t, PendingActorUpdate>, 16> pendingAnimations;
+		SmallVector<std::pair<std::uint32_t, PendingActorUpdate>, 16> pendingUpdates;
+		// The interpolation goes by when the update was sent, not by when it came or when a frame got to it
+		if (isDelayed) {
+			// The rest of the level is shown later too, so it belongs to where the players are
+			sentTime += StateInterpolationBuffer::ServerDelay;
+		} else {
+			sentTime = _serverClock.ToLocal(serverTime, StateInterpolationBuffer::Now());
+		}
 
 		for (std::uint32_t i = 0; i < actorCount; i++) {
-			std::uint32_t actorId = packet.ReadVariableUint32();
-			std::uint8_t flags = packet.ReadValue<std::uint8_t>();
-
-			bool positionChanged = (flags & 0x01) != 0;
-			bool animationChanged = (flags & 0x02) != 0;
-			bool lightsChanged = (flags & 0x80) != 0;
-
-			float posX, posY, rotation, scaleX, scaleY;
-			AnimState anim; Actors::ActorRendererType rendererType;
-
-			if (positionChanged) {
-				posX = packet.ReadValueAsLE<std::int32_t>() / 512.0f;
-				posY = packet.ReadValueAsLE<std::int32_t>() / 512.0f;
-			} else {
-				posX = 0.0f;
-				posY = 0.0f;
+			std::uint32_t actorId;
+			PendingActorUpdate update;
+			if DEATH_UNLIKELY(!ReadActorUpdate(packet, actorId, update, lights)) {
+				// Every remaining actor in the packet would be misread - drop the rest of it and let the next update recover
+				LOGW("[MP] ServerPacketType::UpdateAllActors - Malformed packet");
+				break;
 			}
-
-			if (animationChanged) {
-				anim = (AnimState)packet.ReadVariableUint32();
-				rotation = packet.ReadValueAsLE<std::uint16_t>() * fRadAngle360 / UINT16_MAX;
-				scaleX = (float)Half{packet.ReadValueAsLE<std::uint16_t>()};
-				scaleY = (float)Half{packet.ReadValueAsLE<std::uint16_t>()};
-				rendererType = (Actors::ActorRendererType)packet.ReadValue<std::uint8_t>();
-			} else {
-				anim = AnimState::Idle;
-				rotation = 0.0f;
-				scaleX = 0.0f;
-				scaleY = 0.0f;
-				rendererType = Actors::ActorRendererType::Default;
-			}
-
-			if (lightsChanged) {
-				// A malformed block leaves the stream in the middle of this actor's entry, so every remaining
-				// actor in the packet would be misread - drop the rest of it and let the next update recover
-				if DEATH_UNLIKELY(!DecodeRemotedLights(packet, lights)) {
-					LOGW("[MP] ServerPacketType::UpdateAllActors - Malformed packet");
-					break;
-				}
-			}
+			update.Update = now;
+			update.SentTime = sentTime;
 
 			auto it = _remoteActors.find(actorId);
 			if (it != _remoteActors.end()) {
-				if (auto* remoteActor = runtime_cast<Actors::Multiplayer::RemoteActor>(it->second.get())) {
-					if (positionChanged) {
-						remoteActor->SyncPositionWithServer(Vector2f(posX, posY));
-					}
-					if (animationChanged) {
-						PendingActorUpdate& pending = pendingAnimations.emplace_back(actorId, PendingActorUpdate{}).second;
-						pending.Animation = anim;
-						pending.Rotation = rotation;
-						pending.ScaleX = scaleX;
-						pending.ScaleY = scaleY;
-						pending.RendererType = rendererType;
-					}
-					if (lightsChanged) {
+				if (runtime_cast<Actors::Multiplayer::RemoteActor>(it->second.get()) != nullptr) {
+					pendingUpdates.emplace_back(actorId, update);
+					if ((update.Flags & 0x80) != 0) {
 						pendingLightRanges.emplace_back(actorId, (std::uint32_t)lights.size());
 						pendingLights.append(lights.begin(), lights.end());
 					}
-					remoteActor->SyncMiscWithServer(flags);
 				}
 			} else {
 				// The actor is made on the main thread (see HandleServerPacketCreateRemoteActor()), an update that comes first
@@ -7733,20 +9017,17 @@ namespace Jazz2::Multiplayer
 					pendingIt = _pendingActorUpdates.try_emplace(actorId, PendingActorUpdate{}).first;
 				}
 				if (pendingIt != _pendingActorUpdates.end()) {
-					PendingActorUpdate& pending = pendingIt->second;
-					pending.Update = now;
-					pending.Flags = flags;
-					if (positionChanged) {
-						pending.HasPosition = true;
-						pending.Pos = Vector2f(posX, posY);
+					// What isn't in this one is kept from those before
+					PendingActorUpdate previous = pendingIt->second;
+					pendingIt->second = update;
+					if (!update.HasPosition && previous.HasPosition) {
+						pendingIt->second.HasPosition = true;
+						pendingIt->second.Pos = previous.Pos;
+						pendingIt->second.SentTime = previous.SentTime;
 					}
-					if (animationChanged) {
-						pending.HasAnimation = true;
-						pending.Animation = anim;
-						pending.Rotation = rotation;
-						pending.ScaleX = scaleX;
-						pending.ScaleY = scaleY;
-						pending.RendererType = rendererType;
+					if (!update.HasAnimation && previous.HasAnimation) {
+						pendingIt->second.HasAnimation = true;
+						pendingIt->second.Animation = previous.Animation;
 					}
 				}
 			}
@@ -7757,14 +9038,22 @@ namespace Jazz2::Multiplayer
 		// with the lock held, so any lock ordering inside the network manager was exercised both ways.
 		lock.unlock();
 
-		if (!pendingAnimations.empty()) {
-			InvokeAsync([this, pendingAnimations = Death::move(pendingAnimations)]() {
+		if (!pendingUpdates.empty()) {
+			InvokeAsync([this, pendingUpdates = Death::move(pendingUpdates), sentTime, isDelayed]() {
 				std::unique_lock lock(_lock);
-				for (const auto& [actorId, pending] : pendingAnimations) {
+				for (const auto& [actorId, pending] : pendingUpdates) {
 					auto it = _remoteActors.find(actorId);
 					if (it != _remoteActors.end()) {
 						if (auto* remoteActor = runtime_cast<Actors::Multiplayer::RemoteActor>(it->second.get())) {
-							remoteActor->SyncAnimationWithServer(pending.Animation, pending.Rotation, pending.ScaleX, pending.ScaleY, pending.RendererType);
+							// Positions of players were taken already by TakeSpectatedPositions()
+							bool isPositionTaken = (isDelayed && _playerNames.contains(actorId));
+							if (pending.HasPosition && !isPositionTaken) {
+								remoteActor->SyncPositionWithServer(pending.Pos, sentTime);
+							}
+							if (pending.HasAnimation) {
+								remoteActor->SyncAnimationWithServer(pending.Animation, (pending.Flags & 0x08) != 0);
+							}
+							remoteActor->SyncMiscWithServer(isPositionTaken ? pending.Flags & ~0x40 : pending.Flags);
 						}
 					}
 				}
@@ -7806,8 +9095,12 @@ namespace Jazz2::Multiplayer
 			LOGW("[MP] ServerPacketType::ChangeRemoteActorMetadata - Malformed packet");
 			return true;
 		}
-		String metadataPath = String(NoInit, metadataLength);
-		packet.Read(metadataPath.data(), metadataLength);
+		String metadataPath = ReadString(packet, metadataLength);
+
+		if DEATH_UNLIKELY(!metadataPath.empty() && !Formats::LevelFile::IsSafeTileSetPath(metadataPath)) {
+			LOGW("[MP] ServerPacketType::ChangeRemoteActorMetadata - Malformed packet");
+			return true;
+		}
 
 		LOGD("[MP] ServerPacketType::ChangeRemoteActorMetadata - id: {}, metadata: \"{}\"", actorId, metadataPath);
 
@@ -7835,8 +9128,7 @@ namespace Jazz2::Multiplayer
 			LOGW("[MP] ServerPacketType::MarkRemoteActorAsPlayer - Malformed packet");
 			return true;
 		}
-		String playerName = String(NoInit, playerNameLength);
-		packet.Read(playerName.data(), playerNameLength);
+		String playerName = ReadString(packet, playerNameLength);
 
 		// Per-player recolor is only present when the HasFurColor flag is set (the idle-state broadcast
 		// reuses this packet type with no color); the team is present when the HasTeam flag is set
@@ -7958,6 +9250,11 @@ namespace Jazz2::Multiplayer
 	{
 		MemoryStream packet(data);
 		std::uint8_t teamCount = packet.ReadValue<std::uint8_t>();
+		if DEATH_UNLIKELY(teamCount > MaxTeamCount) {
+			// Each one can have a flag and a base
+			LOGW("[MP] ServerPacketType::SyncTeamScores - Malformed packet");
+			return true;
+		}
 		SmallVector<std::uint32_t, 0> teamScores;
 		teamScores.resize_for_overwrite(teamCount);
 		for (std::uint8_t i = 0; i < teamCount; i++) {
@@ -7971,8 +9268,6 @@ namespace Jazz2::Multiplayer
 				flags[i].State = packet.ReadValue<std::uint8_t>();
 				flags[i].BasePos.X = (float)packet.ReadVariableInt32();
 				flags[i].BasePos.Y = (float)packet.ReadVariableInt32();
-				flags[i].DropPos.X = (float)packet.ReadVariableInt32();
-				flags[i].DropPos.Y = (float)packet.ReadVariableInt32();
 				flags[i].CarrierActorId = packet.ReadVariableUint32();
 			}
 		}
@@ -7999,7 +9294,6 @@ namespace Jazz2::Multiplayer
 				for (std::size_t i = 0; i < flags.size(); i++) {
 					_ctfFlagStates[i].State = flags[i].State;
 					_ctfFlagStates[i].BasePos = flags[i].BasePos;
-					_ctfFlagStates[i].DropPos = flags[i].DropPos;
 					_ctfFlagStates[i].CarrierActorId = flags[i].CarrierActorId;
 				}
 			} else {
@@ -8077,8 +9371,7 @@ namespace Jazz2::Multiplayer
 				LOGW("[MP] ServerPacketType::SyncScoreboard - Malformed packet");
 				return true;
 			}
-			score.Name = String(NoInit, nameLength);
-			packet.Read(score.Name.data(), nameLength);
+			score.Name = ReadString(packet, nameLength);
 			score.IsLocal = false;
 			actorIds.push_back(actorId);
 			scoreboard.push_back(Death::move(score));
@@ -8123,8 +9416,7 @@ namespace Jazz2::Multiplayer
 				LOGW("[MP] ServerPacketType::SyncRoundResults - Malformed packet");
 				return true;
 			}
-			result.Name = String(NoInit, nameLength);
-			packet.Read(result.Name.data(), nameLength);
+			result.Name = ReadString(packet, nameLength);
 			result.IsLocal = false;
 			results.push_back(Death::move(result));
 		}
@@ -8285,10 +9577,11 @@ namespace Jazz2::Multiplayer
 		if (propertyType == PlayerPropertyType::Modifier) {
 			Actors::Player::Modifier modifier = (Actors::Player::Modifier)packet.ReadValue<std::uint8_t>();
 			std::uint32_t decorActorId = packet.ReadVariableUint32();
+			float copterFramesLeft = (float)packet.ReadVariableUint32();
 
 			LOGD("[MP] ServerPacketType::PlayerSetProperty::Modifier - playerIndex: {}, modifier: {}, decor: {}", playerIndex, modifier, decorActorId);
 
-			InvokeAsync([this, playerIndex, modifier, decorActorId]() {
+			InvokeAsync([this, playerIndex, modifier, decorActorId, copterFramesLeft]() {
 				std::unique_lock lock(_lock);
 				std::shared_ptr<Actors::ActorBase> decor;
 				if (modifier == Actors::Player::Modifier::LizardCopter) {
@@ -8301,8 +9594,13 @@ namespace Jazz2::Multiplayer
 				if (playerIndex == _lastSpawnedActorId) {
 					// Player::SetModifier() only detaches the decoration, which lets a remote actor keep interpolating
 					// its own (no longer updated) position against the rider's
-					if (!_players.empty() && _players[0]->SetModifier(modifier, decor) && decor != nullptr) {
-						decor->OnAttach(_players[0]);
+					if (!_players.empty() && _players[0]->SetModifier(modifier, decor)) {
+						if (decor != nullptr) {
+							decor->OnAttach(_players[0]);
+						}
+						if (modifier == Actors::Player::Modifier::LizardCopter) {
+							_players[0]->SetCopterFlight(copterFramesLeft);
+						}
 					}
 				} else {
 					auto it = _remoteActors.find(playerIndex);
@@ -8440,6 +9738,19 @@ namespace Jazz2::Multiplayer
 				InvokeAsync([this, timeLeft]() {
 					if (!_players.empty()) {
 						_players[0]->Freeze(float(timeLeft));
+					}
+				});
+				break;
+			}
+			case PlayerPropertyType::HeldAt: {
+				float posX = packet.ReadValueAsLE<std::int32_t>() / 512.0f;
+				float posY = packet.ReadValueAsLE<std::int32_t>() / 512.0f;
+				std::int32_t timeLeft = packet.ReadVariableInt32();
+				InvokeAsync([this, posX, posY, timeLeft]() {
+					if (!_players.empty() && timeLeft > 0) {
+						// The server has already decided, so it's applied whatever the player is doing here
+						_players[0]->_controllable = true;
+						_players[0]->HoldAt(Vector2f(posX, posY), float(timeLeft));
 					}
 				});
 				break;
@@ -8704,14 +10015,27 @@ namespace Jazz2::Multiplayer
 		float speedY = packet.ReadValueAsLE<std::int16_t>() / 512.0f;
 		float externalForceX = packet.ReadValueAsLE<std::int16_t>() / 512.0f;
 		float externalForceY = packet.ReadValueAsLE<std::int16_t>() / 512.0f;
+		float controlLossTime = 0.0f, blastHoldTime = 0.0f;
+		if (packet.GetPosition() < packet.GetSize()) {
+			controlLossTime = packet.ReadValueAsLE<std::uint16_t>() / 512.0f;
+			blastHoldTime = packet.ReadValueAsLE<std::uint16_t>() / 512.0f;
+		}
 
 		LOGD("[MP] ServerPacketType::PlayerMoveInstantly - playerIndex: {}, x: {}, y: {}, sx: {}, sy: {}",
 			playerIndex, posX, posY, speedX, speedY);
 
-		InvokeAsync([this, posX, posY, speedX, speedY, externalForceX, externalForceY]() {
+		InvokeAsync([this, posX, posY, speedX, speedY, externalForceX, externalForceY, controlLossTime, blastHoldTime]() {
 			if (!_players.empty()) {
 				auto* player = static_cast<RemotablePlayer*>(_players[0]);
+				if (controlLossTime > 0.0f) {
+					// An enemy may push again on every frame, the older position of the server would pull the player back each time
+					player->ThrowAway(Vector2f(speedX, speedY), controlLossTime);
+					return;
+				}
 				player->MoveRemotely(Vector2f(posX, posY), Vector2f(speedX, speedY), Vector2f(externalForceX, externalForceY));
+				if (blastHoldTime > 0.0f) {
+					player->HoldBlastSpeed(blastHoldTime);
+				}
 			}
 		});
 		return true;
@@ -8749,6 +10073,10 @@ namespace Jazz2::Multiplayer
 		Actors::Player::SetCurrentWeaponReason reason = (Actors::Player::SetCurrentWeaponReason)packet.ReadValue<std::uint8_t>();
 
 		LOGD("[MP] ServerPacketType::PlayerChangeWeapon - playerIndex: {}, weaponType: {}, reason: {}", playerIndex, weaponType, reason);
+		if DEATH_UNLIKELY(weaponType >= WeaponType::Count) {
+			LOGW("[MP] ServerPacketType::PlayerChangeWeapon - Malformed packet");
+			return true;
+		}
 
 		// SetCurrentWeapon() preloads metadata, plays a sound and updates the weapon wheel, so it has to run on the
 		// main thread rather than here on the network thread
@@ -8861,6 +10189,12 @@ namespace Jazz2::Multiplayer
 
 	String MpLevelHandler::GetAssetFullPath(AssetType type, StringView path, StaticArrayView<Uuid::Size, Uuid::Type> remoteServerId, bool forWrite)
 	{
+		if (!Formats::LevelFile::IsSafeTileSetPath(path)) {
+			// A client has to stay inside the directory of the downloads, and a server would send any of its files to everybody
+			LOGW("Refused asset \"{}\" with unsafe path", path);
+			return {};
+		}
+
 		const auto& resolver = ContentResolver::Get();
 		auto pathNormalized = fs::ToNativeSeparators(path);
 
@@ -8917,24 +10251,6 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
-	// A path the server names stays inside the directory of the downloads of the server
-	static bool IsSafeAssetPath(StringView path)
-	{
-		if (path.empty() || fs::IsAbsolutePath(path) || path.contains(':')) {
-			return false;
-		}
-		const char* segment = path.begin();
-		for (const char* it = path.begin(); it <= path.end(); it++) {
-			if (it == path.end() || *it == '/' || *it == '\\') {
-				if ((it - segment == 2 && segment[0] == '.' && segment[1] == '.') || it == segment) {
-					return false;
-				}
-				segment = it + 1;
-			}
-		}
-		return true;
-	}
-
 	static StringView GetLevelDirectory(StringView levelName)
 	{
 		StringView found = levelName.findLastAny("/\\"_s);
@@ -8955,7 +10271,7 @@ namespace Jazz2::Multiplayer
 
 	String MpLevelHandler::GetScriptAssetFullPath(StringView levelName, StringView assetPath, StaticArrayView<Uuid::Size, Uuid::Type> remoteServerId, bool forWrite, bool downloadedOnly)
 	{
-		if (!IsSafeAssetPath(assetPath)) {
+		if (!Formats::LevelFile::IsSafeTileSetPath(assetPath)) {
 			return {};
 		}
 
@@ -9013,8 +10329,17 @@ namespace Jazz2::Multiplayer
 		if (_isServer) {
 			return {};
 		}
-		return GetScriptAssetFullPath(_levelName, GetScriptAssetPath(_levelName, fileName), _networkManager->GetServerConfiguration().UniqueServerID,
-			false, downloadedOnly);
+		auto& serverId = _networkManager->GetServerConfiguration().UniqueServerID;
+		String assetPath = GetScriptAssetPath(_levelName, fileName);
+		String fullPath = GetScriptAssetFullPath(_levelName, assetPath, serverId, false, true);
+		if (fullPath.empty()) {
+			// A sound in a format of music is offered as music, which isn't downloaded to the directory of the level
+			fullPath = GetScriptAssetFullPath({}, GetScriptAssetPath({}, fileName), serverId, false, true);
+		}
+		if (fullPath.empty() && !downloadedOnly) {
+			fullPath = GetScriptAssetFullPath(_levelName, assetPath, serverId);
+		}
+		return fullPath;
 	}
 
 	void MpLevelHandler::LoadLevelScripts(StringView fullPath)
@@ -9051,6 +10376,9 @@ namespace Jazz2::Multiplayer
 	{
 		LevelHandler::AttachComponents(Death::move(descriptor));
 
+		// Lives are limited only in local cooperation, extra ones would be useless online
+		_eventSpawner.SetExtraLivesReplaced(!IsLocalSession() && GetGameMode() == MpGameMode::Cooperation);
+
 		// Reset minimap geometry for both server and client (the client repopulates it from a server packet,
 		// or leaves it empty so no minimap is shown when the new level has no track)
 		_orderedRaceCheckpoints.clear();
@@ -9061,6 +10389,9 @@ namespace Jazz2::Multiplayer
 		_minimapBoundsMax = Vector2i(0, 0);
 
 		if (_isServer) {
+			// The spawn points and the track below are made of the events the mode has
+			ActivateDifficultyEvents(_networkManager->GetServerConfiguration().GameMode);
+
 			// Cache all possible multiplayer spawn points (if it's not coop level)
 			_multiplayerSpawnPoints.clear();
 			_totalTreasureCount = 0;
@@ -9077,9 +10408,12 @@ namespace Jazz2::Multiplayer
 					// Giant gem randowly spawns between 5 and 12 red gems, so use 8 as average
 					_totalTreasureCount += 8 * GetTreasureWeight(0);
 				} else if (e.Event == EventType::GemRing) {
-					// Gems in the ring are always red
-					std::int32_t count = (e.EventParams[0] > 0 ? e.EventParams[0] : 8) * GetTreasureWeight(0);
-					_totalTreasureCount += count;
+					// Red gems if the ring has no content set
+					EventType content = (EventType)(e.EventParams[2] | (e.EventParams[3] << 8));
+					if (content == EventType::Empty || content == EventType::Gem) {
+						std::uint8_t gemType = (content == EventType::Gem ? (e.EventParams[4] & 0x03) : 0);
+						_totalTreasureCount += (e.EventParams[0] > 0 ? e.EventParams[0] : 8) * GetTreasureWeight(gemType);
+					}
 				} else if (e.Event == EventType::CrateGem || e.Event == EventType::BarrelGem) {
 					std::int32_t count = e.EventParams[0] * GetTreasureWeight(0) +
 										 e.EventParams[1] * GetTreasureWeight(1) +
@@ -9100,12 +10434,7 @@ namespace Jazz2::Multiplayer
 
 			if (serverConfig.GameMode == MpGameMode::Cooperation) {
 				_eventMap->ForEachEvent([](Events::EventMap::EventTile& e, std::int32_t x, std::int32_t y) {
-					if (e.Event == EventType::OneUp) {
-						// Replace all 1ups with max carrots
-						// TODO: Reset it back to 1ups when starting a different mode with limited lives
-						e.Event = EventType::Carrot;
-						e.EventParams[0] = 1;
-					} else if (e.Event == EventType::AirboardGenerator) {
+					if (e.Event == EventType::AirboardGenerator) {
 						// Shorten delay time of all airboard generators
 						// TODO: Reset it back when starting a different mode
 						if (e.EventParams[0] > 4) {
@@ -9396,11 +10725,12 @@ namespace Jazz2::Multiplayer
 
 	float MpLevelHandler::GetMaxPlausibleSpeed() const
 	{
-		// Per axis, and it depends on the physics: Reforged clamps the speed to 16 and boosted states stay well under 32.
+		// Per axis, and it depends on the physics: Reforged clamps the speed to 16 and boosted states stay well under 32,
+		// but a sucker tube is allowed up to the limit of the original in both modes.
 		// Outside Reforged, both axes are clamped to the original's own limit (37.33, which a blue spring reaches on either
 		// axis), a pole assigns its launch bonus on top of what the player arrived with for the one tick before that
 		// clamp, and Lori's sidekick (49.29) is exempt from it but stays under both.
-		constexpr float MaxPlausibleSpeedReforged = 32.0f;
+		constexpr float MaxPlausibleSpeedReforged = Actors::Player::LegacyVerticalSpeedLimit + 1.0f;
 		constexpr float MaxPlausibleSpeedLegacy = Actors::Player::LegacyVerticalSpeedLimit + Actors::Player::LegacyPoleLaunchBonus + 1.0f;
 		return (IsReforged() ? MaxPlausibleSpeedReforged : MaxPlausibleSpeedLegacy);
 	}
@@ -9408,14 +10738,14 @@ namespace Jazz2::Multiplayer
 	void MpLevelHandler::ReportCheatViolation(const Peer& peer, PeerDescriptor& peerDesc, CheatViolation type, float weight, StringView details)
 	{
 		auto& antiCheat = peerDesc.AntiCheat;
-		if (antiCheat.Kicked) {
+		if (antiCheat.Kicked || _networkManager->GetServerConfiguration().AntiCheat == AntiCheatMode::Disabled) {
 			return;
 		}
 
 		std::uint64_t nowMs = GetAntiCheatTimeMs();
 		if (antiCheat.SuspicionUpdatedMs != 0) {
 			float elapsedSecs = (nowMs - antiCheat.SuspicionUpdatedMs) / 1000.0f;
-			antiCheat.Suspicion = std::max(antiCheat.Suspicion - elapsedSecs * AntiCheatDecayPerSec, 0.0f);
+			antiCheat.Suspicion = std::max(antiCheat.Suspicion - elapsedSecs * PeerDescriptor::SuspicionDecayPerSec, 0.0f);
 		}
 		antiCheat.SuspicionUpdatedMs = nowMs;
 
@@ -9441,7 +10771,12 @@ namespace Jazz2::Multiplayer
 		switch (type) {
 			case CheatViolation::ImplausibleSpeed: typeName = "Implausible speed"_s; break;
 			case CheatViolation::ImplausibleMovement: typeName = "Implausible movement"_s; break;
+			case CheatViolation::PassedThroughWall: typeName = "Passed through a wall"_s; break;
+			case CheatViolation::Flying: typeName = "Flying"_s; break;
 			case CheatViolation::ClockSpeedup: typeName = "Sped up game clock"_s; break;
+			case CheatViolation::ShortTeleport: typeName = "Teleported a short distance"_s; break;
+			case CheatViolation::MovedFrozen: typeName = "Moved while frozen"_s; break;
+			case CheatViolation::WithheldUpdates: typeName = "Withheld its position"_s; break;
 			case CheatViolation::WarpMismatch: typeName = "Warp acknowledged at a wrong position"_s; break;
 			default: typeName = "Unknown violation"_s; break;
 		}
@@ -9454,15 +10789,6 @@ namespace Jazz2::Multiplayer
 			typeName, playerIndex, peerDesc.PlayerName, peer, details, antiCheat.Suspicion, antiCheat.IncidentViolations,
 			incidentMs / 1000, rttMs);
 
-		auto notifyConsoleAndAdmins = [this, &peer](StringView message) {
-			SendMessage(Peer{}, UI::MessageLevel::Warning, message);
-			for (auto& [otherPeer, otherPeerDesc] : *_networkManager->GetPeers()) {
-				if (otherPeerDesc->IsAdmin && otherPeerDesc->RemotePeer && otherPeerDesc->RemotePeer != peer) {
-					SendMessage(otherPeerDesc->RemotePeer, UI::MessageLevel::Warning, message);
-				}
-			}
-		};
-
 		char message[256];
 
 		// Stage 3: Only sustained evidence gets the player kicked - a high suspicion made of several violations over
@@ -9470,15 +10796,16 @@ namespace Jazz2::Multiplayer
 		if (antiCheat.Suspicion >= AntiCheatKickThreshold && antiCheat.IncidentViolations >= AntiCheatKickMinViolations &&
 			incidentMs >= AntiCheatKickMinIncidentMs) {
 			auto& serverConfig = _networkManager->GetServerConfiguration();
-			if (serverConfig.AntiCheatKick && !peerDesc.IsAdmin && peer.IsValid()) {
+			if (serverConfig.AntiCheatKick && !peerDesc.IsAdmin() && peer.IsValid()) {
 				antiCheat.Kicked = true;
 
 				LOGW("[AC] Player {} \"{}\" [{}] kicked - cheating detected ({}, suspicion {:.1f})",
 					playerIndex, peerDesc.PlayerName, peer, typeName, antiCheat.Suspicion);
 
 				std::size_t length = formatInto(message, "\f[c:#d0705d]{}\f[/c] was kicked by the anti-cheat ({})", peerDesc.PlayerName, typeName);
-				notifyConsoleAndAdmins({ message, length });
+				NotifyConsoleAndAdmins(peer, { message, length });
 
+				_networkManager->RememberSuspicion(peerDesc, antiCheat.Suspicion, true);
 				_networkManager->Kick(peer, Reason::CheatingDetected);
 				return;
 			}
@@ -9491,7 +10818,7 @@ namespace Jazz2::Multiplayer
 
 			std::size_t length = formatInto(message, "\f[c:#d0705d]{}\f[/c] is suspected of cheating ({}, {} violations in {} s)",
 				peerDesc.PlayerName, typeName, antiCheat.IncidentViolations, incidentMs / 1000);
-			notifyConsoleAndAdmins({ message, length });
+			NotifyConsoleAndAdmins(peer, { message, length });
 		}
 	}
 
@@ -9515,7 +10842,22 @@ namespace Jazz2::Multiplayer
 			return;
 		}
 
-		if (antiCheat.ClockPrevMinOffset != INT64_MAX) {
+		if (_networkManager->GetServerConfiguration().AntiCheat != AntiCheatMode::Strict) {
+			// A connection that suddenly gets better looks the same for a moment, so only the time that can't be explained
+			// by any latency counts. The base is taken anew after that, so it has to be gained again every time.
+			if (antiCheat.ClockBaseOffset == INT64_MAX || serverNowMs - antiCheat.ClockBaseMs >= AntiCheatClockBaseMs) {
+				antiCheat.ClockBaseOffset = antiCheat.ClockWindowMinOffset;
+				antiCheat.ClockBaseMs = serverNowMs;
+			}
+			std::int64_t gainMs = antiCheat.ClockBaseOffset - antiCheat.ClockWindowMinOffset;
+			if (gainMs >= AntiCheatClockMaxGainMs) {
+				char details[64];
+				std::size_t length = formatInto(details, "client clock gained {} ms in {} s", gainMs, (serverNowMs - antiCheat.ClockBaseMs) / 1000);
+				antiCheat.ClockBaseOffset = antiCheat.ClockWindowMinOffset;
+				antiCheat.ClockBaseMs = serverNowMs;
+				ReportCheatViolation(peer, peerDesc, CheatViolation::ClockSpeedup, 4.0f, { details, length });
+			}
+		} else if (antiCheat.ClockPrevMinOffset != INT64_MAX) {
 			std::int64_t driftMs = antiCheat.ClockPrevMinOffset - antiCheat.ClockWindowMinOffset;
 			if (driftMs > AntiCheatClockDriftToleranceMs) {
 				char details[64];
@@ -9529,7 +10871,599 @@ namespace Jazz2::Multiplayer
 		antiCheat.ClockWindowStartMs = serverNowMs;
 	}
 
-	bool MpLevelHandler::IsPlausibleClientWarp(Vector2f from, Vector2f to, float reach, WarpFlags& flags)
+	void MpLevelHandler::ReportMoveViolation(const Peer& peer, PeerDescriptor& peerDesc, const MovementVerdict& verdict, Vector2f from, Vector2f to, std::uint64_t nowMs, float maxWeight)
+	{
+		// Not the current time, updates that already wait for the main thread arrived before it
+		peerDesc.AntiCheat.MoveViolationMs = nowMs;
+
+		CheatViolation type;
+		float weight;
+		char details[96];
+		std::size_t length;
+		switch (verdict.Violation) {
+			default:
+			case MovementViolation::TooFast:
+				type = CheatViolation::ImplausibleMovement;
+				weight = 1.0f + std::min(verdict.Amount / 256.0f, 3.0f);
+				length = formatInto(details, "moved {}, {} px, {} px over the limit", (std::int32_t)(to.X - from.X),
+					(std::int32_t)(to.Y - from.Y), (std::int32_t)verdict.Amount);
+				break;
+			case MovementViolation::ThroughWall:
+				type = CheatViolation::PassedThroughWall;
+				weight = 1.5f;
+				length = formatInto(details, "to {}, {}, distance {} px", (std::int32_t)to.X, (std::int32_t)to.Y,
+					(std::int32_t)verdict.Amount);
+				break;
+			case MovementViolation::InsideWall:
+				type = CheatViolation::PassedThroughWall;
+				weight = 1.0f;
+				length = formatInto(details, "at {}, {}, inside for {} ms", (std::int32_t)to.X, (std::int32_t)to.Y,
+					(std::int32_t)verdict.Amount);
+				break;
+			case MovementViolation::Flying:
+				type = CheatViolation::Flying;
+				weight = 0.5f;
+				length = formatInto(details, "at {}, {}, not falling for {} ms", (std::int32_t)to.X, (std::int32_t)to.Y,
+					(std::int32_t)verdict.Amount);
+				break;
+			case MovementViolation::Jump:
+				type = CheatViolation::ShortTeleport;
+				weight = 2.0f;
+				length = formatInto(details, "moved {}, {} px at once", (std::int32_t)(to.X - from.X),
+					(std::int32_t)(to.Y - from.Y));
+				break;
+			case MovementViolation::MovedFrozen:
+				type = CheatViolation::MovedFrozen;
+				weight = 2.0f;
+				length = formatInto(details, "moved {} px", (std::int32_t)verdict.Amount);
+				break;
+		}
+		if (verdict.IsAfterStall) {
+			weight *= 0.5f;
+		}
+		ReportCheatViolation(peer, peerDesc, type, std::min(weight, maxWeight), { details, length });
+	}
+
+	const Scripting::PlayerMoves* MpLevelHandler::GetScriptPlayerMoves()
+	{
+#if defined(WITH_ANGELSCRIPT)
+		if (_scripts == nullptr) {
+			return nullptr;
+		}
+
+		if (_scriptPlayerMovesRevision != _scripts->GetPlayerMovesRevision()) {
+			_scriptPlayerMovesRevision = _scripts->GetPlayerMovesRevision();
+			const Scripting::PlayerMoves& moves = _scripts->GetPlayerMoves();
+			_scriptPlayerMoves = (moves.IsEmpty() ? nullptr : &moves);
+			_scriptCallbackTiles.clear();
+			std::size_t callbackCount = 0;
+			for (const auto& source : moves.Sources) {
+				if (source.CallbackId != Scripting::PlayerMoveSource::AnyTime) {
+					callbackCount++;
+				}
+			}
+			if (callbackCount > 0 && _eventMap != nullptr) {
+				_eventMap->ForEachEvent([&](Events::EventMap::EventTile& event, std::int32_t x, std::int32_t y) {
+					if (event.Event == EventType::AreaCallback) {
+						for (const auto& source : moves.Sources) {
+							if (source.CallbackId == std::int32_t(event.EventParams[0])) {
+								_scriptCallbackTiles.push_back({ Vector2i(x, y), source.CallbackId });
+							}
+						}
+					}
+					return true;
+				}, true);
+			}
+			if (_scriptPlayerMoves != nullptr && _isServer && !_isLocalSession &&
+				_networkManager->GetServerConfiguration().AntiCheat != AntiCheatMode::Disabled) {
+				std::size_t targetCount = 0;
+				for (const auto& source : moves.Sources) {
+					targetCount += source.Targets.size();
+				}
+				LOGI("[AC] Level script influences the movement of players (flags: 0x{:.2x}, places: {}, callbacks: {}, tiles with them: {})",
+					(std::uint32_t)moves.AllFlags, targetCount, callbackCount, _scriptCallbackTiles.size());
+			}
+		}
+		return _scriptPlayerMoves;
+#else
+		return nullptr;
+#endif
+	}
+
+	void MpLevelHandler::TrackScriptCallbacks(AntiCheatState& antiCheat, Vector2f from, Vector2f to, std::uint64_t elapsedMs, std::uint64_t nowMs) const
+	{
+		constexpr float TileSize = (float)Tiles::TileSet::DefaultTileSize;
+		constexpr std::uint64_t MaxElapsedMs = 10000;
+
+		// The way isn't known, so any one that could be reached counts. A move longer than that isn't from the way to its end.
+		float reach = AntiCheatCallbackDistance + GetMaxPlausibleSpeed() * FrameTimer::FramesPerSecond * std::min(elapsedMs, MaxElapsedMs) / 1000.0f;
+		bool isReachable = ((to - from).SqrLength() <= reach * reach);
+		for (const auto& tile : _scriptCallbackTiles) {
+			auto isNear = [&](Vector2f pos, float distance) {
+				Vector2f nearest = Vector2f(std::clamp(pos.X, tile.Pos.X * TileSize, (tile.Pos.X + 1) * TileSize),
+					std::clamp(pos.Y, tile.Pos.Y * TileSize, (tile.Pos.Y + 1) * TileSize));
+				return ((nearest - pos).SqrLength() <= distance * distance);
+			};
+			if (!isNear(from, reach) && (!isReachable || !isNear(to, AntiCheatCallbackDistance))) {
+				continue;
+			}
+			bool found = false;
+			for (auto& callback : antiCheat.ScriptCallbacks) {
+				if (callback.CallbackId == tile.CallbackId) {
+					callback.TouchedMs = nowMs;
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				antiCheat.ScriptCallbacks.push_back({ tile.CallbackId, nowMs });
+			}
+		}
+	}
+
+	MpLevelHandler::ScriptMoveMatch MpLevelHandler::MatchScriptMove(const AntiCheatState& antiCheat, Vector2f from, Vector2f to, std::uint64_t elapsedMs, std::uint64_t nowMs) const
+	{
+#if defined(WITH_ANGELSCRIPT)
+		using Scripting::PlayerMoveFlags;
+		using TargetType = Scripting::PlayerMoveTarget::TargetType;
+		constexpr float TileSize = (float)Tiles::TileSet::DefaultTileSize;
+
+		if (_scriptPlayerMoves == nullptr) {
+			return ScriptMoveMatch::None;
+		}
+
+		// The player could continue from the target in the meantime
+		float distance = AntiCheatWarpTargetDistance + GetMaxPlausibleSpeed() * FrameTimer::FramesPerSecond * elapsedMs / 1000.0f;
+		Vector2f diff = to - from;
+		bool hasSameX = (std::abs(diff.X) <= distance);
+		bool hasSameY = (std::abs(diff.Y) <= distance);
+
+		// Moves that end at a known place, and the ones that depend on where the player was before
+		struct KnownMove {
+			Scripting::PlayerMoveTarget Target;
+			ScriptMoveMatch Match;
+		};
+		SmallVector<KnownMove, 16> relativeMoves;
+		SmallVector<std::pair<Vector2f, ScriptMoveMatch>, 16> starts;
+		SmallVector<Vector2f, 16> warpTargets;
+		starts.push_back({ from, ScriptMoveMatch::Triggered });
+
+		ScriptMoveMatch result = ScriptMoveMatch::None;
+		for (const auto& source : _scriptPlayerMoves->Sources) {
+			ScriptMoveMatch known = ScriptMoveMatch::KnownPosition, any = ScriptMoveMatch::AnyPosition;
+			if (source.CallbackId != Scripting::PlayerMoveSource::AnyTime) {
+				bool isTouched = false;
+				for (const auto& callback : antiCheat.ScriptCallbacks) {
+					if (callback.CallbackId == source.CallbackId && nowMs - callback.TouchedMs <= AntiCheatCallbackMs) {
+						isTouched = true;
+						break;
+					}
+				}
+				if (!isTouched) {
+					continue;
+				}
+				known = any = ScriptMoveMatch::Triggered;
+			}
+
+			auto hasFlag = [&source](PlayerMoveFlags flag) {
+				return ((source.Flags & flag) == flag);
+			};
+			if (hasFlag(PlayerMoveFlags::Carries) && antiCheat.CarriedMs != 0 && nowMs - antiCheat.CarriedMs <= AntiCheatCarriedMs) {
+				return ScriptMoveMatch::Triggered;
+			}
+
+			// Each axis can be set separately
+			bool matchesX = false, matchesY = false, matches = false;
+			for (const auto& target : source.Targets) {
+				switch (target.Type) {
+					case TargetType::Tile:
+						starts.push_back({ Vector2f(target.X * TileSize, target.Y * TileSize), known });
+						break;
+					case TargetType::Warp:
+					case TargetType::AnyWarp:
+						warpTargets.clear();
+						_eventMap->GetWarpTargets(target.Type == TargetType::Warp ? std::int32_t(target.X) : -1, warpTargets);
+						for (Vector2f pos : warpTargets) {
+							starts.push_back({ pos, known });
+						}
+						break;
+					default:
+						relativeMoves.push_back({ target, known });
+						break;
+				}
+				switch (target.Type) {
+					case TargetType::Tile:
+						matches |= ((to - Vector2f(target.X * TileSize, target.Y * TileSize)).SqrLength() <= distance * distance);
+						break;
+					case TargetType::Warp:
+						matches |= _eventMap->IsNearWarpTarget(std::uint32_t(target.X), to, distance);
+						break;
+					case TargetType::AnyWarp:
+						for (std::uint32_t id = 0; id <= UINT8_MAX && !matches; id++) {
+							matches = _eventMap->IsNearWarpTarget(id, to, distance);
+						}
+						break;
+					case TargetType::Offset: {
+						// It could be done several times since the last update
+						constexpr std::int32_t MaxRepeats = 8;
+						for (std::int32_t i = 1; i <= MaxRepeats; i++) {
+							matches |= ((diff - Vector2f(target.X, target.Y) * float(i)).SqrLength() <= distance * distance);
+						}
+						break;
+					}
+					case TargetType::PositionX:
+						matchesX |= (std::abs(to.X - target.X) <= distance);
+						break;
+					case TargetType::PositionY:
+						matchesY |= (std::abs(to.Y - target.Y) <= distance);
+						break;
+				}
+			}
+			if (matches || (matchesX && (matchesY || hasSameY)) || (matchesY && hasSameX)) {
+				result = std::max(result, known);
+			}
+
+			bool hasAnyX = hasFlag(PlayerMoveFlags::AnyPositionX), hasAnyY = hasFlag(PlayerMoveFlags::AnyPositionY);
+			if (hasFlag(PlayerMoveFlags::AnyPosition) || (hasAnyX && (hasAnyY || matchesY || hasSameY)) || (hasAnyY && (matchesX || hasSameX))) {
+				result = std::max(result, any);
+			}
+		}
+		if (result != ScriptMoveMatch::None) {
+			return result;
+		}
+
+		// If an update gets lost, there can be several moves in the next one, for example a warp and a shift after it. It
+		// happens rarely and only something that would be a violation gets here, but the number of combinations is limited.
+		constexpr std::size_t MaxCombinations = 20000;
+		std::size_t combinations = 0;
+		auto apply = [](const Scripting::PlayerMoveTarget& target, Vector2f pos) {
+			return (target.Type == TargetType::PositionX ? Vector2f(target.X, pos.Y)
+				: (target.Type == TargetType::PositionY ? Vector2f(pos.X, target.Y) : pos + Vector2f(target.X, target.Y)));
+		};
+		for (const auto& [start, startMatch] : starts) {
+			for (const auto& first : relativeMoves) {
+				Vector2f pos = apply(first.Target, start);
+				ScriptMoveMatch match = std::min(startMatch, first.Match);
+				if ((to - pos).SqrLength() <= distance * distance) {
+					result = std::max(result, match);
+				}
+				for (const auto& second : relativeMoves) {
+					if ((to - apply(second.Target, pos)).SqrLength() <= distance * distance) {
+						result = std::max(result, std::min(match, second.Match));
+					}
+				}
+				combinations += relativeMoves.size() + 1;
+				if (result == ScriptMoveMatch::Triggered || combinations > MaxCombinations) {
+					return result;
+				}
+			}
+		}
+		return result;
+#else
+		return ScriptMoveMatch::None;
+#endif
+	}
+
+	bool MpLevelHandler::ReviewUnexplainedMoves(const Peer& peer, PeerDescriptor& peerDesc, std::uint64_t nowMs, Vector2f& returnPos)
+	{
+		auto& moves = peerDesc.AntiCheat.UnexplainedMoves;
+		if (moves.empty() || nowMs - moves[0].TimeMs < AntiCheatReviewMs) {
+			return false;
+		}
+
+		// The server had enough time to make the same move, see SuspendPlayerUpdates()
+		AntiCheatState::UnexplainedMove move = moves[0];
+		moves.erase(moves.begin());
+#if defined(WITH_ANGELSCRIPT)
+		if (Scripting::PlayerScriptSandbox* sandbox = GetScriptSandbox(peerDesc, peerDesc.Player)) {
+			bool isWall = (move.Verdict.Violation == MovementViolation::ThroughWall || move.Verdict.Violation == MovementViolation::InsideWall);
+			float distance = AntiCheatWarpTargetDistance + GetMaxPlausibleSpeed() * FrameTimer::FramesPerSecond * move.Verdict.ElapsedMs / 1000.0f;
+			float excess = (move.Verdict.Violation == MovementViolation::TooFast ? move.Verdict.Amount : -1.0f);
+			if (sandbox->ExplainsMove(move.From, move.To, distance, excess, move.TimeMs) || (isWall && sandbox->ExplainsWalls(move.TimeMs))) {
+				return false;
+			}
+			if (move.IsPossible) {
+				// The sandbox doesn't have to be right. If it can't explain moves of more players again and again, most likely
+				// it's wrong, but a single one can happen to anybody with a bad connection.
+				std::size_t missCount = 0;
+				bool isKnown = false;
+				for (std::size_t i = 0; i < _scriptSandboxMisses.size(); ) {
+					ScriptSandboxMiss& miss = _scriptSandboxMisses[i];
+					if (nowMs > miss.LastMs + AntiCheatSandboxMissMs) {
+						_scriptSandboxMisses.erase(&miss);
+						continue;
+					}
+					if (miss.ClientID == peerDesc.ClientID) {
+						miss.Count++;
+						miss.LastMs = nowMs;
+						isKnown = true;
+					}
+					if (miss.Count >= AntiCheatSandboxMissCount) {
+						missCount++;
+					}
+					i++;
+				}
+				if (!isKnown) {
+					_scriptSandboxMisses.push_back({ peerDesc.ClientID, 1, nowMs });
+				}
+				if (missCount >= 2 && missCount * 2 >= _players.size()) {
+					LOGI("[AC] Level script moves players in a different way than expected, it won't be checked anymore");
+					_isScriptSandboxTrusted = false;
+					return false;
+				}
+				ReportMoveViolation(peer, peerDesc, move.Verdict, move.From, move.To, nowMs, AntiCheatScriptMoveWeight);
+				if (_networkManager->GetServerConfiguration().AntiCheat != AntiCheatMode::Strict || !move.CanBeReturned ||
+					!move.Verdict.IsRejected() || peerDesc.AntiCheat.Suspicion < AntiCheatNotifyThreshold) {
+					// It may be a coincidence unless it happens again
+					return false;
+				}
+				moves.clear();
+				returnPos = move.From;
+				return true;
+			}
+		} else if (move.IsPossible) {
+			return false;
+		}
+#endif
+		ReportMoveViolation(peer, peerDesc, move.Verdict, move.From, move.To, nowMs);
+		if (!move.CanBeReturned || !move.Verdict.IsRejected()) {
+			return false;
+		}
+		// The other ones followed after this one
+		moves.clear();
+		returnPos = move.From;
+		return true;
+	}
+
+	Scripting::PlayerScriptSandbox* MpLevelHandler::GetScriptSandbox(const PeerDescriptor& peerDesc, Actors::Player* player)
+	{
+#if defined(WITH_ANGELSCRIPT)
+		AntiCheatMode antiCheatMode = _networkManager->GetServerConfiguration().AntiCheat;
+		if (antiCheatMode < AntiCheatMode::Balanced || !_isScriptSandboxTrusted || _scripts == nullptr || player == nullptr) {
+			return nullptr;
+		}
+		const Scripting::PlayerMoves* scriptMoves = GetScriptPlayerMoves();
+		if (scriptMoves == nullptr || !scriptMoves->CanBeRepeated || (scriptMoves->HasUnknownInputs && antiCheatMode != AntiCheatMode::Strict)) {
+			return nullptr;
+		}
+
+		using Scripting::PlayerMoveFlags;
+		constexpr PlayerMoveFlags PositionFlags = PlayerMoveFlags::AnyPosition | PlayerMoveFlags::AnyPositionX | PlayerMoveFlags::AnyPositionY;
+		bool isNeeded = false;
+		for (const auto& source : scriptMoves->Sources) {
+			if (source.CallbackId == Scripting::PlayerMoveSource::AnyTime) {
+				isNeeded |= (!source.Targets.empty() || (source.Flags & PositionFlags) != PlayerMoveFlags::None ||
+					(antiCheatMode == AntiCheatMode::Strict && (source.Flags & PlayerMoveFlags::Walls) == PlayerMoveFlags::Walls));
+			}
+		}
+		if (!isNeeded) {
+			return nullptr;
+		}
+		Scripting::PlayerScriptSandbox* sandbox = _scripts->GetPlayerSandbox(player, peerDesc.ClientID);
+		if (sandbox != nullptr && !sandbox->HasTriggers()) {
+			std::uint32_t triggers = 0;
+			for (std::int32_t id = 0; id < Tiles::TileMap::TriggerCount; id++) {
+				if (GetTriggerStateForPeer(peerDesc, (std::uint8_t)id, _tileMap->GetTrigger((std::uint8_t)id))) {
+					triggers |= (1u << id);
+				}
+			}
+			sandbox->SetTriggers(triggers);
+		}
+		return (sandbox != nullptr && sandbox->IsRunning() ? sandbox : nullptr);
+#else
+		return nullptr;
+#endif
+	}
+
+	MovementContext MpLevelHandler::GetMovementContext(const Peer& peer, RemotePlayerOnServer* player)
+	{
+		constexpr float MinExternalForce = 1.0f;
+
+		MovementContext context;
+		context.TileMap = _tileMap.get();
+		context.EventMap = _eventMap.get();
+		// A pole launch or Lori's sidekick are faster outside Reforged, but only for one frame or a short fixed distance, which is
+		// covered by what is allowed at once, so nothing can keep a higher speed than this one
+		context.MaxSpeed = Actors::Player::LegacyVerticalSpeedLimit + 1.0f;
+		context.WaterLevel = std::min(GetWaterLevel(), GetPlayerWaterLevel());
+		context.RoundTripTimeMs = _networkManager->GetRoundTripTimeMs(peer);
+		AntiCheatMode antiCheatMode = _networkManager->GetServerConfiguration().AntiCheat;
+		context.UseSurroundings = (antiCheatMode >= AntiCheatMode::Balanced);
+		context.IsStrict = (antiCheatMode == AntiCheatMode::Strict);
+#if defined(WITH_ANGELSCRIPT)
+		if (const Scripting::PlayerMoves* scriptMoves = GetScriptPlayerMoves()) {
+			// What a callback event changed can last, so it applies for the rest of the level
+			using Scripting::PlayerMoveFlags;
+			PlayerMoveFlags flags = PlayerMoveFlags::None;
+			Scripting::PlayerScriptSandbox* sandbox = (context.IsStrict ? GetScriptSandbox(*player->GetPeerDescriptor(), player) : nullptr);
+			for (const auto& source : scriptMoves->Sources) {
+				if (source.CallbackId == Scripting::PlayerMoveSource::AnyTime && sandbox != nullptr) {
+					// Long moves are compared with what the script did, see ReviewUnexplainedMoves()
+					flags |= (source.Flags & (PlayerMoveFlags::Speed | PlayerMoveFlags::Carries | PlayerMoveFlags::Water | PlayerMoveFlags::Events));
+					if (sandbox->ExplainsWalls(GetAntiCheatTimeMs())) {
+						flags |= (source.Flags & PlayerMoveFlags::Walls);
+					}
+					context.HasScriptedFall = true;
+					continue;
+				}
+				bool canHappen = (source.CallbackId == Scripting::PlayerMoveSource::AnyTime);
+				for (const auto& callback : player->GetPeerDescriptor()->AntiCheat.ScriptCallbacks) {
+					canHappen |= (callback.CallbackId == source.CallbackId);
+				}
+				if (canHappen) {
+					flags |= source.Flags;
+				}
+			}
+			constexpr PlayerMoveFlags PositionFlags = PlayerMoveFlags::AnyPosition | PlayerMoveFlags::AnyPositionX |
+				PlayerMoveFlags::AnyPositionY | PlayerMoveFlags::Carries;
+			context.HasScriptedSpeed = ((flags & (PositionFlags | PlayerMoveFlags::Speed)) != PlayerMoveFlags::None);
+			context.HasScriptedWalls = ((flags & (PositionFlags | PlayerMoveFlags::Walls)) != PlayerMoveFlags::None);
+			context.HasScriptedFall |= (flags != PlayerMoveFlags::None);
+		}
+#endif
+
+		bool isRiding = (player->_activeModifier != Actors::Player::Modifier::None || player->IsBird() || player->_flyCheatActive);
+		context.IsBoosted = (isRiding || player->_currentSpecialMove == Actors::Player::SpecialMoveType::Sidekick || player->_inTubeTime > 0.0f ||
+			player->_isAttachedToPole || player->_hPoleCarry || std::abs(player->_externalForce.X) > MinExternalForce ||
+			std::abs(player->_externalForce.Y) > MinExternalForce);
+		context.IsHeld = (isRiding || player->_suspendType != SuspendType::None || player->_carryingObject != nullptr || player->_inWater ||
+			player->_levelExiting != Actors::Player::LevelExitingState::None);
+		context.IsNoclip = (!player->GetState(Actors::ActorState::CollideWithTileset) || player->_noclipCarryLeft > 0.0f);
+
+		context.HasDirectionKey = (player->PressedKeys & ((1ull << (std::int32_t)PlayerAction::Left) | (1ull << (std::int32_t)PlayerAction::Right))) != 0;
+
+		// The client gets to know about it later and is ahead when it ends, and if it holds the key that thaws it sooner,
+		// it isn't known when exactly it did
+		auto& antiCheat = player->GetPeerDescriptor()->AntiCheat;
+		context.IsFrozen = (player->_frozenTimeLeft > 0.0f && antiCheat.FrozenSinceMs != 0 &&
+			(player->PressedKeys & (1ull << (std::int32_t)PlayerAction::Fire)) == 0 &&
+			GetAntiCheatTimeMs() - antiCheat.FrozenSinceMs >= AntiCheatFrozenGraceMs + 2 * context.RoundTripTimeMs);
+
+		context.HasObjectNear = [this, player](Vector2f pos) {
+			constexpr float Distance = 80.0f;
+			bool found = false;
+			FindCollisionActorsByAABB(player, AABBf(pos.X - Distance, pos.Y - Distance, pos.X + Distance, pos.Y + Distance), [&](Actors::ActorBase* actor) {
+				if (runtime_cast<Actors::Weapons::ShotBase>(actor) != nullptr || runtime_cast<Actors::Collectibles::CollectibleBase>(actor) != nullptr) {
+					return true;
+				}
+				if (runtime_cast<Actors::Player>(actor) != nullptr) {
+					// Players can only be stood on
+					Vector2f diff = actor->GetPos() - pos;
+					if (std::abs(diff.X) > 40.0f || diff.Y < 0.0f) {
+						return true;
+					}
+				}
+				found = true;
+				return false;
+			});
+			return found;
+		};
+		return context;
+	}
+
+	void MpLevelHandler::NotifyConsoleAndAdmins(const Peer& exceptPeer, StringView message)
+	{
+		SendMessage(Peer{}, UI::MessageLevel::Warning, message);
+		for (auto& [otherPeer, otherPeerDesc] : _networkManager->GetPeers()) {
+			if (otherPeerDesc->IsAdmin() && otherPeerDesc->RemotePeer && otherPeerDesc->RemotePeer != exceptPeer) {
+				SendMessage(otherPeerDesc->RemotePeer, UI::MessageLevel::Warning, message);
+			}
+		}
+	}
+
+	bool MpLevelHandler::TrackUpdateArrival(AntiCheatState& antiCheat, std::uint64_t arrivedMs)
+	{
+		std::uint64_t elapsedMs = (antiCheat.UpdateArrivedMs != 0 && arrivedMs > antiCheat.UpdateArrivedMs ? arrivedMs - antiCheat.UpdateArrivedMs : 0);
+		bool isAfterGap = (elapsedMs >= AntiCheatGapMs);
+		if (isAfterGap) {
+			antiCheat.GapEndMs = arrivedMs;
+			antiCheat.GapLengthMs = elapsedMs;
+			// Everything held up by the connection arrives at once, so the keys have to be from the middle of the gap
+			if (antiCheat.KeysInGapMs != 0 && arrivedMs < antiCheat.KeysInGapMs + AntiCheatKeysInGapMs) {
+				antiCheat.KeysInGapMs = 0;
+			}
+		} else if (antiCheat.GapLengthMs == 0) {
+			antiCheat.KeysInGapMs = 0;
+		}
+		antiCheat.UpdateArrivedMs = std::max(antiCheat.UpdateArrivedMs, arrivedMs);
+		return isAfterGap;
+	}
+
+	void MpLevelHandler::CheckConnectionGaps(const Peer& peer, PeerDescriptor& peerDesc, Vector2f pos, std::uint64_t nowMs)
+	{
+		auto& antiCheat = peerDesc.AntiCheat;
+		if (antiCheat.GapLengthMs == 0 || nowMs < antiCheat.GapEndMs + AntiCheatGapEvaluateMs) {
+			// The updates from the gap may be still coming one after another
+			return;
+		}
+
+		std::uint64_t gapLengthMs = antiCheat.GapLengthMs;
+		bool isWithheld = (antiCheat.KeysInGapMs != 0);
+		antiCheat.GapLengthMs = 0;
+		antiCheat.KeysInGapMs = 0;
+
+		float distance = (pos - antiCheat.GapStartPos).Length();
+		if (distance < AntiCheatGapMinDistance) {
+			return;
+		}
+
+		if (isWithheld) {
+			// Both are sent by the same thread and through the same channel, so an unmodified client always sends both
+			char details[64];
+			std::size_t length = formatInto(details, "moved {} px in {} ms, but sent only keys", (std::int32_t)distance, gapLengthMs);
+			ReportCheatViolation(peer, peerDesc, CheatViolation::WithheldUpdates, 2.0f, { details, length });
+			return;
+		}
+
+		std::uint32_t rttMs = _networkManager->GetRoundTripTimeMs(peer);
+		if (rttMs >= AntiCheatGapMaxRttMs) {
+			return;
+		}
+		for (auto& [otherPeer, otherPeerDesc] : _networkManager->GetPeers()) {
+			if (otherPeerDesc.get() != &peerDesc && otherPeerDesc->AntiCheat.GapEndMs != 0) {
+				std::int64_t diffMs = (std::int64_t)otherPeerDesc->AntiCheat.GapEndMs - (std::int64_t)antiCheat.GapEndMs;
+				if (diffMs > -(std::int64_t)AntiCheatGapMs && diffMs < (std::int64_t)AntiCheatGapMs) {
+					// More players at once, so it's rather the server or its connection
+					return;
+				}
+			}
+		}
+
+		if (antiCheat.GapCount == 0 || nowMs - antiCheat.GapWindowStartMs > AntiCheatGapWindowMs) {
+			antiCheat.GapWindowStartMs = nowMs;
+			antiCheat.GapCount = 0;
+		}
+		antiCheat.GapCount++;
+		if (antiCheat.GapCount < AntiCheatGapNotifyCount) {
+			return;
+		}
+
+		// It can't be told apart from a bad connection, so it never adds to the suspicion, only a human can judge it
+		LOGW("[AC] Player {} \"{}\" [{}] keeps moving in connection dropouts, {} in {} s, ping {} ms (not counted)", peerDesc.Player->_playerIndex,
+			peerDesc.PlayerName, peer, antiCheat.GapCount, (nowMs - antiCheat.GapWindowStartMs) / 1000, rttMs);
+		char message[256];
+		std::size_t length = formatInto(message, "\f[c:#d0705d]{}\f[/c] has a bad connection or uses a lag switch ({} dropouts in {} s, ping {} ms)",
+			peerDesc.PlayerName, antiCheat.GapCount, (nowMs - antiCheat.GapWindowStartMs) / 1000, rttMs);
+		NotifyConsoleAndAdmins(peer, { message, length });
+		antiCheat.GapCount = 0;
+	}
+
+	void MpLevelHandler::SuspendPlayerUpdates(PeerDescriptor& peerDesc, Vector2f pos, bool isCorrection)
+	{
+		peerDesc.LastUpdated = UINT64_MAX;
+		peerDesc.AntiCheat.SuspendedPos = pos;
+		peerDesc.AntiCheat.SuspendedMs = GetAntiCheatTimeMs();
+		peerDesc.AntiCheat.GapLengthMs = 0;
+		if (isCorrection) {
+			return;
+		}
+
+		// If the server moves the player to the same place, the client only did it sooner
+		auto& moves = peerDesc.AntiCheat.UnexplainedMoves;
+		for (std::size_t i = 0; i < moves.size(); ) {
+			if ((moves[i].To - pos).SqrLength() <= AntiCheatReviewDistance * AntiCheatReviewDistance) {
+				moves.erase(moves.begin() + i);
+			} else {
+				moves[i].CanBeReturned = false;
+				i++;
+			}
+		}
+	}
+
+	void MpLevelHandler::SendPlayerMoveInstantly(const Peer& peer, MpPlayer* player, Vector2f pos, Vector2f speed)
+	{
+		MemoryStream packet(20);
+		packet.WriteVariableUint32(player->_playerIndex);
+		packet.WriteValueAsLE<std::int32_t>((std::int32_t)(pos.X * 512.0f));
+		packet.WriteValueAsLE<std::int32_t>((std::int32_t)(pos.Y * 512.0f));
+		packet.WriteValueAsLE<std::int16_t>((std::int16_t)(speed.X * 512.0f));
+		packet.WriteValueAsLE<std::int16_t>((std::int16_t)(speed.Y * 512.0f));
+		packet.WriteValueAsLE<std::int16_t>((std::int16_t)(player->_externalForce.X * 512.0f));
+		packet.WriteValueAsLE<std::int16_t>((std::int16_t)(player->_externalForce.Y * 512.0f));
+		_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerMoveInstantly, packet);
+	}
+
+	bool MpLevelHandler::IsPlausibleClientWarp(Vector2f from, Vector2f to, float distance, WarpFlags& flags)
 	{
 		if (_eventMap == nullptr) {
 			return false;
@@ -9538,7 +11472,9 @@ namespace Jazz2::Multiplayer
 		// The warp origin may lie anywhere the client could have reached since the last accepted update, but it's
 		// limited, so this stays a short scan of the event map around the position
 		constexpr float TileSize = (float)Tiles::TileSet::DefaultTileSize;
-		reach = std::clamp(reach, 64.0f, 640.0f);
+		constexpr float MaxReach = 8192.0f;
+		distance = std::clamp(distance, 0.0f, MaxReach - AntiCheatWarpOriginDistance);
+		float reach = AntiCheatWarpOriginDistance + distance;
 
 		Vector2i layoutSize = _eventMap->GetSize();
 		std::int32_t tx1 = std::max<std::int32_t>((std::int32_t)((from.X - reach) / TileSize), 0);
@@ -9556,11 +11492,14 @@ namespace Jazz2::Multiplayer
 				// Distance to the nearest point of the tile
 				float nearestX = std::clamp(from.X, tx * TileSize, (tx + 1) * TileSize);
 				float nearestY = std::clamp(from.Y, ty * TileSize, (ty + 1) * TileSize);
-				if ((Vector2f(nearestX, nearestY) - from).SqrLength() > reach * reach) {
+				float originDistance = (Vector2f(nearestX, nearestY) - from).Length();
+				if (originDistance > reach) {
 					continue;
 				}
 
-				if (!_eventMap->IsNearWarpTarget(eventParams[0], to, AntiCheatWarpTargetDistance)) {
+				// Only what is left after the way to the origin
+				float distanceLeft = distance - std::max(originDistance - AntiCheatWarpOriginDistance, 0.0f);
+				if (!_eventMap->IsNearWarpTarget(eventParams[0], to, AntiCheatWarpTargetDistance + distanceLeft)) {
 					continue;
 				}
 
@@ -9586,7 +11525,7 @@ namespace Jazz2::Multiplayer
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
 			if (peerDesc != nullptr) {
 				// A player that is not connected remotely is a local (host) player
-				return (!peerDesc->RemotePeer.IsValid() || peerDesc->IsAdmin);
+				return (!peerDesc->RemotePeer.IsValid() || peerDesc->IsAdmin());
 			}
 		}
 
@@ -9602,6 +11541,16 @@ namespace Jazz2::Multiplayer
 			_scripts->ForgetBullet(actor);
 		}
 #endif
+		if (_isServer) {
+			if (auto* player = runtime_cast<PlayerOnServer>(actor)) {
+				// Players that hit each other hold each other, so a removed one stays alive for as long as the other
+				// remembers it. It mustn't be updated anymore then (two removed ones would release each other from
+				// their own update and be destroyed in the middle of it), and it has nobody to remember itself.
+				player->SetParent(nullptr);
+				auto lastAttacker = Death::move(player->_lastAttacker);
+				player->_lastAttacker = nullptr;
+			}
+		}
 		if (!_isServer || _isLocalSession) {
 			// Nothing is remoted in a local session, so there is nothing to unregister or announce
 			return;
@@ -9691,6 +11640,8 @@ namespace Jazz2::Multiplayer
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
 
 			if (peerDesc->RemotePeer) {
+				peerDesc->AntiCheat.Movement.GrantBoost(GetAntiCheatTimeMs());
+
 				MemoryStream packet(8);
 				packet.WriteVariableUint32(mpPlayer->_playerIndex);
 				packet.WriteValueAsLE<std::int32_t>((std::int32_t)(pushSpeedX * 512.0f));
@@ -9709,6 +11660,8 @@ namespace Jazz2::Multiplayer
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
 
 			if (peerDesc->RemotePeer) {
+				peerDesc->AntiCheat.Movement.GrantBoost(GetAntiCheatTimeMs());
+
 				std::uint8_t flags = 0;
 				if (keepSpeedX) {
 					flags |= 0x01;
@@ -9773,11 +11726,12 @@ namespace Jazz2::Multiplayer
 				RevealActorToAllPeers(decor.get(), actorId);
 			}
 
-			MemoryStream packet(10);
+			MemoryStream packet(15);
 			packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::Modifier);
 			packet.WriteVariableUint32(mpPlayer->_playerIndex);
 			packet.WriteValue<std::uint8_t>((std::uint8_t)modifier);
 			packet.WriteVariableUint32(actorId);
+			packet.WriteVariableUint32((std::uint32_t)std::max<float>(mpPlayer->_copterFramesLeft, 0.0f));
 
 			// Not only to the owning client, which simulates the modifier - the lizard copter is a separate actor that
 			// is destroyed right after it's mounted (see Player::SetModifier()), so every other peer has to attach its
@@ -9834,10 +11788,32 @@ namespace Jazz2::Multiplayer
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
 
 			if (peerDesc->RemotePeer) {
+				peerDesc->AntiCheat.FrozenSinceMs = (timeLeft > 0.0f ? GetAntiCheatTimeMs() : 0);
+				peerDesc->AntiCheat.FrozenReported = false;
+
 				MemoryStream packet(9);
 				packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::Freeze);
 				packet.WriteVariableUint32(mpPlayer->_playerIndex);
 				packet.WriteVariableInt32((std::int32_t)timeLeft);
+				_networkManager->SendTo(peerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerSetProperty, packet);
+			}
+		}
+	}
+
+	void MpLevelHandler::HandlePlayerHold(Actors::Player* player, Vector2f pos, float time)
+	{
+		// TODO: Only called by RemotePlayerOnServer
+		if DEATH_LIKELY(_isServer) {
+			auto* mpPlayer = static_cast<MpPlayer*>(player);
+			auto peerDesc = mpPlayer->GetPeerDescriptor();
+
+			if (peerDesc->RemotePeer) {
+				MemoryStream packet(17);
+				packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::HeldAt);
+				packet.WriteVariableUint32(mpPlayer->_playerIndex);
+				packet.WriteValueAsLE<std::int32_t>((std::int32_t)(pos.X * 512.0f));
+				packet.WriteValueAsLE<std::int32_t>((std::int32_t)(pos.Y * 512.0f));
+				packet.WriteVariableInt32((std::int32_t)time);
 				_networkManager->SendTo(peerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerSetProperty, packet);
 			}
 		}
@@ -9921,6 +11897,10 @@ namespace Jazz2::Multiplayer
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
 
 			if (peerDesc->RemotePeer) {
+				if (pushForce != 0.0f) {
+					peerDesc->AntiCheat.Movement.GrantBoost(GetAntiCheatTimeMs());
+				}
+
 				MemoryStream packet(10);
 				packet.WriteVariableUint32(player->_playerIndex);
 				packet.WriteVariableInt32(player->_health);
@@ -10010,7 +11990,7 @@ namespace Jazz2::Multiplayer
 					_console->WriteLine(UI::MessageLevel::Info, _f("\f[c:#d0705d]{}\f[/c] was roasted by \f[c:#d0705d]{}\f[/c]",
 						peerDesc->PlayerName, attackerPeerDesc->PlayerName));
 
-					if (auto* webhook = _networkManager->GetWebhook()) {
+					if (auto webhook = _networkManager->GetWebhook()) {
 						webhook->OnPlayerRoasted(peerDesc->PlayerName, attackerPeerDesc->PlayerName);
 					}
 
@@ -10021,10 +12001,10 @@ namespace Jazz2::Multiplayer
 
 					MemoryStream packet5(19 + peerDesc->PlayerName.size() + attackerPeerDesc->PlayerName.size());
 					packet5.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::Roasted);
-					packet5.WriteVariableUint64(peerDesc->RemotePeer.GetId());
+					packet5.WriteVariableUint64(peerDesc->ClientID);
 					packet5.WriteValue<std::uint8_t>((std::uint8_t)peerDesc->PlayerName.size());
 					packet5.Write(peerDesc->PlayerName.data(), (std::uint32_t)peerDesc->PlayerName.size());
-					packet5.WriteVariableUint64(attackerPeerDesc->RemotePeer.GetId());
+					packet5.WriteVariableUint64(attackerPeerDesc->ClientID);
 					packet5.WriteValue<std::uint8_t>((std::uint8_t)attackerPeerDesc->PlayerName.size());
 					packet5.Write(attackerPeerDesc->PlayerName.data(), (std::uint32_t)attackerPeerDesc->PlayerName.size());
 
@@ -10042,7 +12022,7 @@ namespace Jazz2::Multiplayer
 					_console->WriteLine(UI::MessageLevel::Info, _f("\f[c:#d0705d]{}\f[/c] was roasted by environment",
 						peerDesc->PlayerName));
 
-					if (auto* webhook = _networkManager->GetWebhook()) {
+					if (auto webhook = _networkManager->GetWebhook()) {
 						webhook->OnPlayerRoasted(peerDesc->PlayerName, {});
 					}
 
@@ -10053,7 +12033,7 @@ namespace Jazz2::Multiplayer
 
 					MemoryStream packet6(19 + peerDesc->PlayerName.size());
 					packet6.WriteValue<std::uint8_t>((std::uint8_t)PeerPropertyType::Roasted);
-					packet6.WriteVariableUint64(peerDesc->RemotePeer.GetId());
+					packet6.WriteVariableUint64(peerDesc->ClientID);
 					packet6.WriteValue<std::uint8_t>((std::uint8_t)peerDesc->PlayerName.size());
 					packet6.Write(peerDesc->PlayerName.data(), (std::uint32_t)peerDesc->PlayerName.size());
 					packet6.WriteVariableUint64(0);
@@ -10068,7 +12048,7 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
-	void MpLevelHandler::HandlePlayerBumped(Actors::Player* player)
+	void MpLevelHandler::HandlePlayerBumped(Actors::Player* player, float controlLossTime)
 	{
 		// TODO: Only called by PlayerOnServer
 		if DEATH_LIKELY(_isServer) {
@@ -10078,7 +12058,9 @@ namespace Jazz2::Multiplayer
 			// The owning client simulates its own physics, so resync the post-bump position and velocity;
 			// reuses the existing PlayerMoveInstantly packet.
 			if (peerDesc->RemotePeer) {
-				MemoryStream packet(20);
+				peerDesc->AntiCheat.Movement.GrantBoost(GetAntiCheatTimeMs());
+
+				MemoryStream packet(24);
 				packet.WriteVariableUint32(mpPlayer->_playerIndex);
 				packet.WriteValueAsLE<std::int32_t>((std::int32_t)(mpPlayer->_pos.X * 512.0f));
 				packet.WriteValueAsLE<std::int32_t>((std::int32_t)(mpPlayer->_pos.Y * 512.0f));
@@ -10086,6 +12068,9 @@ namespace Jazz2::Multiplayer
 				packet.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_speed.Y * 512.0f));
 				packet.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_externalForce.X * 512.0f));
 				packet.WriteValueAsLE<std::int16_t>((std::int16_t)(mpPlayer->_externalForce.Y * 512.0f));
+				// Only a push has these two, the client holds the speed for as long as the server does
+				packet.WriteValueAsLE<std::uint16_t>((std::uint16_t)(controlLossTime * 512.0f));
+				packet.WriteValueAsLE<std::uint16_t>((std::uint16_t)(mpPlayer->_rfBlastLeft * 512.0f));
 				_networkManager->SendTo(peerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerMoveInstantly, packet);
 			}
 		}
@@ -10106,6 +12091,10 @@ namespace Jazz2::Multiplayer
 		const auto& serverConfig = _networkManager->GetServerConfiguration();
 		if (serverConfig.PlayerStackingSet) {
 			return serverConfig.PlayerStacking;
+		}
+		// Nobody stands on a player the others pass through
+		if (serverConfig.PlayerCollisionSet && !serverConfig.PlayerCollision) {
+			return false;
 		}
 		return (serverConfig.GameMode == MpGameMode::Cooperation);
 	}
@@ -10467,6 +12456,16 @@ namespace Jazz2::Multiplayer
 	{
 		_requiredAssets.clear();
 
+		// Each one only once, clients answer for every item and a repeated answer is refused
+		auto isListed = [this](AssetType type, StringView path) {
+			for (const auto& asset : _requiredAssets) {
+				if (asset.Type == type && asset.Path == path) {
+					return true;
+				}
+			}
+			return false;
+		};
+
 		auto levelFullPath = GetAssetFullPath(AssetType::Level, _levelName);
 		auto s = (!levelFullPath.empty() ? fs::Open(levelFullPath, FileAccess::Read) : nullptr);
 		if (s != nullptr && s->IsValid()) {
@@ -10475,6 +12474,10 @@ namespace Jazz2::Multiplayer
 
 		auto usedTileSetPaths = _tileMap->GetUsedTileSetPaths();
 		for (const auto& tileSetPath : usedTileSetPaths) {
+			if (isListed(AssetType::TileSet, tileSetPath)) {
+				// A level can use a tile set more times, such as with other palettes
+				continue;
+			}
 			auto tileSetFullPath = GetAssetFullPath(AssetType::TileSet, tileSetPath);
 			auto s = (!tileSetFullPath.empty() ? fs::Open(tileSetFullPath, FileAccess::Read) : nullptr);
 			if (s != nullptr && s->IsValid()) {
@@ -10493,11 +12496,9 @@ namespace Jazz2::Multiplayer
 #if defined(WITH_ANGELSCRIPT)
 		// The script of the level and what it includes or requires (`#pragma require`), the clients run the same one
 		if (_scripts != nullptr && !_scripts->IsScriptTextOverridden()) {
-			auto addAsset = [this](AssetType type, StringView path, StringView fullPath, bool optional) {
-				for (const auto& asset : _requiredAssets) {
-					if (asset.Type == type && asset.Path == path) {
-						return;
-					}
+			auto addAsset = [this, &isListed](AssetType type, StringView path, StringView fullPath, bool optional) {
+				if (isListed(type, path)) {
+					return;
 				}
 				auto s = (!fullPath.empty() ? fs::Open(fullPath, FileAccess::Read) : nullptr);
 				if (s != nullptr && s->IsValid()) {
@@ -10520,7 +12521,8 @@ namespace Jazz2::Multiplayer
 					String tileSetPath = StringUtils::lowercase(file.Name.exceptSuffix(extension.size() + 1));
 					addAsset(AssetType::TileSet, tileSetPath, GetAssetFullPath(AssetType::TileSet, tileSetPath), file.Optional);
 				} else if (isMusic) {
-					addAsset(AssetType::Music, file.Name, GetAssetFullPath(AssetType::Music, file.Name), file.Optional);
+					String fullPath = GetAssetFullPath(AssetType::Music, file.Name);
+					addAsset(AssetType::Music, file.Name, !fullPath.empty() ? fullPath : file.FullPath, file.Optional);
 				} else {
 					addAsset(AssetType::Script, GetScriptAssetPath(_levelName, file.Name), file.FullPath, file.Optional);
 				}
@@ -10537,18 +12539,26 @@ namespace Jazz2::Multiplayer
 			Vector2f Pos;
 			std::int32_t PosX;
 			std::int32_t PosY;
+			std::int32_t ShownPosX;		// What spectators get, only for players
+			std::int32_t ShownPosY;
 			std::uint32_t Animation;
 			std::uint16_t Rotation;
 			std::uint16_t ScaleX;
 			std::uint16_t ScaleY;
 			std::uint8_t RendererType;
+			std::uint8_t Alpha;
+			std::uint8_t AnimStarts;
+			std::uint32_t AnimFrame;
+			std::uint32_t AnimDuration;	// In milliseconds, 0 if it's the one of the metadata
 			std::uint8_t Flags;
+			bool IsTransition;
 			bool IsPlayer;
 			bool JustWarped;
 			bool AlwaysShown;
 			bool HasDraws;
 			std::uint32_t LightsOffset;
 			std::uint32_t LightsSize;
+			std::uint32_t LightsHash;
 			std::uint32_t DrawsOffset;
 			std::uint32_t DrawsSize;
 			std::uint32_t DrawsHash;
@@ -10556,13 +12566,14 @@ namespace Jazz2::Multiplayer
 
 		SmallVector<ReplicationPeer, 8> peers;
 		CollectReplicationPeers(peers);
+		SmallVector<Vector2f, 16> playerPositions;
+		CollectPlayerPositions(playerPositions);
+		std::int64_t now = StateInterpolationBuffer::Now();
 
-		SmallVector<Peer, 4> resyncPeers;
-		{
-			std::unique_lock lock(_lock);
-			resyncPeers.append(_forceResyncPeers.begin(), _forceResyncPeers.end());
-			_forceResyncPeers.clear();
-		}
+		// A peer that asks too often waits for it, a full update is large
+		constexpr std::uint32_t MinResyncInterval = (std::uint32_t)(UpdatesPerSecond / 2.0f);
+		SmallVector<Peer, 0> resyncPeers = Death::move(_forceResyncPeers);
+		_forceResyncPeers.clear();
 
 		// Everything is sampled once, only what each peer is sent differs
 		SmallVector<ActorSnapshot, 0> snapshots;
@@ -10571,6 +12582,14 @@ namespace Jazz2::Multiplayer
 		SmallVector<LightEmitter, MaxRemotedLights> lights;
 		SmallVector<std::uint8_t, MaxRemotedLightsSize> lightBlock;
 
+		auto computeHash = [](const std::uint8_t* bytes, std::uint32_t size) {
+			std::uint32_t hash = 2166136261u;
+			for (std::uint32_t i = 0; i < size; i++) {
+				hash = (hash ^ bytes[i]) * 16777619u;
+			}
+			return hash;
+		};
+
 		auto addSnapshot = [&](Actors::ActorBase* actor, std::uint32_t actorId, bool isPlayer) -> ActorSnapshot& {
 			auto& s = snapshots.emplace_back();
 			s.Actor = actor;
@@ -10578,8 +12597,17 @@ namespace Jazz2::Multiplayer
 			s.Pos = actor->_pos;
 			s.PosX = (std::int32_t)(actor->_pos.X * 512.0f);
 			s.PosY = (std::int32_t)(actor->_pos.Y * 512.0f);
-			s.Animation = (std::uint32_t)(actor->_currentTransition != nullptr ? actor->_currentTransition->State
-				: (actor->_currentAnimation != nullptr ? actor->_currentAnimation->State : AnimState::Idle));
+			s.ShownPosX = s.PosX;
+			s.ShownPosY = s.PosY;
+			const auto* graphics = (actor->_currentTransition != nullptr ? actor->_currentTransition : actor->_currentAnimation);
+			s.Animation = (std::uint32_t)(graphics != nullptr ? graphics->State : AnimState::Idle);
+			s.IsTransition = (actor->_currentTransition != nullptr);
+			s.AnimStarts = actor->_renderer.AnimStarts;
+			s.AnimFrame = (graphics != nullptr ? (std::uint32_t)std::max<std::int32_t>(actor->_renderer.CurrentFrame - graphics->FrameOffset, 0) : 0);
+			s.AnimDuration = 0;
+			if (graphics != nullptr && !actor->_renderer.AnimPaused && actor->_renderer.AnimDuration > 0.0f && actor->_renderer.AnimDuration != graphics->AnimDuration) {
+				s.AnimDuration = (std::uint32_t)std::clamp<float>(actor->_renderer.AnimDuration * 1000.0f + 0.5f, 1.0f, float(Actors::Multiplayer::RemotedAnimation::MaxDurationMs));
+			}
 
 			float rotation = actor->_renderer.GetRotation();
 			if (rotation < 0.0f) rotation += fRadAngle360;
@@ -10593,6 +12621,11 @@ namespace Jazz2::Multiplayer
 				rendererType = Actors::ActorRendererType::Default;
 			}
 			s.RendererType = (std::uint8_t)rendererType;
+			s.Alpha = UINT8_MAX;
+			if (rendererType != Actors::ActorRendererType::FrozenMask && actor->_renderer.GetRendererType() != Actors::ActorRendererType::Outline) {
+				// These two use it for their own transition
+				s.Alpha = (std::uint8_t)(std::clamp(actor->_renderer.GetColor().A, 0.0f, 1.0f) * 255.0f + 0.5f);
+			}
 
 			s.Flags = 0;
 			if (isPlayer ? actor->_renderer.IsDrawEnabled() : IsActorShownToClients(actor)) {
@@ -10616,6 +12649,7 @@ namespace Jazz2::Multiplayer
 			EncodeRemotedLights(lightBlock, actor->_pos, lights);
 			s.LightsOffset = (std::uint32_t)lightBlocks.size();
 			s.LightsSize = (std::uint32_t)lightBlock.size();
+			s.LightsHash = computeHash(lightBlock.data(), s.LightsSize);
 			lightBlocks.append(lightBlock.begin(), lightBlock.end());
 
 			// What the scripts drew for the object in its last tick, the clients draw it by their own copy of it
@@ -10625,16 +12659,10 @@ namespace Jazz2::Multiplayer
 			if (!isPlayer && _scripts != nullptr && _scripts->HasObjectDraws(actor)) {
 				std::uint32_t offset = (std::uint32_t)drawBlocks.GetSize();
 				_scripts->WriteObjectDraws(actor, drawBlocks);
-				const std::uint8_t* bytes = drawBlocks.GetBuffer() + offset;
-				std::uint32_t size = (std::uint32_t)drawBlocks.GetSize() - offset;
-				std::uint32_t hash = 2166136261u;
-				for (std::uint32_t i = 0; i < size; i++) {
-					hash = (hash ^ bytes[i]) * 16777619u;
-				}
 				s.HasDraws = true;
 				s.DrawsOffset = offset;
-				s.DrawsSize = size;
-				s.DrawsHash = hash;
+				s.DrawsSize = (std::uint32_t)drawBlocks.GetSize() - offset;
+				s.DrawsHash = computeHash(drawBlocks.GetBuffer() + offset, s.DrawsSize);
 			}
 #endif
 			return s;
@@ -10651,6 +12679,17 @@ namespace Jazz2::Multiplayer
 			auto& s = addSnapshot(player, (std::uint32_t)player->_playerIndex, true);
 			s.JustWarped = mpPlayer->_justWarped;
 			mpPlayer->_justWarped = false;
+			if (auto* remotePlayer = runtime_cast<RemotePlayerOnServer>(mpPlayer)) {
+				// Between two reports, the position is only a guess. The view of a spectator follows the player, so all of it
+				// would shake with that, and a longer delay doesn't matter to a spectator
+				if (s.JustWarped) {
+					remotePlayer->ResetDisplayPos();
+				} else if (remotePlayer->GetHealth() > 0) {
+					Vector2f shownPos = remotePlayer->GetDisplayPosAt(now);
+					s.ShownPosX = (std::int32_t)(shownPos.X * 512.0f);
+					s.ShownPosY = (std::int32_t)(shownPos.Y * 512.0f);
+				}
+			}
 			s.AlwaysShown = minimapShown;
 			for (const auto& flag : _ctfFlags) {
 				if (flag.State == CtfFlagState::Carried && flag.CarrierPlayerIndex == s.ActorID) {
@@ -10679,8 +12718,14 @@ namespace Jazz2::Multiplayer
 			replication.LastUpdated = _lastUpdated;
 
 			bool resync = _forceResyncPending;
-			for (std::size_t i = 0; i < resyncPeers.size() && !resync; i++) {
-				resync = (resyncPeers[i] == rp.RemotePeer);
+			if (!resync && std::find(resyncPeers.begin(), resyncPeers.end(), rp.RemotePeer) != resyncPeers.end()) {
+				resync = (replication.LastResync == 0 || _lastUpdated - replication.LastResync >= MinResyncInterval);
+				if (!resync) {
+					_forceResyncPeers.push_back(rp.RemotePeer);
+				}
+			}
+			if (resync) {
+				replication.LastResync = _lastUpdated;
 			}
 
 			MemoryStream body(64 + snapshots.size() * 12);
@@ -10717,7 +12762,7 @@ namespace Jazz2::Multiplayer
 						isFar = true;
 					}
 				} else {
-					isRelevant = IsActorRelevantToPeer(rp, s.Pos, state.IsRelevant);
+					isRelevant = IsActorRelevantToPeer(rp, s.Pos, state.IsRelevant, playerPositions);
 				}
 
 				if (!state.IsKnown) {
@@ -10756,12 +12801,15 @@ namespace Jazz2::Multiplayer
 					appendDraws(s, state);
 				}
 
-				const std::uint8_t* lightsData = lightBlocks.data() + s.LightsOffset;
 				bool sendAll = (resync || !state.HasState);
 				bool positionChanged = (sendAll || s.IsPlayer || s.PosX != state.LastPosX || s.PosY != state.LastPosY);
+				bool pauseChanged = ((s.Flags ^ state.LastFlags) & 0x08) != 0;
+				bool isPaused = (s.Flags & 0x08) != 0;
 				bool animationChanged = (sendAll || s.IsPlayer || s.Animation != state.LastAnimation || s.Rotation != state.LastRotation ||
-					s.ScaleX != state.LastScaleX || s.ScaleY != state.LastScaleY || s.RendererType != state.LastRendererType);
-				bool lightsChanged = (sendAll || state.LastLights.size() != s.LightsSize || std::memcmp(state.LastLights.data(), lightsData, s.LightsSize) != 0);
+					s.ScaleX != state.LastScaleX || s.ScaleY != state.LastScaleY || s.RendererType != state.LastRendererType ||
+					s.Alpha != state.LastAlpha || s.AnimStarts != state.LastAnimStarts || s.IsTransition != state.LastIsTransition ||
+					s.AnimDuration != state.LastAnimDuration || pauseChanged || (isPaused && s.AnimFrame != state.LastAnimFrame));
+				bool lightsChanged = (sendAll || s.LightsHash != state.LastLightsHash);
 				bool warped = (wasParked || s.JustWarped);
 				if (!positionChanged && !animationChanged && !lightsChanged && !warped && s.Flags == state.LastFlags) {
 					continue;
@@ -10784,8 +12832,8 @@ namespace Jazz2::Multiplayer
 				body.WriteVariableUint32(s.ActorID);
 				body.WriteValue<std::uint8_t>(flags);
 				if (positionChanged) {
-					body.WriteValueAsLE<std::int32_t>(s.PosX);
-					body.WriteValueAsLE<std::int32_t>(s.PosY);
+					body.WriteValueAsLE<std::int32_t>(rp.IsSpectating ? s.ShownPosX : s.PosX);
+					body.WriteValueAsLE<std::int32_t>(rp.IsSpectating ? s.ShownPosY : s.PosY);
 					state.LastPosX = s.PosX;
 					state.LastPosY = s.PosY;
 				}
@@ -10795,6 +12843,15 @@ namespace Jazz2::Multiplayer
 					body.WriteValueAsLE<std::uint16_t>(s.ScaleX);
 					body.WriteValueAsLE<std::uint16_t>(s.ScaleY);
 					body.WriteValue<std::uint8_t>(s.RendererType);
+					body.WriteValue<std::uint8_t>(s.Alpha);
+					body.WriteValue<std::uint8_t>(s.AnimStarts);
+					body.WriteVariableUint32((s.AnimDuration << 1) | (s.IsTransition ? 1 : 0));
+					body.WriteVariableUint32(s.AnimFrame);
+					state.LastAlpha = s.Alpha;
+					state.LastAnimStarts = s.AnimStarts;
+					state.LastAnimDuration = s.AnimDuration;
+					state.LastIsTransition = s.IsTransition;
+					state.LastAnimFrame = s.AnimFrame;
 					state.LastAnimation = s.Animation;
 					state.LastRotation = s.Rotation;
 					state.LastScaleX = s.ScaleX;
@@ -10802,8 +12859,8 @@ namespace Jazz2::Multiplayer
 					state.LastRendererType = s.RendererType;
 				}
 				if (lightsChanged) {
-					body.Write(lightsData, s.LightsSize);
-					state.LastLights.assign(lightsData, lightsData + s.LightsSize);
+					body.Write(lightBlocks.data() + s.LightsOffset, s.LightsSize);
+					state.LastLightsHash = s.LightsHash;
 				}
 				actorCount++;
 
@@ -10813,9 +12870,10 @@ namespace Jazz2::Multiplayer
 			}
 
 			// An empty update is still sent, a missing one makes the client ask for a full resync
-			MemoryStream header(20);
+			MemoryStream header(30);
 			header.WriteVariableUint32(_lastUpdated);
 			header.WriteVariableUint64((std::uint64_t)_elapsedFrames);
+			header.WriteVariableUint64((std::uint64_t)now);
 			header.WriteVariableUint32((actorCount << 1) | (resync ? 1 : 0));
 
 			MemoryStream packetCompressed(1024);
@@ -10863,7 +12921,7 @@ namespace Jazz2::Multiplayer
 		}
 
 #if defined(DEATH_DEBUG)
-		_debugAverageUpdatePacketSize = lerp(_debugAverageUpdatePacketSize, (std::int32_t)(totalSize * UpdatesPerSecond), 0.04f * timeMult);
+		_debugUpdateBytesPerSec = lerp(_debugUpdateBytesPerSec, (float)totalCompressedSize * UpdatesPerSecond, 0.04f * timeMult);
 #endif
 #if defined(DEATH_DEBUG) && defined(WITH_IMGUI)
 		_updatePacketSize[_plotIndex] = (float)totalSize;
@@ -10878,11 +12936,20 @@ namespace Jazz2::Multiplayer
 	void MpLevelHandler::CollectReplicationPeers(SmallVectorImpl<ReplicationPeer>& peers)
 	{
 		peers.clear();
-		auto peerMap = _networkManager->GetPeers();
-		for (const auto& [peer, peerDesc] : *peerMap) {
+		for (const auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 			if (peerDesc->RemotePeer && peerDesc->LevelState >= PeerLevelState::LevelSynchronized) {
 				bool isSpectating = ((peerDesc->IsSpectating & SpectateMode::Mask) != SpectateMode::None);
 				peers.push_back(ReplicationPeer{peer, peerDesc->Player, isSpectating});
+			}
+		}
+	}
+
+	void MpLevelHandler::CollectPlayerPositions(SmallVectorImpl<Vector2f>& positions) const
+	{
+		positions.clear();
+		for (Actors::Player* player : _players) {
+			if (static_cast<PlayerOnServer*>(player)->_playerType != PlayerType::Spectate) {
+				positions.push_back(player->_pos);
 			}
 		}
 	}
@@ -10900,7 +12967,7 @@ namespace Jazz2::Multiplayer
 		return (std::abs(pos.X - center.X) <= halfWidth && std::abs(pos.Y - center.Y) <= halfHeight);
 	}
 
-	bool MpLevelHandler::IsActorRelevantToPeer(const ReplicationPeer& rp, Vector2f pos, bool wasRelevant) const
+	bool MpLevelHandler::IsActorRelevantToPeer(const ReplicationPeer& rp, Vector2f pos, bool wasRelevant, ArrayView<const Vector2f> playerPositions) const
 	{
 		// Nothing is drawn before the peer spawns
 		if (rp.Player == nullptr) {
@@ -10911,8 +12978,8 @@ namespace Jazz2::Multiplayer
 		}
 		if (rp.IsSpectating) {
 			// Around every player, so a spectator cutting to another one sees its surroundings right away
-			for (Actors::Player* player : _players) {
-				if (static_cast<PlayerOnServer*>(player)->_playerType != PlayerType::Spectate && IsWithinRelevance(player->_pos, pos, wasRelevant)) {
+			for (Vector2f playerPos : playerPositions) {
+				if (IsWithinRelevance(playerPos, pos, wasRelevant)) {
 					return true;
 				}
 			}
@@ -10962,9 +13029,9 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::SynchronizePeers(float timeMult)
 	{
-		for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
-			if (peerDesc->TeamSwitchCooldown > 0.0f) {
-				peerDesc->TeamSwitchCooldown -= timeMult;
+		for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
+			if (!peerDesc->IsAuthenticated) {
+				continue;
 			}
 
 			if (peerDesc->LevelState == PeerLevelState::LevelLoaded) {
@@ -11185,6 +13252,7 @@ namespace Jazz2::Multiplayer
 						playerParams
 					));
 					ApplyInitialHealth(player.get());
+					ApplyCarriedHealth(player.get());
 
 					// Spawning as a real player clears any stale spectate state (e.g., carried over from a previous
 					// round or a reconnect), otherwise the player would be treated as spectating despite being active
@@ -11403,21 +13471,31 @@ namespace Jazz2::Multiplayer
 						SendMessage(peer, UI::MessageLevel::Warning, ServerMessage(ServerMessageType::ScriptsDisabledHelp));
 					}
 				}
-			} else if (peerDesc->LevelState == PeerLevelState::PlayerSpawned) {
-				if DEATH_UNLIKELY(peerDesc->Player && peerDesc->JoinCooldownFrames > 0.0f) {
-					peerDesc->JoinCooldownFrames -= timeMult;
-					if (peerDesc->JoinCooldownFrames <= 0.0f) {
-						// Join cooldown expired, make the player controllable
-						peerDesc->Player->_controllableExternal = true;
+			}
+		}
+	}
 
-						if (peerDesc->RemotePeer) {
-							MemoryStream packet(6);
-							packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::Controllable);
-							packet.WriteVariableUint32(peerDesc->Player->_playerIndex);
-							packet.WriteValue<std::uint8_t>(1);
-							_networkManager->SendTo(peerDesc->RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerSetProperty, packet);
-						}
-					}
+	void MpLevelHandler::UpdatePeerCooldowns(PeerDescriptor& peerDesc, float timeMult)
+	{
+		if (peerDesc.TeamSwitchCooldown > 0.0f) {
+			peerDesc.TeamSwitchCooldown -= timeMult;
+		}
+		if (peerDesc.RespawnCooldownFrames > 0.0f) {
+			peerDesc.RespawnCooldownFrames -= timeMult;
+		}
+
+		if DEATH_UNLIKELY(peerDesc.Player != nullptr && peerDesc.JoinCooldownFrames > 0.0f) {
+			peerDesc.JoinCooldownFrames -= timeMult;
+			if (peerDesc.JoinCooldownFrames <= 0.0f) {
+				// Join cooldown expired, make the player controllable
+				peerDesc.Player->_controllableExternal = true;
+
+				if (peerDesc.RemotePeer) {
+					MemoryStream packet(6);
+					packet.WriteValue<std::uint8_t>((std::uint8_t)PlayerPropertyType::Controllable);
+					packet.WriteVariableUint32(peerDesc.Player->_playerIndex);
+					packet.WriteValue<std::uint8_t>(1);
+					_networkManager->SendTo(peerDesc.RemotePeer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::PlayerSetProperty, packet);
 				}
 			}
 		}
@@ -11697,7 +13775,7 @@ namespace Jazz2::Multiplayer
 			player->Respawn(spawnPos);
 
 			if (peerDesc->RemotePeer) {
-				peerDesc->LastUpdated = UINT64_MAX;
+				SuspendPlayerUpdates(*peerDesc, spawnPos);
 				static_cast<PlayerOnServer*>(player)->_canTakeDamage = false;
 
 				MemoryStream packet(12);
@@ -11956,7 +14034,6 @@ namespace Jazz2::Multiplayer
 
 				_ctfFlagStates[team].State = (flag != nullptr ? (std::uint8_t)flag->State : (std::uint8_t)CtfFlagState::AtBase);
 				_ctfFlagStates[team].BasePos = (flag != nullptr ? flag->BasePos : Vector2f::Zero);
-				_ctfFlagStates[team].DropPos = (flag != nullptr ? flag->DropPos : Vector2f::Zero);
 				_ctfFlagStates[team].CarrierActorId = (flag != nullptr && flag->State == CtfFlagState::Carried ? flag->CarrierPlayerIndex : 0);
 			}
 		}
@@ -11966,14 +14043,13 @@ namespace Jazz2::Multiplayer
 			return;
 		}
 
-		MemoryStream packet(2 + teamCount * 24);
+		MemoryStream packet(2 + teamCount * 16);
 		packet.WriteValue<std::uint8_t>(teamCount);
 		for (std::uint8_t team = 0; team < teamCount; team++) {
 			packet.WriteVariableUint32(_teamScores[team]);
 		}
-		// In Capture The Flag also send each team's flag state (home/taken/dropped), its base and drop positions and
-		// the carrier id, so clients can render the flag/base as local actors driven by this state (rather than relying
-		// on actor remoting)
+		// In Capture The Flag also send each team's flag state (home/taken), its base position and the carrier id, so
+		// clients can render the flag/base as local actors driven by this state (rather than relying on actor remoting)
 		packet.WriteValue<std::uint8_t>(isCtf ? 1 : 0);
 		if (isCtf) {
 			for (std::uint8_t team = 0; team < teamCount; team++) {
@@ -11981,8 +14057,6 @@ namespace Jazz2::Multiplayer
 				packet.WriteValue<std::uint8_t>(flagState.State);
 				packet.WriteVariableInt32((std::int32_t)flagState.BasePos.X);
 				packet.WriteVariableInt32((std::int32_t)flagState.BasePos.Y);
-				packet.WriteVariableInt32((std::int32_t)flagState.DropPos.X);
-				packet.WriteVariableInt32((std::int32_t)flagState.DropPos.Y);
 				packet.WriteVariableUint32(flagState.CarrierActorId);
 			}
 		}
@@ -12033,14 +14107,13 @@ namespace Jazz2::Multiplayer
 
 		for (std::uint8_t team = 0; team < teamCount; team++) {
 			// Fall back to the team's multiplayer spawn point if the level has no authored base for this team
-			Vector2f pos = (baseFound[team] ? basePos[team] : GetSpawnPoint(PlayerType::Jazz, team));
+			Vector2f pos = (baseFound[team] ? basePos[team] : GetTeamStartPosition(team));
 			// The base/flag sprites are anchored one tile above the ground, so shift them down a tile to sit on it
 			pos.Y += Tiles::TileSet::DefaultTileSize;
 
 			CtfFlag flag = {};
 			flag.Team = team;
 			flag.BasePos = pos;
-			flag.DropPos = pos;
 			flag.State = CtfFlagState::AtBase;
 			flag.CarrierPlayerIndex = UINT32_MAX;
 
@@ -12087,8 +14160,8 @@ namespace Jazz2::Multiplayer
 		bool killEveryone = false;
 		std::uint8_t scoringTeam = 0;
 
-		// Resolve the carrier actor for each carried flag and make the flag follow it. If the carrier is gone
-		// (disconnected, spectating, or dead) the flag is dropped where it last was.
+		// Resolve the carrier actor for each carried flag and make the flag follow it. As measured in JJ2+, once the
+		// carrier is gone (roasted, disconnected, spectating or in another team), the flag is back on its base at once.
 		for (auto& flag : _ctfFlags) {
 			if (flag.State != CtfFlagState::Carried) {
 				continue;
@@ -12097,29 +14170,26 @@ namespace Jazz2::Multiplayer
 			MpPlayer* carrier = nullptr;
 			for (auto* player : _players) {
 				auto* mpPlayer = static_cast<MpPlayer*>(player);
-				if (mpPlayer->_playerIndex == flag.CarrierPlayerIndex &&
-					mpPlayer->GetPeerDescriptor()->IsSpectating == SpectateMode::None && mpPlayer->_health > 0) {
+				auto peerDesc = mpPlayer->GetPeerDescriptor();
+				if (mpPlayer->_playerIndex == flag.CarrierPlayerIndex && peerDesc->Team == flag.CarrierTeam &&
+					peerDesc->IsSpectating == SpectateMode::None && mpPlayer->_health > 0) {
 					carrier = mpPlayer;
 					break;
 				}
 			}
 
 			if (carrier != nullptr) {
-				flag.DropPos = carrier->_pos;	// Drop point stays at the carrier's feet, not the banner offset
 				if (flag.Actor != nullptr) {
 					flag.Actor->MoveInstantly(carrier->_pos - Vector2f(0.0f, 20.0f), Actors::MoveType::Absolute | Actors::MoveType::Force);
 				}
 			} else {
-				flag.State = CtfFlagState::Dropped;
-				flag.CarrierPlayerIndex = UINT32_MAX;
-				if (flag.Actor != nullptr) {
-					flag.Actor->MoveInstantly(flag.DropPos, Actors::MoveType::Absolute | Actors::MoveType::Force);
-				}
+				ReturnCtfFlag(flag);
+				ShowAlertToAllPlayers(ServerMessage(ServerMessageType::CtfFlagReturned, ServerMessageTeam{flag.Team}));
 				stateChanged = true;
 			}
 		}
 
-		// Pickups (enemy flag) and returns (own dropped flag) on touch
+		// Pickups of an enemy flag on touch
 		for (auto* player : _players) {
 			auto* mpPlayer = static_cast<MpPlayer*>(player);
 			auto peerDesc = mpPlayer->GetPeerDescriptor();
@@ -12127,36 +14197,22 @@ namespace Jazz2::Multiplayer
 				continue;
 			}
 
-			std::uint8_t playerTeam = peerDesc->Team;
+			// No flag for a while after (re)spawning
+			if (_elapsedFrames - peerDesc->SpawnedFrames < pickupCooldown) {
+				continue;
+			}
+
 			for (auto& flag : _ctfFlags) {
-				if (flag.State == CtfFlagState::Carried) {
+				if (flag.State == CtfFlagState::Carried || flag.Team == peerDesc->Team ||
+					(mpPlayer->_pos - flag.BasePos).Length() > CtfTouchRadius) {
 					continue;
 				}
 
-				Vector2f flagPos = (flag.State == CtfFlagState::AtBase ? flag.BasePos : flag.DropPos);
-				if ((mpPlayer->_pos - flagPos).Length() > CtfTouchRadius) {
-					continue;
-				}
-
-				if (flag.Team != playerTeam) {
-					// No flag for a while after (re)spawning
-					if (_elapsedFrames - peerDesc->SpawnedFrames < pickupCooldown) {
-						continue;
-					}
-					// Enemy flag taken
-					flag.State = CtfFlagState::Carried;
-					flag.CarrierPlayerIndex = mpPlayer->_playerIndex;
-					ShowAlertToAllPlayers(ServerMessage(ServerMessageType::CtfFlagTaken, peerDesc->PlayerName, ServerMessageTeam{flag.Team}));
-					stateChanged = true;
-				} else if (flag.State == CtfFlagState::Dropped) {
-					// Own flag returned to base
-					flag.State = CtfFlagState::AtBase;
-					if (flag.Actor != nullptr) {
-						flag.Actor->MoveInstantly(flag.BasePos, Actors::MoveType::Absolute | Actors::MoveType::Force);
-					}
-					ShowAlertToAllPlayers(ServerMessage(ServerMessageType::CtfFlagReturned, ServerMessageTeam{flag.Team}));
-					stateChanged = true;
-				}
+				flag.State = CtfFlagState::Carried;
+				flag.CarrierPlayerIndex = mpPlayer->_playerIndex;
+				flag.CarrierTeam = peerDesc->Team;
+				ShowAlertToAllPlayers(ServerMessage(ServerMessageType::CtfFlagTaken, peerDesc->PlayerName, ServerMessageTeam{flag.Team}));
+				stateChanged = true;
 			}
 		}
 
@@ -12209,16 +14265,11 @@ namespace Jazz2::Multiplayer
 					}
 				}
 
-				// Return the captured flag to its base
-				flag.State = CtfFlagState::AtBase;
-				flag.CarrierPlayerIndex = UINT32_MAX;
-				if (flag.Actor != nullptr) {
-					flag.Actor->MoveInstantly(flag.BasePos, Actors::MoveType::Absolute | Actors::MoveType::Force);
-				}
+				ReturnCtfFlag(flag);
 
 				ShowAlertToAllPlayers(ServerMessage(ServerMessageType::CtfFlagCaptured, ServerMessageTeam{carrierTeam}, ServerMessageTeam{flag.Team}));
 
-				if (auto* webhook = _networkManager->GetWebhook()) {
+				if (auto webhook = _networkManager->GetWebhook()) {
 					// The capture target reuses TotalKills
 					webhook->OnFlagCaptured(carrier->GetPeerDescriptor()->PlayerName, GetTeamName(carrierTeam), GetTeamName(flag.Team),
 						(carrierTeam < MaxTeamCount ? _ctfCaptures[carrierTeam] : 0), serverConfig.TotalKills);
@@ -12407,10 +14458,11 @@ namespace Jazz2::Multiplayer
 			// Keep the base on its home position
 			info.BaseActor->MoveInstantly(info.BasePos, Actors::MoveType::Absolute | Actors::MoveType::Force);
 
-			// Position the flag according to its state
-			Vector2f flagPos;
+			// Position the flag according to its state, it's hidden with a carrier that isn't known here
+			Vector2f flagPos = info.BasePos;
+			bool found = true;
 			if (info.State == (std::uint8_t)CtfFlagState::Carried) {
-				bool found = false;
+				found = false;
 				if (info.CarrierActorId == _lastSpawnedActorId) {
 					if (!_players.empty()) {
 						flagPos = _players[0]->GetPos();
@@ -12430,39 +14482,22 @@ namespace Jazz2::Multiplayer
 						found = true;
 					}
 				}
-				if (!found) {
-					flagPos = info.DropPos;
-				} else {
+				if (found) {
 					flagPos.Y -= 20.0f;	// Sit above the carrier's head like a banner
 				}
-			} else if (info.State == (std::uint8_t)CtfFlagState::Dropped) {
-				flagPos = info.DropPos;
-			} else {
-				flagPos = info.BasePos;
 			}
 
+			info.FlagActor->_renderer.SetDrawEnabled(found);
 			info.FlagActor->MoveInstantly(flagPos, Actors::MoveType::Absolute | Actors::MoveType::Force);
 		}
 	}
 
-	void MpLevelHandler::DropCtfFlag(Actors::Player* player)
+	void MpLevelHandler::ReturnCtfFlag(CtfFlag& flag)
 	{
-		if DEATH_UNLIKELY(!_isServer || _ctfFlags.empty()) {
-			return;
-		}
-
-		std::uint32_t playerIndex = static_cast<MpPlayer*>(player)->_playerIndex;
-		for (auto& flag : _ctfFlags) {
-			if (flag.State == CtfFlagState::Carried && flag.CarrierPlayerIndex == playerIndex) {
-				flag.State = CtfFlagState::Dropped;
-				flag.CarrierPlayerIndex = UINT32_MAX;
-				flag.DropPos = player->_pos;
-				if (flag.Actor != nullptr) {
-					flag.Actor->MoveInstantly(player->_pos, Actors::MoveType::Absolute | Actors::MoveType::Force);
-				}
-				ShowAlertToAllPlayers(ServerMessage(ServerMessageType::CtfFlagDropped, ServerMessageTeam{flag.Team}));
-				SyncTeamScores();
-			}
+		flag.State = CtfFlagState::AtBase;
+		flag.CarrierPlayerIndex = UINT32_MAX;
+		if (flag.Actor != nullptr) {
+			flag.Actor->MoveInstantly(flag.BasePos, Actors::MoveType::Absolute | Actors::MoveType::Force);
 		}
 	}
 
@@ -12493,7 +14528,7 @@ namespace Jazz2::Multiplayer
 
 		auto peers = _networkManager->GetPeers();
 		std::uint32_t count = 0;
-		for (auto& [peer, peerDesc] : *peers) {
+		for (auto& [peer, peerDesc] : peers) {
 			if (peerDesc->Player == nullptr) {
 				continue;
 			}
@@ -12517,7 +14552,7 @@ namespace Jazz2::Multiplayer
 		if (!_isLocalSession) {
 			MemoryStream packet(8 + count * 24);
 			packet.WriteVariableUint32(count);
-			for (auto& [peer, peerDesc] : *peers) {
+			for (auto& [peer, peerDesc] : peers) {
 				if (peerDesc->Player == nullptr) {
 					continue;
 				}
@@ -12533,14 +14568,10 @@ namespace Jazz2::Multiplayer
 				packet.Write(peerDesc->PlayerName.data(), (std::uint32_t)peerDesc->PlayerName.size());
 			}
 
-			peers.unlock();
-
 			_networkManager->SendTo([this](const Peer& peer) {
 				auto peerDesc = _networkManager->GetPeerDescriptor(peer);
 				return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelSynchronized);
 			}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::SyncScoreboard, packet);
-		} else {
-			peers.unlock();
 		}
 
 		// Highest score first; sorted locally so the host renders the same order as clients (which sort on receipt)
@@ -12629,7 +14660,7 @@ namespace Jazz2::Multiplayer
 		// Per-team kill accumulator (TeamBattle score) resets each round
 		std::memset(_teamKills, 0, sizeof(_teamKills));
 
-		for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+		for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 			peerDesc->PositionInRound = 0;
 			peerDesc->Deaths = 0;
 			peerDesc->Kills = 0;
@@ -12647,7 +14678,10 @@ namespace Jazz2::Multiplayer
 			peerDesc->ModeCarried = 0;
 			peerDesc->ModeLives = 0;
 			peerDesc->ModeTimer = 0.0f;
+			peerDesc->ModeParticipant = false;
 			peerDesc->SpawnedFrames = _elapsedFrames;
+			peerDesc->CarriedHealth = 0;
+			peerDesc->RespawnCooldownFrames = 0.0f;
 
 			if (peerDesc->Player) {
 				peerDesc->Player->_inventory.Coins = 0;
@@ -12665,6 +14699,7 @@ namespace Jazz2::Multiplayer
 				// A spectator keeps its zero health, with any it would count as a living player
 				if (peerDesc->Player->_playerType != PlayerType::Spectate) {
 					ApplyInitialHealth(peerDesc->Player);
+					static_cast<PlayerOnServer*>(peerDesc->Player)->_respawnHealth = 0;
 				}
 
 				if (peerDesc->RemotePeer) {
@@ -12686,7 +14721,7 @@ namespace Jazz2::Multiplayer
 		// new round. Players who chose to spectate (SpectateMode::Requested) keep spectating. This is collected first
 		// because SetPlayerSpectateMode() mutates the active player list.
 		SmallVector<Actors::Player*, 0> toRevive;
-		for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+		for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 			if (peerDesc->Player != nullptr && (peerDesc->IsSpectating & SpectateMode::Mask) == SpectateMode::Forced) {
 				toRevive.push_back(peerDesc->Player);
 			}
@@ -12711,21 +14746,29 @@ namespace Jazz2::Multiplayer
 
 	Vector2f MpLevelHandler::GetSpawnPoint(PlayerType playerType, std::uint8_t team)
 	{
-		if (!_multiplayerSpawnPoints.empty()) {
-			// In team modes, prefer spawn points tagged for this team; fall back to any spawn point if the level
-			// doesn't provide team-tagged spawns (or none match the requested team)
-			auto& serverConfig = _networkManager->GetServerConfiguration();
-			if (IsTeamGameMode(serverConfig.GameMode)) {
-				SmallVector<std::uint32_t, 0> candidates;
-				for (std::uint32_t i = 0; i < _multiplayerSpawnPoints.size(); i++) {
-					if (_multiplayerSpawnPoints[i].Team == team) {
-						candidates.push_back(i);
-					}
-				}
-				if (!candidates.empty()) {
-					return _multiplayerSpawnPoints[candidates[Random().Next(0, candidates.size())]].Pos;
+		const auto& serverConfig = _networkManager->GetServerConfiguration();
+		if (serverConfig.GameMode != MpGameMode::Cooperation) {
+			// As measured in JJ2+, any start of Jazz or Spaz too, and the multiplayer ones by team only if every team has one
+			SmallVector<Vector2f, 0> candidates;
+			_eventMap->CollectSpawnPositions(0x01 | 0x02, candidates);
+			bool splitByTeam = IsTeamGameMode(serverConfig.GameMode);
+			std::uint8_t teamCount = GetTeamCount();
+			for (std::uint8_t i = 0; i < teamCount && splitByTeam; i++) {
+				splitByTeam = std::any_of(_multiplayerSpawnPoints.begin(), _multiplayerSpawnPoints.end(), [i](const MultiplayerSpawnPoint& spawnPoint) {
+					return (spawnPoint.Team == i);
+				});
+			}
+			for (const auto& spawnPoint : _multiplayerSpawnPoints) {
+				if (!splitByTeam || spawnPoint.Team == team) {
+					candidates.push_back(spawnPoint.Pos);
 				}
 			}
+			if (!candidates.empty()) {
+				return candidates[Random().Next(0, (std::uint32_t)candidates.size())];
+			}
+		}
+
+		if (!_multiplayerSpawnPoints.empty()) {
 			return _multiplayerSpawnPoints[Random().Next(0, _multiplayerSpawnPoints.size())].Pos;
 		} else {
 			Vector2f spawnPosition = EventMap()->GetSpawnPosition(playerType);
@@ -12736,6 +14779,16 @@ namespace Jazz2::Multiplayer
 		}
 	}
 
+	Vector2f MpLevelHandler::GetTeamStartPosition(std::uint8_t team)
+	{
+		SmallVector<Vector2f, 0> candidates;
+		for (const auto& spawnPoint : _multiplayerSpawnPoints) {
+			if (spawnPoint.Team == team) {
+				candidates.push_back(spawnPoint.Pos);
+			}
+		}
+		return (!candidates.empty() ? candidates[Random().Next(0, (std::uint32_t)candidates.size())] : GetSpawnPoint(PlayerType::Jazz, team));
+	}
 
 	bool MpLevelHandler::IsTrackNeeded() const
 	{
@@ -12955,7 +15008,7 @@ namespace Jazz2::Multiplayer
 				return (peerDesc && peerDesc->LevelState >= PeerLevelState::LevelSynchronized);
 			}, NetworkChannel::Main, (std::uint8_t)ServerPacketType::SyncTileMap, packet);
 			// The tile map carries the triggers as the server has them
-			for (auto& [peer, peerDesc] : *_networkManager->GetPeers()) {
+			for (auto& [peer, peerDesc] : _networkManager->GetPeers()) {
 				if (peerDesc->LevelState >= PeerLevelState::LevelSynchronized) {
 					SendSpecialTriggersToPeer(peer);
 				}
@@ -12976,6 +15029,12 @@ namespace Jazz2::Multiplayer
 
 				actor->_state |= Actors::ActorState::IsDestroyed;
 			}
+		}
+
+		if (_activeBoss != nullptr && _activeBoss->GetState(Actors::ActorState::IsDestroyed)) {
+			// It's created again with the level events, the area activates a boss only if none is active
+			_activeBoss->OnDeactivatedBoss();
+			_activeBoss = nullptr;
 		}
 	}
 
@@ -13127,6 +15186,9 @@ namespace Jazz2::Multiplayer
 			// An eliminated player watches the rest of the round, but keeps the position it was eliminated in
 			bool isDead = (IsPlayerEliminated(mpPlayer) && !finishedRace);
 			if (peerDesc->IsSpectating != SpectateMode::None && !finishedRace && !isDead) {
+				// Not ranked anymore, the position would be awarded with points when the round ends
+				peerDesc->PositionInRound = 0;
+				peerDesc->PointsInRound = 0;
 				continue;
 			}
 
@@ -13849,7 +15911,7 @@ namespace Jazz2::Multiplayer
 			LOGW("Winner is player {} \"{}\" [{}]", winner->_playerIndex, peerDesc->PlayerName, peerDesc->RemotePeer);
 		}
 
-		if (auto* webhook = _networkManager->GetWebhook()) {
+		if (auto webhook = _networkManager->GetWebhook()) {
 			SmallVector<WebhookClient::LeaderboardEntry, 16> standings;
 			StringView scoreLabel = BuildWebhookStandings(standings);
 			webhook->OnRoundEnded(winner != nullptr ? StringView(winner->GetPeerDescriptor()->PlayerName) : StringView(),
@@ -13913,7 +15975,7 @@ namespace Jazz2::Multiplayer
 		ShowAlertToAllPlayers(ServerMessage(ServerMessageType::TeamWins, ServerMessageTeam{team}));
 		LOGW("Team {} wins", team);
 
-		if (auto* webhook = _networkManager->GetWebhook()) {
+		if (auto webhook = _networkManager->GetWebhook()) {
 			// Only the winning team is listed, ranked by each member's contribution
 			SmallVector<WebhookClient::LeaderboardEntry, 16> teamMembers;
 			StringView scoreLabel = BuildWebhookStandings(teamMembers, team);
@@ -14001,21 +16063,14 @@ namespace Jazz2::Multiplayer
 			return;
 		}
 
-		auto send = [&](std::uint8_t id) {
-			MemoryStream packet(2);
-			packet.WriteValue<std::uint8_t>(id);
-			packet.WriteValue<std::uint8_t>(GetTriggerStateForPeer(*peerDesc, id, false));
-			_networkManager->SendTo(peer, NetworkChannel::Main, (std::uint8_t)ServerPacketType::SetTrigger, packet);
-		};
-
 		if (_teamTriggerId >= 0) {
-			send((std::uint8_t)_teamTriggerId);
+			SendTriggerToPeer(peer, *peerDesc, (std::uint8_t)_teamTriggerId, false);
 		}
 		if (_serverTriggerId >= 0) {
-			send((std::uint8_t)_serverTriggerId);
+			SendTriggerToPeer(peer, *peerDesc, (std::uint8_t)_serverTriggerId, false);
 		}
 		for (std::uint8_t id : _clientOffTriggers) {
-			send(id);
+			SendTriggerToPeer(peer, *peerDesc, id, false);
 		}
 	}
 
@@ -14172,14 +16227,20 @@ namespace Jazz2::Multiplayer
 		}
 
 		auto& playlistEntry = serverConfig.Playlist[serverConfig.PlaylistIndex];
+		String levelName = ContentResolver::Get().ResolveLevelName(playlistEntry.LevelName);
+		bool isSameLevel = (_levelName == levelName && playlistEntry.ReforgedGameplay == _isReforged);
+		if (!isSameLevel && !ContentResolver::Get().LevelExists(levelName)) {
+			LOGW("Level \"{}\" from the playlist doesn't exist", levelName);
+			return false;
+		}
 
 		// Override properties
 		NetworkManager::ApplyPlaylistEntry(serverConfig, playlistEntry);
+		_networkManager->DiscardNextRoundOptions();
 
 		_autoWeightTreasure = (serverConfig.TotalTreasureCollected == 0);
 
-		String levelName = ContentResolver::Get().ResolveLevelName(playlistEntry.LevelName);
-		if (_levelName == levelName) {
+		if (isSameLevel) {
 			// Level is the same, just change game mode
 			SetGameMode(playlistEntry.GameMode);
 		} else {
@@ -14187,11 +16248,6 @@ namespace Jazz2::Multiplayer
 			LevelInitialization levelInit;
 			PrepareNextLevelInitialization(levelInit);
 			levelInit.LevelName = Death::move(levelName);
-			if (!ContentResolver::Get().LevelExists(levelInit.LevelName)) {
-				return false;
-			}
-
-			serverConfig.GameMode = playlistEntry.GameMode;
 			levelInit.IsReforged = serverConfig.ReforgedGameplay;
 			levelInit.LastExitType = ExitType::Normal;
 			HandleLevelChange(Death::move(levelInit));
@@ -14205,36 +16261,55 @@ namespace Jazz2::Multiplayer
 		auto& serverConfig = _networkManager->GetServerConfiguration();
 
 		if (serverConfig.Playlist.size() > 1) {
-			serverConfig.PlaylistIndex = 0;
-			if (serverConfig.RandomizePlaylist) {
-				Random().Shuffle<PlaylistEntry>(serverConfig.Playlist);
+			// The one after the last one is the first one again
+			serverConfig.PlaylistIndex = std::int32_t(serverConfig.Playlist.size()) - 1;
+			if (SelectNextInPlaylist()) {
+				ApplyFromPlaylist();
+			} else {
+				RestartRound({});
 			}
-			ApplyFromPlaylist();
 		}
 	}
 
-	void MpLevelHandler::SkipInPlaylist()
+	bool MpLevelHandler::SelectNextInPlaylist()
 	{
 		auto& serverConfig = _networkManager->GetServerConfiguration();
 
-		if (serverConfig.Playlist.size() > 1) {
+		std::int32_t count = std::int32_t(serverConfig.Playlist.size());
+		for (std::int32_t i = 0; i < count; i++) {
 			serverConfig.PlaylistIndex++;
-			if (serverConfig.PlaylistIndex >= serverConfig.Playlist.size()) {
+			if (serverConfig.PlaylistIndex >= count) {
 				serverConfig.PlaylistIndex = 0;
 				if (serverConfig.RandomizePlaylist) {
 					Random().Shuffle<PlaylistEntry>(serverConfig.Playlist);
 				}
 			}
-			ApplyFromPlaylist();
+			const String& levelName = serverConfig.Playlist[serverConfig.PlaylistIndex].LevelName;
+			if (ContentResolver::Get().LevelExists(ContentResolver::Get().ResolveLevelName(levelName))) {
+				return true;
+			}
+			LOGW("Level \"{}\" from the playlist doesn't exist, skipping it", levelName);
 		}
+		return false;
+	}
+
+	bool MpLevelHandler::SkipInPlaylist()
+	{
+		std::size_t count = _networkManager->GetServerConfiguration().Playlist.size();
+		if (count > 1) {
+			return (SelectNextInPlaylist() && ApplyFromPlaylist());
+		}
+		// The same as when the round ends
+		return (count == 1 && RestartRound({}));
 	}
 
 	void MpLevelHandler::ResetPeerPoints()
 	{
-		for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+		for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 			peerDesc->Points = 0;
 
-			if (peerDesc->RemotePeer) {
+			// A peer without its player yet (in the lobby, still loading) learns the points when it spawns
+			if (peerDesc->RemotePeer && peerDesc->Player != nullptr) {
 				auto& serverConfig = _networkManager->GetServerConfiguration();
 
 				MemoryStream packet(13);
@@ -14253,8 +16328,8 @@ namespace Jazz2::Multiplayer
 			return;
 		}
 
+		_networkManager->SetWelcomeMessage(message);
 		auto& serverConfig = _networkManager->GetServerConfiguration();
-		serverConfig.WelcomeMessage = message;
 
 		if (_isLocalSession) {
 			// A local session has no in-game lobby to refresh on other peers
@@ -14288,10 +16363,9 @@ namespace Jazz2::Multiplayer
 			// Host re-picks a character mid-game: respawn the local player with the selected type directly.
 			// (The initial host spawn doesn't use the lobby, so this only applies to a deliberate change.)
 			if (changingCharacter) {
-				// Looked up first, the peer map stays locked while iterating and SetPlayerSpectateMode() looks up peers
 				Peer localPeer;
 				std::shared_ptr<PeerDescriptor> localPeerDesc;
-				for (auto& [playerPeer, peerDesc] : *_networkManager->GetPeers()) {
+				for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
 					if (!peerDesc->RemotePeer && peerDesc->Player) {
 						localPeer = playerPeer;
 						localPeerDesc = peerDesc;
@@ -14357,19 +16431,18 @@ namespace Jazz2::Multiplayer
 
 	void MpLevelHandler::EndActivePoll()
 	{
-		std::int32_t total, votedYes = 0;
-		{
-			auto peers = _networkManager->GetPeers();
-			total = (std::int32_t)peers->size();
-			votedYes = 0;
-			for (auto& [playerPeer, peerDesc] : *peers) {
+		// Only those in the game count, not the peers still joining or the server without a player of its own
+		std::int32_t total = 0, votedYes = 0;
+		for (auto& [playerPeer, peerDesc] : _networkManager->GetPeers()) {
+			if (peerDesc->Player != nullptr) {
+				total++;
 				if (peerDesc->VotedYes) {
 					votedYes++;
 				}
 			}
 		}
 
-		if (votedYes >= total * 2 / 3 && total >= 3) {
+		if (votedYes * 3 >= total * 2 && total >= 2) {
 			SendMessageToAllPlayers(ServerMessage(ServerMessageType::PollAccepted));
 
 			switch (_activePoll) {
@@ -14421,7 +16494,8 @@ namespace Jazz2::Multiplayer
 
 		// List of objects that needs to be recreated on client-side instead of remoting
 		return (runtime_cast<Actors::Environment::SteamNote>(actor) || runtime_cast<Actors::Solid::Pole>(actor) ||
-				runtime_cast<Actors::Environment::SwingingVine>(actor) || runtime_cast<Actors::Solid::Bridge>(actor) ||
+				runtime_cast<Actors::Environment::SwingingVine>(actor) || runtime_cast<Actors::Environment::Cheshire>(actor) ||
+				runtime_cast<Actors::Solid::Bridge>(actor) ||
 				runtime_cast<Actors::Solid::MovingPlatform>(actor) || runtime_cast<Actors::Solid::PinballBumper>(actor) ||
 				runtime_cast<Actors::Solid::PinballPaddle>(actor) || runtime_cast<Actors::Solid::SpikeBall>(actor));
 	}
@@ -14450,8 +16524,7 @@ namespace Jazz2::Multiplayer
 			player->_health = INT32_MAX;
 			return;
 		} else {
-			// These team modes default to 3 hearts
-			player->_health = (IsCustomGameMode(serverConfig.GameMode) && IsTeamGameMode(serverConfig.GameMode) ? 3 : 5);
+			player->_health = GetDefaultPlayerHealth();
 		}
 		// Respawning restores the max health
 		player->_maxHealth = player->_health;
@@ -14643,7 +16716,7 @@ namespace Jazz2::Multiplayer
 			ImGui::TableSetupColumn("Pressed");
 			ImGui::TableHeadersRow();
 			
-			for (auto& [peer, desc] : *_networkManager->GetPeers()) {
+			for (auto& [peer, desc] : _networkManager->GetPeers()) {
 				ImGui::TableNextRow();
 
 				ImGui::TableSetColumnIndex(0);

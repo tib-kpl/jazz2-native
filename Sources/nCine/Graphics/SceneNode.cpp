@@ -267,6 +267,13 @@ namespace nCine
 		// Early return not needed, the first call to this method is on the root node
 
 		if (_updateEnabled) {
+			// The number is the same for the whole tree, so only its root has to ask for it
+			std::uint32_t frameCount = (_parent != nullptr ? _parent->_lastFrameUpdated : 0);
+			if (frameCount <= _lastFrameUpdated) {
+				frameCount = theApplication().GetFrameCount();
+			}
+			_lastFrameUpdated = frameCount;
+
 			Transform();
 
 			for (unsigned int i = 0; i < (unsigned int)_children.size(); i++) {
@@ -281,8 +288,6 @@ namespace nCine
 				_dirtyBits.reset(DirtyBitPositions::TransformationUploadBit);
 				_dirtyBits.reset(DirtyBitPositions::ColorUploadBit);
 			}
-
-			_lastFrameUpdated = theApplication().GetFrameCount();
 		}
 	}
 
@@ -302,8 +307,9 @@ namespace nCine
 			const bool incrementIndex = ((rendered && _type != ObjectType::Particle) || _type == ObjectType::ParticleSystem);
 			_visitOrderIndex = incrementIndex ? visitOrderIndex++ : visitOrderIndex;
 
-			for (SceneNode* child : _children) {
-				child->OnVisit(renderQueue, visitOrderIndex);
+			// By index, a node may add others while it's drawn
+			for (std::size_t i = 0; i < _children.size(); i++) {
+				_children[i]->OnVisit(renderQueue, visitOrderIndex);
 			}
 		}
 	}

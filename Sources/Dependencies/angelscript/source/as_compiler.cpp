@@ -100,6 +100,8 @@ asCCompiler::asCCompiler(asCScriptEngine *_engine) : byteCode(_engine)
 	isCompilingDefaultArg      = false;
 	isProcessingDeferredParams = false;
 	noCodeOutput               = 0;
+	defaultArgDepth            = 0; // Death™
+	numNestedDefaultArgs       = 0; // Death™
 }
 
 asCCompiler::~asCCompiler()
@@ -254,8 +256,8 @@ int asCCompiler::CompileDefaultCopyConstructor(asCBuilder* in_builder, asCScript
 	// Remove the variable scope
 	RemoveVariableScope();
 
-	// Pop the object pointer from the stack
-	byteCode.Ret(AS_PTR_SIZE);
+	// Pop the object pointer and the source reference
+	byteCode.Ret(2 * AS_PTR_SIZE);
 
 	// Count total variable size
 	int varSize = GetVariableOffset((int)variableAllocations.GetLength()) - 1;
@@ -1894,9 +1896,10 @@ int asCCompiler::PrepareArgument(asCDataType *paramType, asCExprContext *ctx, as
 					{
 						// Make a refCopy into a local handle variable
 						// Allocate a handle variable
-						dt.MakeHandle(true);
-						dt.MakeReadOnly(false);
-						offset = AllocateVariableNotIn(dt, true, false, ctx);
+						asCDataType varType = ctx->type.dataType;
+						varType.MakeHandle(true);
+						varType.MakeReadOnly(false);
+						offset = AllocateVariableNotIn(varType, true, false, ctx);
 
 						// Copy the handle
 						Dereference(ctx, true);
@@ -1912,7 +1915,7 @@ int asCCompiler::PrepareArgument(asCDataType *paramType, asCExprContext *ctx, as
 						if( ctx->type.isTemporary )
 							ReleaseTemporaryVariable(ctx->type.stackOffset, &ctx->bc);
 
-						ctx->type.SetVariable(dt, offset, true);
+						ctx->type.SetVariable(varType, offset, true);
 					}
 
 					// Even though the parameter expects a reference, it is only meant to be
@@ -2628,6 +2631,15 @@ int asCCompiler::CompileDefaultAndNamedArgs(asCScriptNode *node, asCArray<asCExp
 		if (n >= (int)func->defaultArgs.GetLength()) { asASSERT(func->IsVariadic()); continue; }
 		if( func->defaultArgs[n] == 0 ) { anyErrors = true; continue; }
 
+		// Death™
+		numNestedDefaultArgs = (defaultArgDepth == 0 ? 0 : numNestedDefaultArgs + 1);
+		if( numNestedDefaultArgs > MaxNestedDefaultArgs )
+		{
+			Error(TXT_NESTED_TOO_DEEP, node);
+			anyErrors = true;
+			break;
+		}
+
 		// Parse the default arg string
 		asCParser parser(builder);
 		asCScriptCode *code = builder->FindOrAddCode("default arg", func->defaultArgs[n]->AddressOf(), func->defaultArgs[n]->GetLength());
@@ -2656,7 +2668,9 @@ int asCCompiler::CompileDefaultAndNamedArgs(asCScriptNode *node, asCArray<asCExp
 		outFunc->nameSpace = func->nameSpace;
 
 		asCExprContext expr(engine);
+		defaultArgDepth++; // Death™
 		r = CompileExpression(arg, &expr);
+		defaultArgDepth--; // Death™
 
 		// Restore the namespace
 		outFunc->nameSpace = origNameSpace;
@@ -3500,7 +3514,7 @@ bool asCCompiler::CompileInitializationWithAssignment(asCByteCode* bc, const asC
 	// TODO: This can probably be done for local variables as well
 	// TODO: For value types, stored inline the rexpr would have to be compiled already to initialize the value so the following cannot be used
 	if ((isVarGlobOrMem == asVGM_MEMBER || isVarGlobOrMem == asVGM_GLOBAL) &&
-		rexpr->type.isTemporary && type.GetTypeInfo() == rexpr->type.dataType.GetTypeInfo() && type.IsObject() && (type.IsObjectHandle() || type.SupportHandles()))
+		rexpr->type.isTemporary && type.GetTypeInfo() == rexpr->type.dataType.GetTypeInfo() && type.IsObject() && (type.GetTypeInfo()->GetFlags() & asOBJ_REF) &&(type.IsObjectHandle() || type.SupportHandles()))
 	{
 		// Add the rexpr to the bytecode
 		if( !(type.GetTypeInfo()->flags & asOBJ_SCOPED) )
@@ -4478,6 +4492,8 @@ void asCCompiler::CompileStatement(asCScriptNode *statement, bool *hasReturn, as
 	// to avoid false errors of 'not all paths return'
 	if( statement->nodeType != snExpressionStatement || statement->firstChild )
 		*hasReturn = false;
+
+	if( IsOverLimit(statement) ) return; // Death™
 
 	if (statement->nodeType == snStatementBlock)
 		CompileStatementBlock(statement, true, hasReturn, bc);
@@ -6211,6 +6227,17 @@ void asCCompiler::CompileReturnStatement(asCScriptNode *rnode, asCByteCode *bc)
 			for( asUINT n = 0; n < usedVars.GetLength(); n++ )
 			{
 				int var = GetVariableSlot(usedVars[n]);
+
+				// Death™: The same goes for objects and handles in parameters, they are released before the expression is evaluated too
+				sVariable *param = (var == -1 && usedVars[n] <= 0 ? variables->GetVariableByOffset(usedVars[n]) : 0);
+				if( param && !param->type.IsReference() && (param->type.IsObject() || param->type.IsFuncdef()) &&
+					!(param->type.GetTypeInfo()->flags & asOBJ_NOCOUNT) )
+				{
+					ProcessDeferredParams(&expr);
+					Error(TXT_REF_CANT_BE_RETURNED_LOCAL_VARS, rnode);
+					return;
+				}
+
 				if( var != -1 )
 				{
 					asCDataType dt = variableAllocations[var];
@@ -10274,6 +10301,13 @@ int asCCompiler::DoAssignment(asCExprContext *ctx, asCExprContext *lctx, asCExpr
 
 int asCCompiler::CompileAssignment(asCScriptNode *expr, asCExprContext *ctx)
 {
+	// Death™
+	if( IsOverLimit(expr) )
+	{
+		ctx->type.SetDummy();
+		return -1;
+	}
+
 	asASSERT(expr->nodeType == snAssignment);
 
 	asCScriptNode *lexpr = expr->firstChild;
@@ -10880,6 +10914,13 @@ int asCCompiler::CompileExpressionTerm(asCScriptNode *node, asCExprContext *ctx)
 {
 	// Shouldn't send any byte code
 	asASSERT(ctx->bc.GetLastInstr() == -1);
+
+	// Death™
+	if( IsOverLimit(node) )
+	{
+		ctx->type.SetDummy();
+		return -1;
+	}
 
 	// Check if this is an initialization of a temp object with an initialization list
 	if (node->firstChild )
@@ -14866,6 +14907,24 @@ int asCCompiler::CompileExpressionPostOp(asCScriptNode *node, asCExprContext *ct
 						else
 							msg.Format(TXT_PROTECTED_PROP_ACCESS_s, name.AddressOf());
 						Error(msg, node);
+					}
+					else if( prop->isPrivate && prop->isInherited && outFunc && outFunc->objectType == ctx->type.dataType.GetTypeInfo() )
+					{
+						if( engine->ep.privatePropAsProtected )
+						{
+							// The application is allowing inherited classes to access private properties of the parent
+							// class. This option is allowed to provide backwards compatibility with pre-2.30.0 versions
+							// as it was how the compiler behaved earlier.
+							asCString msg;
+							msg.Format(TXT_ACCESSING_PRIVATE_PROP_s, name.AddressOf());
+							Warning(msg, node);
+						}
+						else
+						{
+							asCString msg;
+							msg.Format(TXT_INHERITED_PRIVATE_PROP_ACCESS_s, name.AddressOf());
+							Error(msg, node);
+						}
 					}
 
 					// Adjust the pointer for composite member

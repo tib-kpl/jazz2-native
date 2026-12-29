@@ -203,6 +203,9 @@ asCContext::asCContext(asCScriptEngine *engine, bool holdRef)
 	m_callingSystemFunction     = 0;
 	m_initialFunction           = 0;
 	m_lineCallback              = false;
+	m_systemCallBefore          = 0;
+	m_systemCallAfter           = 0;
+	m_systemCallParam           = 0;
 	m_exceptionCallback         = false;
 	m_regs.doProcessSuspend     = false;
 	m_doSuspend                 = false;
@@ -800,6 +803,10 @@ int asCContext::Prepare(asIScriptFunction *func)
 	}
 	m_status = asEXECUTION_PREPARED;
 	m_regs.programPointer = 0;
+
+	// Death™: aborted before its first instruction
+	if( m_engine->ep.abortExecution )
+		Abort();
 
 	// Reserve space for the arguments and return value
 	m_regs.stackFramePointer = m_regs.stackPointer - m_argumentsSize - m_returnValueSize;
@@ -5764,6 +5771,19 @@ const char *asCContext::GetExceptionString()
 asEContextState asCContext::GetState() const
 {
 	return m_status;
+}
+
+// Death: see angelscript_death.h
+int asSetSystemCallHook(asIScriptContext *ctx, asSYSTEMCALLBEFOREFUNC_t before, asSYSTEMCALLAFTERFUNC_t after, void *param)
+{
+	if( ctx == 0 )
+		return asINVALID_ARG;
+
+	asCContext *context = static_cast<asCContext*>(ctx);
+	context->m_systemCallBefore = before;
+	context->m_systemCallAfter  = after;
+	context->m_systemCallParam  = param;
+	return asSUCCESS;
 }
 
 // interface

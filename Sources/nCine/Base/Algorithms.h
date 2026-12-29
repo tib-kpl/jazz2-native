@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 
 #include <Containers/ArrayView.h>
@@ -265,14 +266,15 @@ namespace nCine
 
 #if defined(DEATH_TARGET_PSP) || defined(DEATH_TARGET_N64) || defined(DEATH_TARGET_DREAMCAST) || \
 	defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_3DS) || defined(DEATH_TARGET_PS2) || \
-	defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_AMIGAOS) || defined(DEATH_TARGET_DOS)
+	defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_AMIGAOS) || defined(DEATH_TARGET_DOS) || defined(DEATH_TARGET_XBOX) || defined(DEATH_TARGET_XBOX360)
 	/**
 	 * @brief Defined where libm is a software newlib: @ref sinApprox() and friends approximate, @ref floorFast() and friends avoid the call
 	 *
 	 * Only the PSP, MS-DOS and x86-64 have actually been measured; the other consoles are included because they
 	 * share the same newlib libm and have no hardware sine (or, on the Dreamcast, have one that libm does
 	 * not use). Move a platform out of the list if it ever measures otherwise. MS-DOS has the x87, but the float
-	 * functions of DJGPP's libm are the software ones.
+	 * functions of DJGPP's libm are the software ones. The original Xbox has it too, but its library functions are
+	 * calls that move the value between the SSE unit, which everything else is compiled for, and the x87.
 	 */
 #	define NCINE_APPROX_TRIG
 #endif
@@ -285,14 +287,14 @@ namespace nCine
 		 *
 		 * The nearest whole number of turns is found without a division, an `fmod()` or a `floor()` (MIPS
 		 * has no floor instruction, so that would be a real `jal floorf`), in one of two ways:
-		 *  - **MIPS (N64, PSP, PS2) and the 3DS**: `trunc(turns + 0.5 + 1024) - 1024`. The bias keeps the
+		 *  - **MIPS (N64, PSP, PS2), the 3DS and the original Xbox**: `trunc(turns + 0.5 + 1024) - 1024`. The bias keeps the
 		 *    value positive over the whole guarded range (|turns| < 652), where truncation *is* rounding, so
 		 *    there is no branch and no fix-up for negatives, and `trunc.w.s` + `cvt.s.w` stay in the FPU.
 		 *    The cast truncates on every one of them, including the PS2's EE, whose FPU can do nothing else
 		 *    and rounds all arithmetic toward zero - which is exactly why the other way is NOT used there.
 		 *    The bias costs the fraction its low 11 bits, so the rounding decision can be off by 2^-14 of
 		 *    a turn and the result overshoot ±Pi by up to 4e-4; the polynomials below stay smooth there.
-		 *  - **PowerPC (Wii, GameCube, PS3) and the 68k Amiga**: `(turns + 1.5 * 2^23) - 1.5 * 2^23`, two
+		 *  - **PowerPC (Wii, GameCube, PS3, Xbox 360) and the 68k Amiga**: `(turns + 1.5 * 2^23) - 1.5 * 2^23`, two
 		 *    adds that round to the nearest integer in the default round-to-nearest mode, exactly. A float
 		 *    to int conversion is what is expensive on these: PowerPC has no FPU-to-FPU conversion, so a
 		 *    cast is `fctiwz` + a store + a load + `xoris` + a double load + a subtract, and the 68060 has
@@ -305,7 +307,7 @@ namespace nCine
 		 */
 		inline float FoldHalfTurn(float x)
 		{
-#	if (defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_AMIGAOS)) && !defined(__FAST_MATH__)
+#	if (defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_XBOX360) || defined(DEATH_TARGET_AMIGAOS)) && !defined(__FAST_MATH__)
 			constexpr float RoundingBias = 12582912.0f;	// 1.5 * 2^23, the ulp is exactly 1 for |turns| < 2^22
 			const float whole = (x * (0.5f / fPi) + RoundingBias) - RoundingBias;
 #	else
@@ -549,7 +551,7 @@ namespace nCine
 	inline float floorFast(float x)
 	{
 #if defined(NCINE_APPROX_TRIG)
-#	if (defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_AMIGAOS)) && !defined(__FAST_MATH__)
+#	if (defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_XBOX360) || defined(DEATH_TARGET_AMIGAOS)) && !defined(__FAST_MATH__)
 		const float r = (x + 12582912.0f) - 12582912.0f;
 #	else
 		const float r = (float)(std::int32_t)x;
@@ -564,7 +566,7 @@ namespace nCine
 	inline float ceilFast(float x)
 	{
 #if defined(NCINE_APPROX_TRIG)
-#	if (defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_AMIGAOS)) && !defined(__FAST_MATH__)
+#	if (defined(DEATH_TARGET_WII) || defined(DEATH_TARGET_WIIU) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_PS3) || defined(DEATH_TARGET_XBOX360) || defined(DEATH_TARGET_AMIGAOS)) && !defined(__FAST_MATH__)
 		const float r = (x + 12582912.0f) - 12582912.0f;
 #	else
 		const float r = (float)(std::int32_t)x;
@@ -572,6 +574,17 @@ namespace nCine
 		return (r < x ? r + 1.0f : r);
 #else
 		return std::ceil(x);
+#endif
+	}
+
+	/** @brief Returns @f$ \lceil x \rceil @f$ as an integer, same as @ref ceilFast() but with a single conversion where that is all it takes */
+	inline std::int32_t ceilToInt(float x)
+	{
+#if defined(DEATH_TARGET_N64)
+		const std::int32_t i = (std::int32_t)x;
+		return ((float)i < x ? i + 1 : i);
+#else
+		return (std::int32_t)ceilFast(x);
 #endif
 	}
 
@@ -611,6 +624,22 @@ namespace nCine
 #else
 		return std::sqrt(x);
 #endif
+	}
+
+	/** @brief Returns `true` if the value is neither infinite nor NaN, `std::isfinite()` can be always `true` with fast math */
+	inline bool isFinite(float value)
+	{
+		std::uint32_t bits;
+		std::memcpy(&bits, &value, sizeof(bits));
+		return ((bits & 0x7F800000u) != 0x7F800000u);
+	}
+
+	/** @overload */
+	inline bool isFinite(double value)
+	{
+		std::uint64_t bits;
+		std::memcpy(&bits, &value, sizeof(bits));
+		return ((bits & 0x7FF0000000000000ull) != 0x7FF0000000000000ull);
 	}
 
 	/** @brief Linearly interpolates between two values by the given ratio */

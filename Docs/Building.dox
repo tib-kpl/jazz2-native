@@ -193,7 +193,18 @@ cmake --build build
 
 A device bundle built this way has to be signed before a device accepts it: `NCINE_IOS_CODESIGN_IDENTITY` and
 `NCINE_IOS_PROVISIONING_PROFILE` run `codesign` after the build (or use the Xcode generator). See
-@ref building-config-params-ios for the parameters behind both.
+@ref building-config-params-ios for the parameters behind both. Alternatively, an unsigned bundle can be packed
+into an `.ipa` file, a ZIP archive with the bundle in the `Payload` directory. Sideloading tools such as
+<b>AltStore</b> or <b>Sideloadly</b> then sign it with the user's own Apple ID during installation. The `ios.yml`
+workflow publishes the device build this way:
+
+@code{.sh}
+mkdir -p ipa/Payload
+cp -R build/jazz2.app ipa/Payload/
+(cd ipa && zip -qryX ../Jazz2.ipa Payload)
+@endcode
+
+@m_class{m-noindent}
 
 The result is the flat `jazz2.app` bundle (assembled at build time, there is no install or CPack step):
 the executable, the `Info.plist`, the icons scaled from `Sources/Icons/1024px.png` and the `Content`
@@ -235,10 +246,13 @@ Nintendo Wii U | devkitPPC + wut | @ref consoles-wiiu
 Nintendo GameCube | devkitPPC + libogc | @ref consoles-gamecube
 Nintendo 3DS | devkitARM + libctru + citro3d | @ref consoles-3ds
 Nintendo Switch | devkitA64 | @ref consoles-switch
+Nintendo Switch 2 | devkitA64 + libounce | @ref consoles-switch2
 PlayStation Portable | pspdev | @ref consoles-psp
 PlayStation 2 | ps2dev | @ref consoles-ps2
 PlayStation 3 | ps3toolchain + PSL1GHT | @ref consoles-ps3
 PlayStation Vita | VitaSDK | @ref consoles-vita
+Xbox | nxdk | @ref consoles-xbox
+Xbox 360 | libxenon | @ref consoles-xbox360
 
 @m_class{m-noindent}
 
@@ -405,15 +419,16 @@ The following parameters can be used to customize the build:
           see @ref consoles-ps2
         - `RDP` --- Fixed-function Reality Display Processor backend driving libdragon's rdpq queue
           (**Nintendo 64** only), see @ref consoles-n64
-        - `LegacyGL` --- Fixed-function OpenGL 1.x backend, whose targets are **MorphOS**' TinyGL and
-          <b>AmigaOS 4.1</b>'s MiniGL, see @ref amiga-morphos-gl and @ref amiga-os4-gl
+        - `LegacyGL` --- Fixed-function OpenGL 1.x backend, whose targets are **MorphOS**' TinyGL,
+          <b>AmigaOS 4.1</b>'s MiniGL, pbgl on **Xbox** and libxenon on **Xbox 360**, see @ref amiga-morphos-gl,
+          @ref amiga-os4-gl, @ref consoles-xbox-gl and @ref consoles-xbox360-gl
           @m_span{m-text m-dim} (selectable on the desktop too, where it is how that path is developed
           and looked at) @m_endspan
         - `Software` --- Uses custom software renderer (no hardware acceleration, lower visual quality and performance)
     -   Only `GXM`, `OpenGL` (through **vitaGL**, which pins the profile to `ES2`) and `Software` are
         available on **PS Vita**
-    -   Only `LegacyGL` (the default) and `Software` are available on **MorphOS** and **AmigaOS 4.1**, while
-        <b>AmigaOS 3.x</b> is pinned to `Software`, see @ref amiga
+    -   Only `LegacyGL` (the default) and `Software` are available on **MorphOS**, **AmigaOS 4.1**, **Xbox** and
+        **Xbox 360**, while <b>AmigaOS 3.x</b> is pinned to `Software`, see @ref amiga
     -   Pinned to the console's only rendering backend on **Nintendo 64** (`RDP`), **Sega Dreamcast**
         (`PVR`), **Nintendo Wii** and **Nintendo GameCube** (`GX`), **Nintendo Wii U** (`GX2`),
         <b>PlayStation Portable</b> (`GU`), <b>PlayStation 2</b> (`GS`) and **PlayStation 3** (`RSX`), see @ref consoles
@@ -432,7 +447,7 @@ The following parameters can be used to customize the build:
     -   Every profile builds on every platform that can provide the matching client library, so an `ES2` build
         on Android or on the desktop is a normal configuration --- it is how the low-end paths are tested
         without the target hardware
--   `NCINE_RHI_SOFTWARE_REDUCED_DETAIL` (default @cpp ON @ce on classic **Amiga** and **MS-DOS**, @cpp OFF @ce
+-   `NCINE_RHI_SOFTWARE_REDUCED_DETAIL` (default @cpp ON @ce on classic **Amiga**, **MS-DOS** and the original **Xbox**, @cpp OFF @ce
     elsewhere) --- `Software` backend only: trade some detail for speed on a CPU that cannot afford the full
     picture
     -   The lightmap has a texel for 8×8 pixels, interpolated between their centers and combined with the
@@ -460,10 +475,9 @@ The following parameters can be used to customize the build:
         conversion, the menus --- give back RDRAM the levels then have. The frame loop itself keeps
         `-O2`: building everything for size cost about a fifth of the frame rate when it was measured,
         see @ref consoles-n64-limits
--   `NCINE_WITH_THREADS` (default @cpp ON @ce except on **Emscripten**, **Nintendo 64**, **PlayStation 2**, **PlayStation 3**, the **classic Amiga**, **MorphOS** and **MS-DOS**) --- Allow to use multiple threads for better performance
+-   `NCINE_WITH_THREADS` (default @cpp ON @ce except on **Emscripten**, **Nintendo 64**, **PlayStation 2**, **PlayStation 3**, the **classic Amiga**, **MorphOS**, **MS-DOS**, **Xbox** and **Xbox 360**) --- Allow to use multiple threads for better performance
     -   Online multiplayer requires threads, so it's compiled out where they are unavailable. Local splitscreen runs no
-        thread of its own, so it stays on the **PlayStation 2** and the **classic Amiga** (the **Nintendo 64** doesn't have
-        the performance for it)
+        thread of its own, so it stays on all of them except the **Nintendo 64**, which doesn't have the performance for it
     -   Each of those targets is off for its own reason, none of them a configuration choice --- see
         @ref consoles-ps2-limits, @ref consoles-ps3-limits, @ref consoles-n64-limits,
         @ref amiga-limits and @ref amiga-morphos-limits. The **PlayStation Portable** is *not* among
@@ -492,7 +506,8 @@ The following parameters can be used to customize the build:
         <b>MO3</b>, so four of the game's tracks are silent under it, and its playback is less exact than
         libopenmpt's on the edge cases
 -   `NCINE_WITH_ANGELSCRIPT` (default @cpp ON @ce where native calling conventions are available) --- Enable [AngelScript](https://www.angelcode.com/angelscript/) scripting support
-    -   Built from the bundled sources in `Sources/Dependencies/angelscript` (2.39.0 WIP), nothing is downloaded
+    -   Built from the bundled sources in `Sources/Dependencies/angelscript` (2.40.0 WIP), together with
+        [PCRE2](https://www.pcre.org/) for regular expressions in `Sources/Dependencies/pcre2`, nothing is downloaded
     -   On by default on <b>Windows</b>, <b>Linux</b> (x86, x64, ARM, ARM64 and RISC-V), <b>macOS</b>, <b>Android</b>, <b>iOS</b>,
         <b>Nintendo Switch</b>, <b>PlayStation Vita</b>, <b>Emscripten</b> and <b>MS-DOS</b>, off elsewhere
     -   `NCINE_WITH_ANGELSCRIPT_MIXINS` (default @cpp ON @ce) --- Allow mixin functions (`mixin void f(T@ self)`,
@@ -634,9 +649,9 @@ The platform itself is selected with CMake's own variables --- `CMAKE_SYSTEM_NAM
     - Rescale shaders are not available with software renderer
 -   `TILEMAP_USE_SINGLE_DRAW` (default @cpp ON @ce) --- Aggregate draw calls for each tilemap layer
 -   `SHAREWARE_DEMO_ONLY` (default @cpp OFF @ce) --- Shareware Demo only, usually used on **Emscripten** platform
--   `WITH_MULTIPLAYER` (default @cpp ON @ce) --- Enable multiplayer support
+-   `WITH_MULTIPLAYER` (default @cpp ON @ce except on **Nintendo 64**) --- Enable multiplayer support
 -   `WITH_LOCAL_MULTIPLAYER` (default @cpp ON @ce if `WITH_MULTIPLAYER`, except on **Nintendo 3DS** and **PlayStation Portable**, which have only their built-in controls) --- Enable also local splitscreen multiplayer
--   `WITH_ONLINE_MULTIPLAYER` (default @cpp ON @ce if `WITH_MULTIPLAYER`) --- Enable also online multiplayer support, otherwise only local splitscreen is enabled
+-   `WITH_ONLINE_MULTIPLAYER` (default @cpp ON @ce if `WITH_MULTIPLAYER` and `NCINE_WITH_THREADS`) --- Enable also online multiplayer support, otherwise only local splitscreen is enabled
 -   `WITH_WEBSOCKET` (default @cpp ON @ce) --- Enable WebSocket transport for online multiplayer
 -   `WITH_WEBSOCKET_TLS_BACKEND` (default @cpp OpenSSL @ce) --- TLS backend for WebSocket transport
     -   Possible values: `OpenSSL`, `mbedTLS`, `None`
@@ -649,6 +664,10 @@ The platform itself is selected with CMake's own variables --- `CMAKE_SYSTEM_NAM
         imported episode
     -   Also defines `WITH_PNG_ENCODER`, which compiles in the encoder of @ref nCine::PngCodec --- the game itself
         only reads PNG images, so a build without the editor leaves it out. AssetPacker defines it on its own
+-   `WITH_ADMIN_PANEL` (default @cpp ON @ce) --- Enable administration of online servers inside of the game, see
+    @ref multiplayer-panel
+    -   Requires `WITH_ONLINE_MULTIPLAYER`, always @cpp OFF @ce for a `DEDICATED_SERVER` and on **Nintendo 64**, **Dreamcast**,
+        **GameCube**, **PlayStation 2** and **MS-DOS**
 -   `WITH_LEVEL_PACKS` (default @cpp ON @ce) --- Enable installing level packs, see @ref level-packs
     -   Only with an HTTP backend (Windows, or libcurl found) and zlib, otherwise it's left out
     -   Not available on **Emscripten** yet

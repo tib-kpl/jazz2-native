@@ -52,13 +52,13 @@ namespace Jazz2::Actors::Environment
 
 	Task<bool> Spring::OnActivatedAsync(const ActorActivationDetails& details)
 	{
-		_type = details.Params[0];
+		_type = (details.Params[0] <= 2 ? details.Params[0] : 0);
 		_orientation = (Orientation)details.Params[1];
 		KeepSpeedX = ((details.Params[2] & 0x04) != 0);
 		KeepSpeedY = ((details.Params[2] & 0x08) != 0);
 		bool applyGravitation = (details.Params[2] & 0x01) != 0; // Jazz² Resurrection only
 		_state = ((details.Params[2] & 0x02) != 0 ? State::Frozen : State::Default);
-		_delay = details.Params[3];
+		_delay = EventParamsReader(details).GetUint16(3);
 
 		// The original fires a spring when its sprite and the player's overlap, so the player's pose matters (measured in JJ2+)
 		SetState(ActorState::SkipPerPixelCollisions, _levelHandler->IsReforged());

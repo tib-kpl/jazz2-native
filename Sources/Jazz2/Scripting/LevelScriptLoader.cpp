@@ -45,18 +45,6 @@
 
 #include <Containers/StringUtils.h>
 
-#if defined(DEATH_TRACE)
-#	define AS_LOG_EXCEPTION(ctx)																						\
-		do {																											\
-			int column = 0; const char* sectionName = nullptr;													\
-			std::int32_t line = ctx->GetExceptionLineNumber(&column, &sectionName);										\
-			__DEATH_TRACE(TraceLevel::Error, "AngelScript!", "An exception \"{}\" occurred in \"{}\" (called from \"{}:{}({})\")",	\
-				ctx->GetExceptionString(), ctx->GetExceptionFunction()->GetDeclaration(), sectionName, line, column);	\
-		} while (false)
-#else
-#	define AS_LOG_EXCEPTION(ctx) do {} while (false)
-#endif
-
 // Without namespace for shorter log messages
 static void asScript(String& msg)
 {
@@ -239,11 +227,17 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		return raw;
 	}
 
+	// Far longer than any script needs also on a slow device, only an endless loop gets there
+	static constexpr std::uint32_t LoadTimeLimitSecs = 120;
+	static constexpr std::uint32_t CallTimeLimitSecs = 20;
+
 	LevelScriptLoader::LevelScriptLoader(LevelHandler* levelHandler)
 		: _levelHandler(levelHandler), _onLevelUpdate(nullptr), _onLevelUpdateLastFrame(1), _onDrawAmmo(nullptr),
 			_onDrawHealth(nullptr), _onDrawLives(nullptr), _onDrawPlayerTimer(nullptr), _onDrawScore(nullptr), _onDrawGameModeHUD(nullptr),
 			_drawingHud(false), _enabledCallbacks(NoInit, 256), _localPlayerHookDepth(0), _inLevelTick(false), _addingScriptObject(false), _nextFireSequence(0), _recordingDraws(nullptr), _recordsObjectDraws(false), _effectObject(nullptr), _gameDrawsWeaponHud(false), _particlesDrawPending(false), _levelLoadDone(false)
 	{
+		_hookCanvas = std::make_unique<jjCANVAS>(nullptr, Vector2f::Zero, 0.0f, nullptr, std::uint16_t(0), std::uint16_t(0));
+		_hookPlayerDraw = std::make_unique<Legacy::jjPLAYERDRAW>();
 	}
 
 	LevelScriptLoader::LevelScriptLoader(LevelHandler* levelHandler, StringView scriptPath, StringView scriptText)
@@ -297,6 +291,9 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		}
 
 		LOGD("Script \"{}\" compiled successfully", scriptPath);
+
+		// Loading can take a while on a slow device
+		SetTimeLimit(LoadTimeLimitSecs);
 
 		// Enable all callbacks by default
 		_enabledCallbacks.setAll();
@@ -372,6 +369,8 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 				GetEngine()->SetEngineProperty(asEP_ALLOW_NONCONST_IMPLICIT_THIS_CALL, true);
 				GetEngine()->SetEngineProperty(asEP_MEMBER_INIT_MODE, 0);
 				GetEngine()->SetEngineProperty(asEP_FOREACH_SUPPORT, false);
+				// JJ2+ allows `this.x` of a private `x` of the parent class, so it's only a warning
+				GetEngine()->SetEngineProperty(asEP_PRIVATE_PROP_AS_PROTECTED, true);
 				// SE weapons name a variable `using`
 				GetEngine()->SetEngineProperty(asEP_USING_KEYWORD, false);
 				break;
@@ -481,6 +480,9 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 
 	LevelScriptLoader::~LevelScriptLoader()
 	{
+		// Destructors of the script would use the level that's going away
+		StopScript();
+		_playerSandboxes.clear();
 		// Release the reference each cached jjLAYER proxy holds (the script side may still hold its own references)
 		for (auto& pair : _layerProxies) {
 			if (pair.second != nullptr) {
@@ -541,6 +543,14 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		if (!_scriptUsesScenery && content.find("SCENERY"_s) != nullptr) {
 			_scriptUsesScenery = true;
 		}
+		if (!_scriptFiresBullets && content.find("fireBullet"_s) != nullptr) {
+			_scriptFiresBullets = true;
+		}
+	}
+
+	void LevelScriptLoader::OnScriptStopped()
+	{
+		_levelHandler->_console->WriteLine(UI::MessageLevel::Error, "The script of this level was stopped, because it ran for too long"_s);
 	}
 
 	void LevelScriptLoader::OnAddGameSections(ScriptBuildInput& input)
@@ -571,6 +581,12 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 				AddRequiredFile("SEweapon.asc"_s, path, false);
 				return path;
 			}
+			return {};
+		}
+
+		// A script of a server can include only files by a relative name, anything else could also be a share of another computer
+		if (!Formats::LevelFile::IsSafeTileSetPath(includePath) && _levelHandler != nullptr && !_levelHandler->IsLocalSession()) {
+			LOGW("Refused include \"{}\" with unsafe path", includePath);
 			return {};
 		}
 
@@ -612,10 +628,20 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			return;
 		}
 		StringView quoted = content.exceptPrefix(optional ? 5 : 7).trimmed();
-		if (quoted.size() > 2 && (quoted[0] == '"' || quoted[0] == '\'') && quoted[quoted.size() - 1] == quoted[0]) {
-			StringView fileName = quoted.slice(1, quoted.size() - 1);
-			AddRequiredFile(fileName, FindScriptFilePath(fileName), optional);
+		if (quoted.size() <= 2 || (quoted[0] != '"' && quoted[0] != '\'')) {
+			return;
 		}
+		// A comment can follow the name
+		StringView end = quoted.exceptPrefix(1).find(quoted[0]);
+		if (end == nullptr) {
+			return;
+		}
+		StringView fileName = quoted.slice(quoted.begin() + 1, end.begin());
+		if (fs::GetExtension(fileName) == "j2l"_s && quoted.suffix(end.end()).contains("MLLE-Generated"_s)) {
+			// The converted level already has the layers from it
+			return;
+		}
+		AddRequiredFile(fileName, FindScriptFilePath(fileName), optional);
 	}
 
 	String LevelScriptLoader::FindServerFile(StringView fileName, bool downloadedOnly) const
@@ -877,7 +903,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			ctx->Prepare(func);
 			std::int32_t r = ctx->Execute();
 			if (r == asEXECUTION_EXCEPTION) {
-				AS_LOG_EXCEPTION(ctx);
+				LogException(ctx);
 			}
 
 			GetEngine()->ReturnContext(ctx);
@@ -887,6 +913,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		// The scenery is activated by the templates as they are now, see RefreshSceneryObjects()
 		_sceneryObjectsMask = GetSceneryObjectsMask();
 		_levelLoadDone = true;
+		SetTimeLimit(CallTimeLimitSecs);
 		if (_animTables != nullptr) {
 			_animTables->TrackChanges();
 		}
@@ -899,17 +926,20 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			return;
 		}
 
+		// Some scripts prepare here what others do in onLevelLoad()
+		SetTimeLimit(LoadTimeLimitSecs);
 		OnBeforeScriptCall();
 		asIScriptContext* ctx = GetEngine()->RequestContext();
 
 		ctx->Prepare(func);
 		std::int32_t r = ctx->Execute();
 		if (r == asEXECUTION_EXCEPTION) {
-			AS_LOG_EXCEPTION(ctx);
+			LogException(ctx);
 		}
 
 		GetEngine()->ReturnContext(ctx);
 		OnAfterScriptCall();
+		SetTimeLimit(CallTimeLimitSecs);
 	}
 
 	void LevelScriptLoader::OnReplacing()
@@ -955,7 +985,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		ctx->Prepare(func);
 		std::int32_t r = ctx->Execute();
 		if (r == asEXECUTION_EXCEPTION) {
-			AS_LOG_EXCEPTION(ctx);
+			LogException(ctx);
 		}
 
 		GetEngine()->ReturnContext(ctx);
@@ -984,7 +1014,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		bool handled = false;
 		std::int32_t r = ctx->Execute();
 		if (r == asEXECUTION_EXCEPTION) {
-			AS_LOG_EXCEPTION(ctx);
+			LogException(ctx);
 		} else if (r == asEXECUTION_FINISHED) {
 			handled = (ctx->GetReturnByte() != 0);
 		}
@@ -1013,7 +1043,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		ctx->SetArgAddress(0, stream);
 		ctx->SetArgDWord(1, std::uint32_t(fromClientID));
 		if (ctx->Execute() == asEXECUTION_EXCEPTION) {
-			AS_LOG_EXCEPTION(ctx);
+			LogException(ctx);
 		}
 		GetEngine()->ReturnContext(ctx);
 		OnAfterScriptCall();
@@ -1039,7 +1069,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		bool handled = false;
 		std::int32_t r = ctx->Execute();
 		if (r == asEXECUTION_EXCEPTION) {
-			AS_LOG_EXCEPTION(ctx);
+			LogException(ctx);
 		} else if (r == asEXECUTION_FINISHED) {
 			handled = (ctx->GetReturnByte() != 0);
 		}
@@ -1100,8 +1130,10 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		}
 		_lastElapsedFrames = elapsedFrames;
 
-		// It should update at 70 FPS instead of 60 FPS, the first tick is 1 as in JJ2 (scripts start things in it)
-		return (std::int32_t)((elapsedFrames + _rolledBackFrames) * (70.0f / 60.0f)) + 1;
+		// It should update at 70 FPS instead of 60 FPS, the first tick is 1 as in JJ2 (scripts start things in it). The time of
+		// a server can be anything.
+		constexpr float MaxTick = 1 << 30;
+		return (std::int32_t)std::min((elapsedFrames + _rolledBackFrames) * (70.0f / 60.0f), MaxTick) + 1;
 	}
 
 	void LevelScriptLoader::OnLevelUpdate(float timeMult)
@@ -1145,6 +1177,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			StopUnusedLoopedSamples(_loopCheckTick);
 		}
 		_loopCheckTick = currentTick;
+		ApplyViewChanges(true);
 		UpdateViewSize();
 		UpdateGameMode();
 		RefreshSceneryObjects();
@@ -1203,8 +1236,23 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 						store.second->CatchUpSpeedChanges();
 					}
 				};
+				// Only a client of an online game can be more ticks behind, it goes by the time of its server. Ticks that take longer
+				// than they last can't be caught up, every frame would have more of them than the one before.
+				constexpr std::int32_t MaxTicksBehind = 4;
+				constexpr float MinCatchUpMs = 250.0f, MaxCatchUpMs = 1000.0f, TickMs = 1000.0f / 70.0f;
+				std::int32_t firstTick = _onLevelUpdateLastFrame;
+				TimeStamp startTime = TimeStamp::Now();
 				_inLevelTick = true;
 				while (_onLevelUpdateLastFrame <= currentFrame) {
+					if DEATH_UNLIKELY(currentFrame - _onLevelUpdateLastFrame >= MaxTicksBehind) {
+						float elapsedMs = startTime.GetMillisecondsSince();
+						if (elapsedMs > MaxCatchUpMs || (elapsedMs > MinCatchUpMs && elapsedMs > (_onLevelUpdateLastFrame - firstTick) * TickMs)) {
+							// The script goes on with the current one
+							_onLevelUpdateLastFrame = currentFrame;
+						}
+					}
+					// More ticks in a slow frame aren't one long call
+					RestartTimeLimit();
 					// The scripts decide again in each tick
 					std::fill(std::begin(_inputOverrideMask), std::end(_inputOverrideMask), 0);
 					for (auto& store : _playerBackingStore) {
@@ -1225,7 +1273,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 							std::int32_t r = ctx->Execute();
 							_localPlayerHookDepth--;
 							if (r == asEXECUTION_EXCEPTION) {
-								AS_LOG_EXCEPTION(ctx);
+								LogException(ctx);
 							}
 						}
 						catchUpSpeeds();
@@ -1234,7 +1282,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 						ctx->Prepare(_onLevelUpdate);
 						std::int32_t r = ctx->Execute();
 						if (r == asEXECUTION_EXCEPTION) {
-							AS_LOG_EXCEPTION(ctx);
+							LogException(ctx);
 							// Don't call the method again if an exception occurs
 							//_onLevelUpdate = nullptr;
 						}
@@ -1254,7 +1302,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 							std::int32_t r = ctx->Execute();
 							_localPlayerHookDepth--;
 							if (r == asEXECUTION_EXCEPTION) {
-								AS_LOG_EXCEPTION(ctx);
+								LogException(ctx);
 								// Don't call the method again if an exception occurs
 								//_onLevelUpdate = nullptr;
 							}
@@ -1269,7 +1317,8 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 						// it is whatever the script changes of it
 						for (auto* player : _levelHandler->_players) {
 							jjPLAYER* p = GetPlayerBackingStore(player);
-							Legacy::jjPLAYERDRAW draw = {};
+							Legacy::jjPLAYERDRAW& draw = *_hookPlayerDraw;
+							draw = {};
 							draw.name = draw.sprite = draw.sugarRush = draw.gunFlash = draw.invincibility = draw.trail = true;
 							draw.morphingExplosions = true;
 							// Only on an airboard, scripts tell one by it
@@ -1292,7 +1341,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 							ctx->SetArgAddress(0, &draw);
 							std::int32_t r = ctx->Execute();
 							if (r == asEXECUTION_EXCEPTION) {
-								AS_LOG_EXCEPTION(ctx);
+								LogException(ctx);
 							}
 
 							// Another frame, offset, scale, angle or mode the script gave the player is drawn here in place of the
@@ -1347,7 +1396,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 				ctx->SetArgFloat(0, timeMult);
 				std::int32_t r = ctx->Execute();
 				if (r == asEXECUTION_EXCEPTION) {
-					AS_LOG_EXCEPTION(ctx);
+					LogException(ctx);
 					// Don't call the method again if an exception occurs
 					_onLevelUpdate = nullptr;
 				}
@@ -1396,7 +1445,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 
 						std::int32_t r = ctx->Execute();
 						if (r == asEXECUTION_EXCEPTION) {
-							AS_LOG_EXCEPTION(ctx);
+							LogException(ctx);
 						}
 
 						GetEngine()->ReturnContext(ctx);
@@ -1424,7 +1473,6 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		const LevelSettingsChunk::Settings& settings = _levelHandler->_levelSettings;
 		warpsTransmuteCoins = settings.WarpsTransmuteCoins;
 		delayGeneratedCrateOrigins = settings.DelayGeneratedCrateOrigins;
-		_waterChangeSpeed = settings.WaterChangeSpeed / 70.0f;
 		switch (settings.Movement) {
 			case LevelSettingsChunk::WaterMovement::Swim: waterInteraction = Legacy::waterInteraction_SWIM; break;
 			case LevelSettingsChunk::WaterMovement::LowGravity: waterInteraction = Legacy::waterInteraction_LOWGRAVITY; break;
@@ -1462,6 +1510,15 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 
 		if (eventParams[2]) { // Vanish
 			_enabledCallbacks.reset(callbackId);
+		}
+
+		if (!_playerSandboxes.empty()) {
+			if (auto* player = runtime_cast<Actors::Player>(initiator)) {
+				auto it = _playerSandboxes.find(player->GetPlayerIndex());
+				if (it != _playerSandboxes.end()) {
+					it->second->AddCallback(std::uint8_t(callbackId), eventParams[1]);
+				}
+			}
 		}
 
 		char funcName[32];
@@ -1504,7 +1561,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 
 			std::int32_t r = ctx->Execute();
 			if (r == asEXECUTION_EXCEPTION) {
-				AS_LOG_EXCEPTION(ctx);
+				LogException(ctx);
 			}
 
 			GetEngine()->ReturnContext(ctx);
@@ -1513,6 +1570,123 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		}
 
 		LOGW("Callback function \"{}\" was not found in the script", funcName);
+	}
+
+	void LevelScriptLoader::OnContextRequested(asIScriptContext* ctx)
+	{
+		if (_activeSandbox != nullptr) {
+			_activeSandbox->Attach(ctx);
+		}
+	}
+
+	void LevelScriptLoader::OnContextReturned(asIScriptContext* ctx)
+	{
+		if (_activeSandbox != nullptr) {
+			PlayerScriptSandbox::Detach(ctx);
+		}
+	}
+
+	PlayerScriptSandbox* LevelScriptLoader::GetPlayerSandbox(Actors::Player* player, std::uint64_t ownerId)
+	{
+		if (_areSandboxesDisabled || GetContextType() != ScriptContextType::Legacy || !GetPlayerMoves().CanBeRepeated) {
+			return nullptr;
+		}
+		if (_sandboxRevision != GetPlayerMovesRevision()) {
+			// The script was reloaded
+			_sandboxRevision = GetPlayerMovesRevision();
+			_sandboxBytecode = {};
+			_sandboxFrameMs = 0.0f;
+			_playerSandboxes.clear();
+		}
+		auto it = _playerSandboxes.find(player->GetPlayerIndex());
+		if (it != _playerSandboxes.end() && it->second->GetOwnerId() == ownerId) {
+			return it->second.get();
+		}
+
+		if (_sandboxBytecode.empty()) {
+			_sandboxBytecode = SaveMainModule();
+			if (_sandboxBytecode.empty()) {
+				LOGW("[AC] Level script cannot be repeated for players");
+				_areSandboxesDisabled = true;
+				return nullptr;
+			}
+		}
+		if (it != _playerSandboxes.end()) {
+			_playerSandboxes.erase(it);
+		}
+		auto sandbox = std::make_unique<PlayerScriptSandbox>(this, ownerId, _sandboxBytecode, GetPlayerMoves().HasUnknownInputs);
+		if (!sandbox->IsRunning()) {
+			// Nothing of the player was used yet, so it would fail for everybody and every time
+			_areSandboxesDisabled = true;
+			return nullptr;
+		}
+		return _playerSandboxes.emplace(player->GetPlayerIndex(), Death::move(sandbox)).first->second.get();
+	}
+
+	void LevelScriptLoader::UpdatePlayerSandboxes(std::uint64_t nowMs)
+	{
+		// Time in every frame that would already slow the server down, and for how many frames it's averaged
+		constexpr float MaxFrameMs = 4.0f;
+		constexpr float MaxCountedFrameMs = 40.0f;
+		constexpr float AveragedFrames = 240.0f;
+		constexpr std::uint64_t UnusedMs = 60000;
+
+		if (_playerSandboxes.empty()) {
+			return;
+		}
+
+		TimeStamp start = TimeStamp::Now();
+		bool isSynced = false;
+		for (auto it = _playerSandboxes.begin(); it != _playerSandboxes.end(); ) {
+			PlayerScriptSandbox& sandbox = *it->second;
+			Actors::Player* player = nullptr;
+			for (auto* otherPlayer : _levelHandler->_players) {
+				if (otherPlayer->GetPlayerIndex() == it->first) {
+					player = otherPlayer;
+					break;
+				}
+			}
+			// One that failed stays until the player leaves, otherwise it would be created over and over
+			bool isUnused = (sandbox.IsRunning() && sandbox.GetLastMoveMs() != 0 && nowMs > sandbox.GetLastMoveMs() + UnusedMs);
+			if (player == nullptr || isUnused) {
+				it = _playerSandboxes.erase(it);
+				continue;
+			}
+			if (sandbox.HasPendingWork()) {
+				if (!isSynced) {
+					isSynced = true;
+					OnBeforeScriptCall();
+				}
+				sandbox.Update(player, nowMs);
+			}
+			++it;
+		}
+
+		// A single player who catches up after a dropout isn't a reason, it has to be slow all the time
+		_sandboxFrameMs += (std::min(start.GetMillisecondsSince(), MaxCountedFrameMs) - _sandboxFrameMs) / AveragedFrames;
+		if (_sandboxFrameMs > MaxFrameMs) {
+			LOGW("[AC] Level script is too slow to be repeated for all players");
+			_areSandboxesDisabled = true;
+			_playerSandboxes.clear();
+		}
+	}
+
+	void LevelScriptLoader::AddTriggerToSandbox(std::uint64_t ownerId, std::uint8_t triggerId, bool state)
+	{
+		for (auto& pair : _playerSandboxes) {
+			if (pair.second->GetOwnerId() == ownerId) {
+				pair.second->AddTrigger(triggerId, state);
+			}
+		}
+	}
+
+	void LevelScriptLoader::AddPacketToSandbox(std::uint64_t ownerId, ArrayView<const std::uint8_t> data)
+	{
+		for (auto& pair : _playerSandboxes) {
+			if (pair.second->GetOwnerId() == ownerId) {
+				pair.second->AddPacket(data);
+			}
+		}
 	}
 
 	bool LevelScriptLoader::OnDraw(UI::HUD* hud, Actors::Player* player, const Rectf& view, DrawType type)
@@ -1563,9 +1737,8 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 
 			jjPLAYER* p = GetPlayerBackingStore(player);
 			ctx->SetArgObject(0, p);
-			jjCANVAS* canvasWrapper = new(asAllocMem(sizeof(jjCANVAS))) jjCANVAS(hud, Vector2f(view.X, view.Y), view.W, &_canvasDrawCount,
-				UI::HUD::MainLayer, UI::HUD::FontLayer - 1); // TODO: Cache this object ???
-			ctx->SetArgObject(1, canvasWrapper);
+			*_hookCanvas = jjCANVAS(hud, Vector2f(view.X, view.Y), view.W, &_canvasDrawCount, UI::HUD::MainLayer, UI::HUD::FontLayer - 1);
+			ctx->SetArgObject(1, _hookCanvas.get());
 
 			_drawingHud = true;
 			_gameDrawsWeaponHud = false;
@@ -1575,15 +1748,14 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 				// The hook of the weapons may have left the ammo to the game, the rest the script drew stays
 				overrideDraw = (ctx->GetReturnByte() != 0 && !(type == DrawType::WeaponAmmo && _gameDrawsWeaponHud));
 			} else if (r == asEXECUTION_EXCEPTION) {
-				AS_LOG_EXCEPTION(ctx);
+				LogException(ctx);
 			}
 			_gameDrawsWeaponHud = false;
+			_hookCanvas->Target = nullptr;
+			_hookCanvas->DrawCount = nullptr;
 
 			GetEngine()->ReturnContext(ctx);
 			OnAfterScriptCall();
-
-			// TODO
-			asFreeMem(canvasWrapper);
 
 			for (std::size_t i = 0; i < arraySize(videoSizes); i++) {
 				*videoSizes[i] = prevVideoSizes[i];
@@ -1627,7 +1799,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			std::uint16_t firstLayer = std::uint16_t(tileMap->_layers[index].Description.Depth + 1);
 			std::uint16_t lastLayer = std::uint16_t(number == 4 ? ILevelHandler::SpritePlaneZ - 1 : std::max<std::int32_t>(GetLayerDrawZ(number) - 1, firstLayer));
 			std::uint16_t drawCount = 0;
-			jjCANVAS layerCanvas(canvas, tileMap->GetLayerOrigin(index, view.Center(), view.GetSize()), view.W, &drawCount, firstLayer, lastLayer);
+			*_hookCanvas = jjCANVAS(canvas, tileMap->GetLayerOrigin(index, view.Center(), view.GetSize()), view.W, &drawCount, firstLayer, lastLayer);
 
 			if (ctx == nullptr) {
 				OnBeforeScriptCall();
@@ -1635,12 +1807,14 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			}
 			ctx->Prepare(func);
 			ctx->SetArgObject(0, GetPlayerBackingStore(player));
-			ctx->SetArgObject(1, &layerCanvas);
+			ctx->SetArgObject(1, _hookCanvas.get());
 			_drawingLayers = true;
 			if (ctx->Execute() == asEXECUTION_EXCEPTION) {
-				AS_LOG_EXCEPTION(ctx);
+				LogException(ctx);
 			}
 			_drawingLayers = false;
+			_hookCanvas->Target = nullptr;
+			_hookCanvas->DrawCount = nullptr;
 			if (number == 8) {
 				ApplyUseLayer8Speeds();
 			}
@@ -1734,7 +1908,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 
 			std::int32_t r = ctx->Execute();
 			if (r == asEXECUTION_EXCEPTION) {
-				AS_LOG_EXCEPTION(ctx);
+				LogException(ctx);
 			}
 
 			GetEngine()->ReturnContext(ctx);
@@ -2034,6 +2208,10 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		if (it != _playerBackingStore.end() && it->second->_player == player) {
 			it->second->Rebind(nullptr);
 		}
+		// What the last tick drew where the player was is drawn until the next one
+		if (_worldCanvas != nullptr) {
+			_worldCanvas->ReleaseAnchor(player);
+		}
 	}
 
 	jjPLAYER* LevelScriptLoader::GetPlayerBackingStore(std::int32_t playerID)
@@ -2106,28 +2284,32 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		return nullptr;
 	}
 
-	Actors::ActorBase* LevelScriptLoader::CreateActorInstance(StringView typeName)
+	std::shared_ptr<Actors::ActorBase> LevelScriptLoader::CreateActorInstance(asITypeInfo* typeInfo)
 	{
-		auto nullTerminatedTypeName = String::nullTerminatedView(typeName);
-
-		// Create an instance of the ActorBase script class that inherits from the ScriptActorWrapper C++ class
-		asITypeInfo* typeInfo = GetMainModule()->GetTypeInfoByName(nullTerminatedTypeName.data());
-		if (typeInfo == nullptr) {
+		// Only the first field of a class derived from ActorBase is the C++ side of the actor
+		asITypeInfo* baseType = GetMainModule()->GetTypeInfoByName("ActorBase");
+		if (typeInfo == nullptr || baseType == nullptr || !typeInfo->DerivesFrom(baseType)) {
 			return nullptr;
 		}
 
 		asIScriptObject* obj = static_cast<asIScriptObject*>(GetEngine()->CreateScriptObject(typeInfo));
+		if (obj == nullptr) {
+			// The constructor failed
+			return nullptr;
+		}
 
-		// Get the pointer to the C++ side of the ActorBase class
-		ScriptActorWrapper* obj2 = *static_cast<ScriptActorWrapper**>(obj->GetAddressOfProperty(0));
+		ScriptActorWrapper* actor = *static_cast<ScriptActorWrapper**>(obj->GetAddressOfProperty(0));
+		if (actor == nullptr) {
+			obj->Release();
+			return nullptr;
+		}
 
-		// Increase the reference count to the C++ object, as this is what will be used to control the life time of the object from the application side 
-		obj2->AddRef();
-
-		// Release the reference to the script side
+		// The reference of the C++ side keeps the script side alive, which may be held by the script even longer
+		actor->AddRef();
 		obj->Release();
-
-		return obj2;
+		return std::shared_ptr<Actors::ActorBase>(actor, [](ScriptActorWrapper* ptr) {
+			ptr->Release();
+		});
 	}
 
 	ArrayView<Actors::Player* const> LevelScriptLoader::GetPlayers() const
@@ -2189,11 +2371,14 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 	{
 		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
 		_this->_levelHandler->_waterLevel = value;
+		_this->_levelHandler->_waterLevelTarget = value;
 	}
 
 	void LevelScriptLoader::asPreloadMetadata(const String& path)
 	{
-		ContentResolver::Get().PreloadMetadataAsync(path);
+		if (Formats::LevelFile::IsSafeTileSetPath(path)) {
+			ContentResolver::Get().PreloadMetadataAsync(path);
+		}
 	}
 
 	void LevelScriptLoader::asRegisterSpawnable(std::int32_t eventType, const String& typeName)
@@ -2219,12 +2404,11 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			if (_this != nullptr) {
 				auto it = _this->_eventTypeToTypeInfo.find((int)details.Type);
 				if (it != _this->_eventTypeToTypeInfo.end()) {
-					asIScriptObject* obj = static_cast<asIScriptObject*>(_this->GetEngine()->CreateScriptObject(it->second));
-					ScriptActorWrapper* obj2 = *static_cast<ScriptActorWrapper**>(obj->GetAddressOfProperty(0));
-					obj2->AddRef();
-					obj->Release();
-					obj2->OnActivated(details);
-					return std::shared_ptr<Actors::ActorBase>(obj2);
+					auto actor = _this->CreateActorInstance(it->second);
+					if (actor != nullptr) {
+						actor->OnActivated(details);
+					}
+					return actor;
 				}
 			}
 		}
@@ -2247,7 +2431,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
 
 		uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] { };
-		int size = eventParams.GetSize();
+		std::size_t size = std::min<std::size_t>(eventParams.GetSize(), sizeof(spawnParams));
 		std::memcpy(spawnParams, eventParams.At(0), size);
 
 		auto actor = _this->_levelHandler->EventSpawner()->SpawnEvent((EventType)eventType, spawnParams, Actors::ActorState::None, Vector3i(x, y, ILevelHandler::MainPlaneZ));
@@ -2260,7 +2444,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 	{
 		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
 
-		auto actor = _this->CreateActorInstance(typeName);
+		auto actor = _this->CreateActorInstance(_this->GetMainModule()->GetTypeInfoByName(typeName.data()));
 		if (actor == nullptr) {
 			return;
 		}
@@ -2271,20 +2455,20 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			Vector3i(x, y, ILevelHandler::MainPlaneZ),
 			spawnParams
 		));
-		_this->_levelHandler->AddActor(std::shared_ptr<Actors::ActorBase>(actor));
+		_this->_levelHandler->AddActor(actor);
 	}
 
 	void LevelScriptLoader::asSpawnTypeParams(const String& typeName, std::int32_t x, std::int32_t y, const CScriptArray& eventParams)
 	{
 		auto _this = ScriptLoader::FromActiveContext<LevelScriptLoader>();
 
-		auto actor = _this->CreateActorInstance(typeName);
+		auto actor = _this->CreateActorInstance(_this->GetMainModule()->GetTypeInfoByName(typeName.data()));
 		if (actor == nullptr) {
 			return;
 		}
 
 		uint8_t spawnParams[Events::EventSpawner::SpawnParamsSize] { };
-		int size = eventParams.GetSize();
+		std::size_t size = std::min<std::size_t>(eventParams.GetSize(), sizeof(spawnParams));
 		std::memcpy(spawnParams, eventParams.At(0), size);
 
 		actor->OnActivated(Actors::ActorActivationDetails(
@@ -2292,7 +2476,7 @@ shared interface MLLEWeaponApply { bool Apply(uint, se::WeaponHook@ = null, jjST
 			Vector3i(x, y, ILevelHandler::MainPlaneZ),
 			spawnParams
 		));
-		_this->_levelHandler->AddActor(std::shared_ptr<Actors::ActorBase>(actor));
+		_this->_levelHandler->AddActor(actor);
 	}
 
 	void LevelScriptLoader::asChangeLevel(std::int32_t exitType, const String& path)

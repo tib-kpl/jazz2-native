@@ -15,6 +15,7 @@
 #include "IXSocket.h"
 #include "IXSocketConnect.h"
 #include "IXSocketFactory.h"
+#include <algorithm>
 #include <assert.h>
 #include <chrono>
 #include <sstream>
@@ -264,6 +265,12 @@ namespace ix
 		_connectionStateFactory = connectionStateFactory;
 	}
 
+	void SocketServer::setConnectionFilterCallback(
+		const ConnectionFilterCallback& connectionFilterCallback)
+	{
+		_connectionFilterCallback = connectionFilterCallback;
+	}
+
 	//
 	// join the threads for connections that have been closed
 	//
@@ -397,7 +404,8 @@ namespace ix
 				continue;
 			}
 
-			if (getConnectedClientsCount() >= _maxConnections)
+			// Also those that did not finish the handshake yet, each of them has a thread
+			if ((std::max)(getConnectedClientsCount(), getConnectionsThreadsCount()) >= _maxConnections)
 			{
 				std::stringstream ss;
 				ss << "reached max connections = " << _maxConnections << ". "
@@ -453,6 +461,16 @@ namespace ix
 				remoteIp = remoteIp6;
 			}
 
+			// A single address could take all the connections there are otherwise, just by never finishing the handshake
+			if (_connectionFilterCallback &&
+				!_connectionFilterCallback(remoteIp, getConnectionsCount(remoteIp)))
+			{
+				logErrorThrottled("too many connections from " + remoteIp + ". Not accepting connection");
+				Socket::closeSocket(clientFd);
+
+				continue;
+			}
+
 			std::shared_ptr<ConnectionState> connectionState;
 			if (_connectionStateFactory)
 			{
@@ -468,72 +486,87 @@ namespace ix
 				return;
 			}
 
-			// create socket
-			std::string errorMsg;
-			bool tls = _socketTLSOptions.tls;
-
-			if (_socketTLSOptions.autoDetect)
-			{
-				// Peek at the first byte to decide: TLS ClientHello starts with 0x16,
-				// plain HTTP/WS requests start with an ASCII letter.
-				//
-				// Polling instead of selecting on purpose: a server that has been running for a while
-				// hands out descriptors above FD_SETSIZE, and FD_SET() writes out of bounds for those.
-				// Note that the wait happens on the accept thread, so a client that connects without
-				// sending anything holds up the connections queued behind it until it times out.
-				bool readyToRead = true;
-				if (Socket::poll(readyToRead, kTlsAutoDetectTimeoutInMs, clientFd, nullptr) !=
-					PollResultType::ReadyForRead)
-				{
-					logError(IX_CURRENT_FUNCTION, "TLS auto-detect: timeout waiting for first byte");
-					Socket::closeSocket(clientFd);
-					continue;
-				}
-
-				uint8_t firstByte = 0;
-				int n = recv(clientFd, (char*) &firstByte, 1, MSG_PEEK);
-				if (n <= 0)
-				{
-					logError(IX_CURRENT_FUNCTION, "TLS auto-detect: failed to peek first byte");
-					Socket::closeSocket(clientFd);
-					continue;
-				}
-
-				tls = (firstByte == 0x16); // 0x16 = TLS record type for ClientHello
-			}
-
-			// The descriptor belongs to the socket from here on - it's closed by its destructor, and
-			// already closed when none could be created, so it must not be closed here as well
-			auto socket = createSocket(tls, clientFd, errorMsg, _socketTLSOptions);
-
-			if (socket == nullptr)
-			{
-				logError(IX_CURRENT_FUNCTION, "cannot create socket: " + errorMsg);
-				continue;
-			}
-
-			// Set the socket to non blocking mode + other tweaks
-			SocketConnect::configure(clientFd);
-
-			if (!socket->accept(errorMsg))
-			{
-				logError(IX_CURRENT_FUNCTION, "tls accept failed: " + errorMsg);
-				continue;
-			}
-
-			// Launch the handleConnection work asynchronously in its own thread.
+			// Everything that waits for the client happens on the thread of the connection, otherwise a single
+			// client that sends nothing would hold up all the connections queued behind it
 			std::lock_guard<std::mutex> lock(_connectionsThreadsMutex);
 			_connectionsThreads.push_back(std::make_pair(
 				connectionState,
-				std::thread(
-					&SocketServer::handleConnection, this, std::move(socket), connectionState)));
+				std::thread(&SocketServer::runConnection, this, clientFd, connectionState)));
 		}
+	}
+
+	void SocketServer::runConnection(int clientFd, std::shared_ptr<ConnectionState> connectionState)
+	{
+		// create socket
+		std::string errorMsg;
+		bool tls = _socketTLSOptions.tls;
+
+		if (_socketTLSOptions.autoDetect)
+		{
+			// Peek at the first byte to decide: TLS ClientHello starts with 0x16,
+			// plain HTTP/WS requests start with an ASCII letter.
+			//
+			// Polling instead of selecting on purpose: a server that has been running for a while
+			// hands out descriptors above FD_SETSIZE, and FD_SET() writes out of bounds for those.
+			bool readyToRead = true;
+			if (Socket::poll(readyToRead, kTlsAutoDetectTimeoutInMs, clientFd, nullptr) !=
+				PollResultType::ReadyForRead)
+			{
+				logError(IX_CURRENT_FUNCTION, "TLS auto-detect: timeout waiting for first byte");
+				Socket::closeSocket(clientFd);
+				connectionState->setTerminated();
+				return;
+			}
+
+			uint8_t firstByte = 0;
+			int n = recv(clientFd, (char*) &firstByte, 1, MSG_PEEK);
+			if (n <= 0)
+			{
+				logError(IX_CURRENT_FUNCTION, "TLS auto-detect: failed to peek first byte");
+				Socket::closeSocket(clientFd);
+				connectionState->setTerminated();
+				return;
+			}
+
+			tls = (firstByte == 0x16); // 0x16 = TLS record type for ClientHello
+		}
+
+		// The descriptor belongs to the socket from here on - it's closed by its destructor, and
+		// already closed when none could be created, so it must not be closed here as well
+		auto socket = createSocket(tls, clientFd, errorMsg, _socketTLSOptions);
+
+		if (socket == nullptr)
+		{
+			logError(IX_CURRENT_FUNCTION, "cannot create socket: " + errorMsg);
+			connectionState->setTerminated();
+			return;
+		}
+
+		// Set the socket to non blocking mode + other tweaks
+		SocketConnect::configure(clientFd);
+
+		if (!socket->accept(errorMsg))
+		{
+			logError(IX_CURRENT_FUNCTION, "tls accept failed: " + errorMsg);
+			connectionState->setTerminated();
+			return;
+		}
+
+		handleConnection(std::move(socket), connectionState);
 	}
 
 	size_t SocketServer::getConnectionsThreadsCount()
 	{
 		std::lock_guard<std::mutex> lock(_connectionsThreadsMutex);
 		return _connectionsThreads.size();
+	}
+
+	size_t SocketServer::getConnectionsCount(const std::string& remoteIp)
+	{
+		std::lock_guard<std::mutex> lock(_connectionsThreadsMutex);
+		return size_t(std::count_if(_connectionsThreads.begin(), _connectionsThreads.end(), [&](const auto& connection) {
+			return !connection.first->isTerminated() && connection.first->getRemoteIp() == remoteIp;
+		}));
 	}
 
 	void SocketServer::runGC()

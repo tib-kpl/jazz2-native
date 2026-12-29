@@ -86,7 +86,7 @@ namespace Jazz2::Collisions
 		/** @brief Height (leaf = 0, free node = -1) */
 		std::int32_t Height;
 
-		/** @brief Whether node has been moved */
+		/** @brief Whether node has been moved, it's set for all proxies the broad-phase has to process again */
 		bool Moved;
 
 		/** @brief Returns whether the node is leaf */
@@ -141,6 +141,8 @@ namespace Jazz2::Collisions
 
 		/** @brief Returns `true` if a proxy has been moved */
 		bool WasMoved(std::int32_t proxyId) const;
+		/** @brief Marks a proxy as moved */
+		void SetMoved(std::int32_t proxyId);
 		/** @brief Clears moved status of a proxy */
 		void ClearMoved(std::int32_t proxyId);
 
@@ -150,6 +152,15 @@ namespace Jazz2::Collisions
 		/** @brief Queries an AABB for overlapping proxies, the callback is called for each proxy that overlaps the supplied AABB */
 		template<typename T>
 		void Query(T* callback, const AABBf& aabb) const;
+
+		/**
+		 * @brief Finds all pairs of proxies whose fat AABBs overlap
+		 *
+		 * The tree is walked against itself, which is much cheaper than a @ref Query() for each proxy if many of them
+		 * moved. The callback is called once for each pair, in no particular order.
+		 */
+		template<typename T>
+		void QueryPairs(T* callback) const;
 
 		// @brief Ray-cast against the proxies in the tree
 		//
@@ -230,6 +241,12 @@ namespace Jazz2::Collisions
 		return _nodes[proxyId].Moved;
 	}
 
+	inline void DynamicTree::SetMoved(std::int32_t proxyId)
+	{
+		//b2Assert(0 <= proxyId && proxyId < m_nodeCapacity);
+		_nodes[proxyId].Moved = true;
+	}
+
 	inline void DynamicTree::ClearMoved(std::int32_t proxyId)
 	{
 		//b2Assert(0 <= proxyId && proxyId < m_nodeCapacity);
@@ -266,6 +283,54 @@ namespace Jazz2::Collisions
 					stack.push_back(node->Child1);
 					stack.push_back(node->Child2);
 				}
+			}
+		}
+	}
+
+	template<typename T>
+	inline void DynamicTree::QueryPairs(T* callback) const
+	{
+		if (_root == NullNode) {
+			return;
+		}
+
+		// A node paired with itself stands for all pairs inside of it
+		struct NodePair {
+			std::int32_t A;
+			std::int32_t B;
+		};
+		SmallVector<NodePair, 64> stack;
+		stack.push_back({ _root, _root });
+
+		while (!stack.empty()) {
+			const NodePair pair = stack.pop_back_val();
+			const TreeNode& a = _nodes[pair.A];
+
+			if (pair.A == pair.B) {
+				if (!a.IsLeaf()) {
+					stack.push_back({ a.Child1, a.Child1 });
+					stack.push_back({ a.Child2, a.Child2 });
+					stack.push_back({ a.Child1, a.Child2 });
+				}
+				continue;
+			}
+
+			const TreeNode& b = _nodes[pair.B];
+			if (!a.Aabb.Overlaps(b.Aabb)) {
+				continue;
+			}
+
+			// The taller node is split, so both are leaves only if the height of both is zero
+			if (a.Height >= b.Height) {
+				if (a.IsLeaf()) {
+					callback->OnCollisionPair(pair.A, pair.B);
+				} else {
+					stack.push_back({ a.Child1, pair.B });
+					stack.push_back({ a.Child2, pair.B });
+				}
+			} else {
+				stack.push_back({ pair.A, b.Child1 });
+				stack.push_back({ pair.A, b.Child2 });
 			}
 		}
 	}

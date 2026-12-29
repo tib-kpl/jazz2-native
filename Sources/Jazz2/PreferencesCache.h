@@ -371,7 +371,7 @@ namespace Jazz2
 		 *
 		 * Set with `/physics-probe`. The player is driven through a fixed list of scenarios with scripted input
 		 * and its position and speed are logged every tick, so the result can be compared against the same run
-		 * in the original game (see @ref Tests::PhysicsProbe). Combine with `/log:file:` to get the trace into
+		 * in the original game (see `Tests::PhysicsProbe`). Combine with `/log:file:` to get the trace into
 		 * a file and `/max-fps:` to pin the tick rate being measured.
 		 */
 		static bool PhysicsProbe;
@@ -424,7 +424,8 @@ namespace Jazz2
 		 * The most the scene is rendered at, as a fraction of the default view size (see
 		 * @ref Rendering::UpscaleRenderPass::CalculateViewSize()); a display smaller than that keeps getting a
 		 * view of its own size. On PS Vita it sizes the frame surface itself instead, see
-		 * @ref ApplyRenderingResolution().
+		 * @ref ApplyRenderingResolution(). Renderers without post-processing don't offer it in the menu, so they
+		 * always use the default and only keep the saved value for the others.
 		 */
 		static std::uint8_t RenderingResolutionPercent;
 		/**
@@ -442,9 +443,9 @@ namespace Jazz2
 		 */
 		static ParticleQuality Particles;
 		/**
-		 * @brief Whether weapons draw procedural effects instead of their sprites
+		 * @brief Whether weapons and explosions draw procedural effects instead of their sprites
 		 *
-		 * Tracers, smoke trails, sparks and muzzle flashes, see @ref Effects::EffectSystem. Only
+		 * Tracers, smoke trails, sparks, muzzle flashes, explosions and smoke, see @ref Effects::EffectSystem. Only
 		 * backends with programmable shaders draw them, elsewhere it has no effect.
 		 */
 		static bool VolumetricEffects;
@@ -566,10 +567,14 @@ namespace Jazz2
 		static TouchButtonLayout TouchButtons[(std::size_t)TouchButtonSlot::Count];
 
 		// User Profile
-		/** @brief Unique player ID */
+		/** @brief Unique player ID, derived from @ref PlayerIdentitySeed */
 		static Uuid UniquePlayerID;
-		/** @brief Unique server ID */
+		/** @brief Unique server ID, derived from @ref ServerIdentitySeed */
 		static Uuid UniqueServerID;
+		/** @brief Secret the player proves its ID with, see @ref Multiplayer::IdentityKey, it must never be sent anywhere */
+		static StaticArray<32, std::uint8_t> PlayerIdentitySeed;
+		/** @brief Secret a server hosted on this machine proves its ID with, it must never be sent anywhere */
+		static StaticArray<32, std::uint8_t> ServerIdentitySeed;
 		/** @brief Player display name */
 		static String PlayerName;
 		/**
@@ -737,7 +742,7 @@ namespace Jazz2
 		// Where DitheringScope is in BoolOptions, Dithering0 is its lower bit
 		static constexpr std::uint32_t DitheringShift = 36;
 
-		static constexpr std::uint8_t FileVersion = 20;
+		static constexpr std::uint8_t FileVersion = 21;
 
 		PreferencesCache(const PreferencesCache&) = delete;
 		PreferencesCache& operator=(const PreferencesCache&) = delete;
@@ -751,5 +756,9 @@ namespace Jazz2
 #endif
 
 		static void TryLoadPreferredLanguage();
+#if defined(WITH_MULTIPLAYER)
+		// Creates missing identities and derives the unique IDs from them, returns `true` if any was created
+		static bool UpdateIdentities();
+#endif
 	};
 }

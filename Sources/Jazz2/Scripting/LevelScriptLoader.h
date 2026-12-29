@@ -3,6 +3,7 @@
 #if defined(WITH_ANGELSCRIPT) || defined(DOXYGEN_GENERATING_OUTPUT)
 
 #include "ScriptLoader.h"
+#include "PlayerScriptSandbox.h"
 #include "ScriptStateSerializer.h"
 #include "Legacy/Definitions.h"
 #include "../ILevelHandler.h"
@@ -45,7 +46,9 @@ namespace Jazz2::Scripting
 {
 	namespace Legacy
 	{
+		struct jjCANVAS;
 		class jjPLAYER;
+		struct jjPLAYERDRAW;
 		class ScriptObjectHost;
 		class EventTranslator;
 		class ScriptWorldCanvas;
@@ -198,6 +201,7 @@ namespace Jazz2::Scripting
 		friend class Legacy::jjPIXELMAP;
 		friend class Legacy::jjCOLORMAP;
 		friend class Legacy::ScriptObjectHost;
+		friend class PlayerScriptSandbox;
 
 	public:
 		/**
@@ -852,6 +856,10 @@ namespace Jazz2::Scripting
 		StringView GetScriptPath() const {
 			return _scriptPath;
 		}
+		/** @brief Returns `true` if the script fires shots of a player by itself */
+		bool IsFiringBullets() const {
+			return _scriptFiresBullets;
+		}
 		/** @brief Returns `true` if the script is read from a text given in place of its file (an unsaved script of the editor) */
 		bool IsScriptTextOverridden() const {
 			return !_scriptText.empty();
@@ -943,6 +951,33 @@ namespace Jazz2::Scripting
 		void SetLayerSpeedSeamlessly(Legacy::jjLAYER& layer, bool vertical, float newSpeed, bool newSpeedIsAnAutoSpeed);
 		/** @brief Called when a level callback is triggered */
 		void OnLevelCallback(Actors::ActorBase* initiator, std::uint8_t* eventParams);
+		/**
+		 * @brief Returns the tick that will run next, see `jjGameTicks`
+		 *
+		 * It's counted by every machine on its own, see also @ref PlayerScriptSandbox::AddMove().
+		 */
+		std::int32_t GetNextTick() const {
+			return _onLevelUpdateLastFrame;
+		}
+		/**
+		 * @brief Returns the sandbox that repeats the script for a player of another machine, it's created if needed
+		 *
+		 * @param player	Player on the server
+		 * @param ownerId	ID of the client the player belongs to, another one starts from the beginning
+		 *
+		 * Returns `nullptr` if the script can't be repeated, see @ref PlayerScriptSandbox.
+		 */
+		PlayerScriptSandbox* GetPlayerSandbox(Actors::Player* player, std::uint64_t ownerId);
+		/** @brief Runs all sandboxes for what happened since the last time, must be called once per frame if any is used */
+		void UpdatePlayerSandboxes(std::uint64_t nowMs);
+		/** @brief Adds a packet the server sent to a client to the sandbox of its player, if there is any */
+		void AddPacketToSandbox(std::uint64_t ownerId, ArrayView<const std::uint8_t> data);
+		/** @brief Adds a change of a trigger the server told a client about to the sandbox of its player, if there is any */
+		void AddTriggerToSandbox(std::uint64_t ownerId, std::uint8_t triggerId, bool state);
+		/** @brief Returns `true` while a sandbox runs, nothing of the level may be changed then */
+		bool IsInSandbox() const {
+			return (_activeSandbox != nullptr);
+		}
 		/** @brief Called when a part of viewport or HUD is drawn */
 		bool OnDraw(UI::HUD* hud, Actors::Player* player, const Rectf& view, DrawType type);
 		/** @brief Returns the seconds left on the timer a script started for a player (`jjPLAYER::timerStart()`), `false` if it's stopped */
@@ -951,10 +986,13 @@ namespace Jazz2::Scripting
 		void OnPlayerDied(Actors::Player* player, Actors::ActorBase* collider);
 
 	protected:
+		void OnContextRequested(asIScriptContext* ctx) override;
+		void OnContextReturned(asIScriptContext* ctx) override;
 		String OnProcessInclude(StringView includePath, StringView scriptPath) override;
 		void OnProcessPragma(StringView content, ScriptContextType& contextType) override;
 		bool OnReadScript(StringView absolutePath, String& content) override;
 		void OnScriptSectionAdded(StringView content) override;
+		void OnScriptStopped() override;
 		void OnAddGameSections(ScriptBuildInput& input) override;
 #if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
 		String OnFindOriginalFile(StringView absolutePath) override;
@@ -973,13 +1011,13 @@ namespace Jazz2::Scripting
 		// a checkpoint when a player dies), so the ticks of the scripts go on (see GetGameTick())
 		mutable float _lastElapsedFrames = 0.0f;
 		mutable float _rolledBackFrames = 0.0f;
-		// The water level `jjSetWaterLevel()` asked for without `instant`, -1 for none, how fast the water gets there in
-		// pixels per tick and the tick it moved in last (see UpdateWaterLevel())
-		float _waterTarget = -1.0f;
-		float _waterChangeSpeed = 1.0f;
+		// The tick the water moved in last (see UpdateWaterLevel())
 		std::int32_t _waterTick = -1;
 		// The layer number `jjWaterLayer` puts the water in front of (see LevelHandler::SetWaterLayer())
 		std::int32_t _waterLayer = 1;
+		// Whether the layer above and `_maxResolution` still have to be given to the level, see ApplyViewChanges()
+		bool _waterLayerPending = false;
+		bool _maxResolutionPending = false;
 
 		// `WATERLIGHT::wl` of JJ2+
 		static constexpr std::int32_t LegacyWaterLightingNone = 0;
@@ -1016,6 +1054,9 @@ namespace Jazz2::Scripting
 		asIScriptFunction* _onObjectHit = nullptr;
 		// The same for the classes of behaviors, see GetBehaviorMethods()
 		HashMap<asITypeInfo*, BehaviorMethods> _behaviorMethods;
+		// What the drawing hooks get, always the same ones, because a script can keep their handles
+		std::unique_ptr<Legacy::jjCANVAS> _hookCanvas;
+		std::unique_ptr<Legacy::jjPLAYERDRAW> _hookPlayerDraw;
 		// The draws of the canvases of the HUD drawn last and the frame of it, see jjCANVAS::NextLayer()
 		std::uint32_t _canvasFrame = UINT32_MAX;
 		UI::HUD* _canvasHud = nullptr;
@@ -1023,6 +1064,15 @@ namespace Jazz2::Scripting
 		HashMap<std::int32_t, asITypeInfo*> _eventTypeToTypeInfo;
 		BitArray _enabledCallbacks;
 		HashMap<std::uint8_t, std::unique_ptr<jjPLAYER>> _playerBackingStore;
+		// See GetPlayerSandbox(), by the index of the player
+		HashMap<std::uint8_t, std::unique_ptr<PlayerScriptSandbox>> _playerSandboxes;
+		PlayerScriptSandbox* _activeSandbox = nullptr;
+		Array<std::uint8_t> _sandboxBytecode;
+		std::uint32_t _sandboxRevision = 0;
+		// Time the sandboxes take in a frame on average
+		float _sandboxFrameMs = 0.0f;
+		// The script can't be repeated at all, or it takes too long
+		bool _areSandboxesDisabled = false;
 		// On a client, `jjPlayers` of the players of other machines, read from their actors (see jjPLAYER::GetRemoteActor())
 		HashMap<std::uint8_t, std::unique_ptr<jjPLAYER>> _remotePlayerBackingStore;
 		// How many behaviors of objects are running, a player's speed they set moves the player from the next tick
@@ -1279,6 +1329,8 @@ namespace Jazz2::Scripting
 		std::uint8_t _sceneryObjectsMask = 0;
 		// The script deals with scenery objects (looks them up, kills them), all scenery gets one then (see OnScriptSectionAdded())
 		bool _scriptUsesScenery = false;
+		// The script calls jjPLAYER::fireBullet(), only then the shots of a client can come from it (see OnScriptSectionAdded())
+		bool _scriptFiresBullets = false;
 		// A boss came into the level while the script had the boss active, it's activated in the next update
 		bool _pendingBossActivation = false;
 		// Objects of the game to be made the objects of other events, by their object IDs (see SwapActor()), and the one being
@@ -1371,6 +1423,9 @@ namespace Jazz2::Scripting
 		void SyncLayerProperties();
 		// Sets jjResolutionWidth/Height and jjSubscreenWidth/Height to the size of the view, every frame
 		void UpdateViewSize();
+		// Gives the level the layer of the water and the largest view a script asked for. The views can be set up again by that, so
+		// unless it's between frames, it waits for the next one if a hook or a behavior asked for it
+		void ApplyViewChanges(bool isBetweenFrames);
 		// Sets jjGameMode and jjGameCustom to the multiplayer game mode, every frame
 		void UpdateGameMode();
 		// Control points of Domination as jjControlPoints shows them
@@ -1386,9 +1441,6 @@ namespace Jazz2::Scripting
 		// map, read from the file on first use (Data stays null if it can't be)
 		struct ScriptTileSetPixels {
 			std::unique_ptr<Formats::TileSetData> Data;
-			// The colors the 8-bit tiles of a part added as true color tiles are in (see AddTrueColorTilesFromTileSet()),
-			// they're made true color tiles of `Data` once it's read
-			std::unique_ptr<std::uint32_t[]> TrueColorPalette;
 			bool Loaded = false;
 		};
 		SmallVector<ScriptTileSetPixels, 0> _tileSetPixels;
@@ -1541,7 +1593,8 @@ namespace Jazz2::Scripting
 		LevelScriptLoader(const LevelScriptLoader&) = delete;
 		LevelScriptLoader& operator=(const LevelScriptLoader&) = delete;
 
-		Actors::ActorBase* CreateActorInstance(StringView typeName);
+		// Makes an actor of a class derived from ActorBase, returns nullptr for other classes and if its constructor failed
+		std::shared_ptr<Actors::ActorBase> CreateActorInstance(asITypeInfo* typeInfo);
 
 		static void RegisterBuiltInFunctions(asIScriptEngine* engine);
 		void RegisterLegacyFunctions(asIScriptEngine* engine);

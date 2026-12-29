@@ -99,6 +99,8 @@ namespace Jazz2
 		 * there is nothing to draw them (a server). Objects then draw their sprites instead.
 		 */
 		virtual Effects::EffectSystem* GetEffects() = 0;
+		/** @brief Returns `true` if a position of the level is seen by any local player, or could be soon */
+		virtual bool IsNearView(Vector2f pos) const = 0;
 
 		/** @brief Return current difficulty */
 		virtual GameDifficulty GetDifficulty() const = 0;
@@ -146,6 +148,8 @@ namespace Jazz2
 		 * health synchronized from the server instead of reading the local boss actor.
 		 */
 		virtual bool GetActiveBossHealth(std::int32_t& health, std::int32_t& maxHealth) const = 0;
+		/** @brief Returns `true` from the moment a boss was activated until its fight is over, not known on a client of an online session */
+		virtual bool IsBossActive() const = 0;
 
 		/** @brief Returns list of actors (objects) */
 		virtual ArrayView<const std::shared_ptr<Actors::ActorBase>> GetActors() const = 0;
@@ -247,6 +251,8 @@ namespace Jazz2
 		virtual void HandleLevelChange(LevelInitialization&& levelInit) = 0;
 		/** @brief Called when the game is over */
 		virtual void HandleGameOver(Actors::Player* player) = 0;
+		/** @brief Returns `true` if cheats are enabled for the specified player, `nullptr` refers to the local console */
+		virtual bool IsCheatingAllowed(Actors::Player* player) = 0;
 		/** @brief Called when a player dies */
 		virtual bool HandlePlayerDied(Actors::Player* player) = 0;
 		/** @brief Called when a player warps */
@@ -255,8 +261,11 @@ namespace Jazz2
 		 * @brief Called after a server-side force/knockback is applied to a player
 		 *
 		 * Allows the change to be synchronized to the owning client in a non-local session.
+		 *
+		 * @param player            Player that was pushed
+		 * @param controlLossTime   Frames the player can't steer for, see @ref Actors::Player::ThrowAway()
 		 */
-		virtual void HandlePlayerPushed(Actors::Player* player) = 0;
+		virtual void HandlePlayerPushed(Actors::Player* player, float controlLossTime = 0.0f) = 0;
 		/** @brief Called when a player fires a weapon, returns `true` if its shots were fired by something else (a level script) */
 		virtual bool HandlePlayerFire(Actors::Player* player, WeaponType weaponType) = 0;
 		/** @brief Returns what the level makes of a weapon (see @ref Formats::WeaponsChunk) */
@@ -282,7 +291,7 @@ namespace Jazz2
 			return false;
 		}
 		/** @brief Called when an object creates a sprite debris */
-		virtual void HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity) = 0;
+		virtual void HandleCreateSpriteDebris(const Actors::ActorBase* self, AnimState state, std::int32_t count, float elasticity, bool vanishAtRest) = 0;
 		/**
 		 * @brief Called when an object creates a one-shot procedural effect
 		 *

@@ -44,6 +44,8 @@ namespace Jazz2::Actors::Multiplayer
 		float _lastAttackerTimeout;
 		/** @brief Whether the player can currently take damage */
 		bool _canTakeDamage;
+		/** @brief How long the player can't take damage, it's limited, because it's the client that ends it */
+		float _untouchableTime;
 		/** @brief Whether the player has just warped (consumed once by the outgoing broadcast to flag interpolation reset) */
 		bool _justWarped;
 		/** @brief Remaining cooldown before this player can be bumped by another player again */
@@ -54,8 +56,11 @@ namespace Jazz2::Actors::Multiplayer
 		bool _sugarRushLastSent;
 		/** @brief Gems the next hit takes in Treasure Hunt, as the weapon of the shot says (see @ref WeaponOptions::GemsLost) */
 		std::int32_t _gemsLostOnHit;
+		/** @brief Health the player gets when it's back from the current death, 0 for all of it */
+		std::int32_t _respawnHealth;
 
 		void OnUpdate(float timeMult) override;
+		std::int32_t GetHealthLimit() const override;
 
 		/** @brief Returns `true` if the player is currently performing a damaging move */
 		bool IsAttacking() const;

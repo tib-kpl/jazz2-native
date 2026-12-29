@@ -2,12 +2,17 @@
 
 #if defined(WITH_ANGELSCRIPT) || defined(DOXYGEN_GENERATING_OUTPUT)
 
+#include "PlayerMoveAnalyzer.h"
 #include "../../Main.h"
 #include "../../nCine/Base/HashMap.h"
 #include "../../nCine/Base/TimeStamp.h"
 
 #include <angelscript.h>
 
+#include <atomic>
+#include <memory>
+
+#include <Containers/Array.h>
 #include <Containers/SmallVector.h>
 #include <Containers/String.h>
 #include <Containers/StringView.h>
@@ -168,6 +173,8 @@ namespace Jazz2::Scripting
 			}
 			return static_cast<T*>(_lastOwner);
 		}
+		/** @brief Logs the exception a call of a script ended with, only a few times for each line of the script */
+		static void LogException(asIScriptContext* ctx);
 
 		ScriptLoader();
 		virtual ~ScriptLoader();
@@ -208,6 +215,20 @@ namespace Jazz2::Scripting
 		/** @brief Returns a path for comparisons, real and absolute with forward slashes, without letter case on Windows and Apple */
 		static String NormalizePath(StringView path);
 
+		/**
+		 * @brief Returns how the script can influence the movement of players
+		 *
+		 * Decided from the compiled code, so it includes also calls the script never gets to. Used by the anti-cheat of
+		 * a server, see @ref PlayerMoveAnalyzer.
+		 */
+		const PlayerMoves& GetPlayerMoves() const {
+			return _playerMoves;
+		}
+		/** @brief Returns a number that changes with @ref GetPlayerMoves(), the script can be reloaded */
+		std::uint32_t GetPlayerMovesRevision() const {
+			return _playerMovesRevision;
+		}
+
 	protected:
 		/**
 		 * @brief Reads a script file and the files it includes, preprocessed, into @p input
@@ -220,6 +241,8 @@ namespace Jazz2::Scripting
 		bool AddScriptSection(const char* name, StringView code);
 		/** @brief Builds the main module from @p input and extracts metadata, the sections of the game are added to it first */
 		ScriptBuildResult Build(ScriptBuildInput& input);
+		/** @brief Returns the compiled code of the main module, which can be loaded into another one, or an empty array */
+		Array<std::uint8_t> SaveMainModule() const;
 		/** @brief Sets context type */
 		void SetContextType(ScriptContextType value);
 
@@ -242,6 +265,10 @@ namespace Jazz2::Scripting
 		virtual bool OnReadScript(StringView absolutePath, String& content);
 		/** @brief Called with the preprocessed text of each script file just before it's collected */
 		virtual void OnScriptSectionAdded(StringView content) {}
+		/** @brief Called when a context is taken for a call of a script */
+		virtual void OnContextRequested(asIScriptContext* ctx) {}
+		/** @brief Called when a context isn't needed anymore */
+		virtual void OnContextReturned(asIScriptContext* ctx) {}
 		/** @brief Adds the code the game declares for the context of @p input into its sections, called on every build */
 		virtual void OnAddGameSections(ScriptBuildInput& input) {}
 #if defined(WITH_ANGELSCRIPT_HOT_RELOAD) || defined(DOXYGEN_GENERATING_OUTPUT)
@@ -251,6 +278,28 @@ namespace Jazz2::Scripting
 
 		/** @brief Creates a relative path */
 		static String MakeRelativePath(StringView path, StringView relativeToFile);
+
+		/**
+		 * @brief Sets how long one call of the script can take, in seconds
+		 *
+		 * A script that takes longer (an endless loop) is stopped for good, all its functions end at their start then,
+		 * and @ref OnScriptStopped() is called. The running script isn't slowed down, a thread only looks at it once
+		 * a second. Not measured while the script is debugged. Does nothing without `WITH_THREADS`.
+		 */
+		void SetTimeLimit(std::uint32_t seconds);
+		/** @brief Measures the time limit from the beginning again, for more calls of the script made with one context */
+		void RestartTimeLimit()
+		{
+#if defined(WITH_THREADS)
+			if (_contextDepth == 1) {
+				_callSerial.store(_callSerial.load(std::memory_order_relaxed) + 2, std::memory_order_relaxed);
+			}
+#endif
+		}
+		/** @brief Ends all functions of the script at their start from now on, also destructors of its objects */
+		void StopScript();
+		/** @brief Called once the script was stopped, because it exceeded the limit set by @ref SetTimeLimit() */
+		virtual void OnScriptStopped() {}
 
 		/** @brief Collects the messages of the compiler into @p sink too, `nullptr` stops it */
 		void SetMessageSink(SmallVectorImpl<ScriptMessage>* sink);
@@ -276,6 +325,9 @@ namespace Jazz2::Scripting
 #endif
 
 	private:
+		/** @brief Updates the value returned by @ref GetPlayerMoves() after the main module was built */
+		void UpdatePlayerMoves();
+
 		enum class MetadataType {
 			Unknown,
 			Type,
@@ -316,6 +368,17 @@ namespace Jazz2::Scripting
 		asIScriptModule* _module;
 		ScriptContextType _scriptContextType;
 		SmallVector<asIScriptContext*, 4> _contextPool;
+#if defined(WITH_THREADS)
+		struct Watchdog;
+		// Stops the script when it runs for too long, see SetTimeLimit()
+		std::unique_ptr<Watchdog> _watchdog;
+		// Changes with every outermost call of the script, odd while it runs
+		std::atomic<std::uint32_t> _callSerial;
+		// Nesting of the requested contexts
+		std::uint32_t _contextDepth;
+		std::atomic<bool> _timeLimitExceeded;
+		bool _stopReported;
+#endif
 		// Nesting of the contexts being timed for the performance overlay, only the outermost one is measured
 		std::uint32_t _timedContextDepth;
 		TimeStamp _timedContextStart;
@@ -332,8 +395,15 @@ namespace Jazz2::Scripting
 		HashMap<std::int32_t, Array<String>> _varMetadataMap;
 		HashMap<std::int32_t, ClassMetadata> _classMetadataMap;
 		SmallVectorImpl<ScriptMessage>* _messageSink;
+		std::uint32_t _messageCount;
+		// Number of exceptions by the function and the line, see LogException()
+		HashMap<std::uint64_t, std::uint32_t> _exceptionCounts;
 		// The input Collect() reads the files into
 		ScriptBuildInput* _collecting;
+		std::int32_t _includeDepth;
+		// See GetPlayerMoves()
+		PlayerMoves _playerMoves;
+		std::uint32_t _playerMovesRevision;
 #if defined(WITH_ANGELSCRIPT_HOT_RELOAD)
 		// What the main module was collected from, HotReload() collects it again
 		String _collectedPath;
@@ -359,6 +429,8 @@ namespace Jazz2::Scripting
 #if defined(WITH_ANGELSCRIPT_HOT_RELOAD) && defined(DEATH_TARGET_WINDOWS) && !defined(DEATH_TARGET_WINDOWS_RT)
 		void CloseWatchNotifications();
 #endif
+		// Returns the class and the length of the token at a position, nothing at the end of the script
+		asETokenClass ParseToken(StringView scriptContent, std::int32_t pos, asUINT& len) const;
 		std::int32_t ExcludeCode(String& scriptContent, std::int32_t pos);
 		std::int32_t SkipStatement(String& scriptContent, std::int32_t pos);
 		std::int32_t ExtractMetadata(MutableStringView scriptContent, std::int32_t pos, SmallVectorImpl<String>& metadata);
@@ -366,6 +438,9 @@ namespace Jazz2::Scripting
 
 		static asIScriptContext* RequestContextCallback(asIScriptEngine* engine, void* param);
 		static void ReturnContextCallback(asIScriptEngine* engine, asIScriptContext* ctx, void* param);
+#if defined(WITH_THREADS)
+		void ReportStopped(asIScriptContext* ctx);
+#endif
 
 		void Message(const asSMessageInfo& msg);
 	};

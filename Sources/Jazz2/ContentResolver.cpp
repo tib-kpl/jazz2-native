@@ -35,6 +35,10 @@
 
 #if defined(WITH_DOS)
 #	include "../nCine/Backends/Dos/DosPlatform.h"
+#elif defined(DEATH_TARGET_XBOX)
+#	include "../nCine/Backends/Xbox/XboxPlatform.h"
+#elif defined(DEATH_TARGET_XBOX360)
+#	include "../nCine/Backends/Xenon/XenonPlatform.h"
 #endif
 #if defined(DEATH_TARGET_ANDROID)
 #	include "../nCine/Backends/Android/AndroidJniHelper.h"
@@ -47,22 +51,22 @@
 #include <cstdlib>
 
 #include <Containers/StringConcatenable.h>
-#include <Containers/StringStlView.h>
 #include <Containers/StringUtils.h>
+#include <Core/Json/JsonDocument.h>
 #include <IO/MemoryStream.h>
 #include <IO/Compression/DeflateStream.h>
 
-#include <jsoncpp/json.h>
 #include <new>
 
 using namespace Death::IO::Compression;
+using namespace Death::Json;
 using namespace Jazz2::Tiles;
 
-static Vector2i GetVector2iFromJson(const Json::Value& value, Vector2i defaultValue = Vector2i::Zero)
+static Vector2i GetVector2iFromJson(JsonElement value, Vector2i defaultValue = Vector2i::Zero)
 {
-	if (value.isArray()) {
+	if (value.IsArray()) {
 		std::int64_t x = 0, y = 0;
-		if (value[0].get(x) == Json::SUCCESS && value[1].get(y) == Json::SUCCESS) {
+		if (value[0].TryGet(x) && value[1].TryGet(y)) {
 			return Vector2i((std::int32_t)x, (std::int32_t)y);
 		}
 	}
@@ -191,7 +195,7 @@ namespace Jazz2
 		}
 	}
 
-#if defined(DEATH_TARGET_PS2) || defined(DEATH_TARGET_GAMECUBE)
+#if defined(DEATH_TARGET_PS2) || defined(DEATH_TARGET_GAMECUBE) || defined(DEATH_TARGET_XBOX) || defined(DEATH_TARGET_XBOX360)
 	StringView ContentResolver::GetWritablePath() const
 	{
 		return StringView(_writablePath);
@@ -248,6 +252,11 @@ namespace Jazz2
 		// Packed inside the VPK, so it's part of the application's own read-only directory
 		// ("ux0:/app/<titleid>/", which the firmware mounts as "app0:")
 		return "app0:/Content/"_s;
+#elif defined(DEATH_TARGET_XBOX)
+		// The directory of the executable, on a disc or on the hard disk, is always mounted as "D:"
+		return "D:/Content/"_s;
+#elif defined(DEATH_TARGET_XBOX360)
+		return _contentPath;
 #elif defined(DEATH_TARGET_WINDOWS)
 		return "Content\\"_s;
 #else
@@ -444,6 +453,8 @@ namespace Jazz2
 		return "ms0:/PSP/GAME/Jazz2/Cache/"_s;
 #elif defined(DEATH_TARGET_VITA)
 		return "ux0:/data/jazz2/Cache/"_s;
+#elif defined(DEATH_TARGET_XBOX) || defined(DEATH_TARGET_XBOX360)
+		return _cachePath;
 #elif defined(DEATH_TARGET_WINDOWS)
 		return "Cache\\"_s;
 #else
@@ -478,6 +489,8 @@ namespace Jazz2
 		return "ms0:/PSP/GAME/Jazz2/Source/"_s;
 #elif defined(DEATH_TARGET_VITA)
 		return "ux0:/data/jazz2/Source/"_s;
+#elif defined(DEATH_TARGET_XBOX) || defined(DEATH_TARGET_XBOX360)
+		return _sourcePath;
 #elif defined(DEATH_TARGET_WINDOWS)
 		return "Source\\"_s;
 #else
@@ -703,6 +716,19 @@ namespace Jazz2
 			_cachePath = fs::CombinePath(appData, "Cache\\"_s);
 		}
 		_contentPath = "Content\\"_s;
+#elif defined(DEATH_TARGET_XBOX360)
+		_writablePath = nCine::Backends::XenonPlatform::GetRootDirectory();
+		_contentPath = _writablePath + "Content/"_s;
+		_sourcePath = _writablePath + "Source/"_s;
+		_cachePath = _writablePath + "Cache/"_s;
+		LOGI("Running from \"{}\"", _writablePath);
+#elif defined(DEATH_TARGET_XBOX)
+		// The original files and the cache can be on the disc too, otherwise they are on the hard disk, where the
+		// cache has to be if it's going to be created by the game
+		_writablePath = nCine::Backends::XboxPlatform::GetWritableDirectory();
+		_sourcePath = (fs::DirectoryExists("D:/Source"_s) ? "D:/"_s : StringView(_writablePath)) + "Source/"_s;
+		_cachePath = (fs::DirectoryExists("D:/Cache"_s) ? "D:/"_s : StringView(_writablePath)) + "Cache/"_s;
+		LOGI("Running from the {}, writable directory is \"{}\"", (nCine::Backends::XboxPlatform::IsRunningFromDisc() ? "disc"_s : "hard disk"_s), _writablePath);
 #elif defined(WITH_PS2)
 		// The game boots either from a disc or from removable storage - a USB stick, or an SD card in an
 		// MX4SIO adapter - which is how most of these consoles are loaded today. The disc is preferred and
@@ -1394,6 +1420,11 @@ namespace Jazz2
 			return it->second.get();
 		}
 
+		// A level, a script or a server can name it too
+		if (!Formats::LevelFile::IsSafeTileSetPath(path)) {
+			return nullptr;
+		}
+
 		// Try to load it
 		auto s = OpenContentFile(fs::CombinePath("Metadata"_s, String(pathNormalized + ".res"_s)));
 		auto fileSize = s->GetSize();
@@ -1405,8 +1436,8 @@ namespace Jazz2
 			return nullptr;
 		}
 
-		auto buffer = std::make_unique<char[]>(fileSize);
-		s->Read(buffer.get(), fileSize);
+		String buffer{NoInit, std::size_t(fileSize)};
+		s->Read(buffer.data(), fileSize);
 
 		bool multipleAnimsNoStatesWarning = false;
 
@@ -1416,11 +1447,10 @@ namespace Jazz2
 		metadata->CacheKey = Death::move(cacheKey);
 		metadata->Flags |= MetadataFlags::Referenced;
 
-		Json::CharReaderBuilder builder;
-		auto reader = std::unique_ptr<Json::CharReader>(builder.newCharReader());
-		Json::Value doc; std::string errors;
-		if (reader->parse(buffer.get(), buffer.get() + fileSize, &doc, &errors)) {
-			metadata->BoundingBox = GetVector2iFromJson(doc["BoundingBox"], Vector2i(InvalidValue, InvalidValue));
+		JsonDocument document;
+		if (document.Parse(Death::move(buffer), JsonReadFlags::Relaxed)) {
+			JsonElement doc = document;
+			metadata->BoundingBox = GetVector2iFromJson(doc["BoundingBox"_s], Vector2i(InvalidValue, InvalidValue));
 
 			// A file can declare all of its animations deferred at once, and any single entry can opt in or out
 			// of it (see the deferred animations section of `Metadata`)
@@ -1438,21 +1468,31 @@ namespace Jazz2
 			constexpr bool deferredByDefault = true;
 #else
 			bool deferredByDefault = false;
-			doc["Deferred"].get(deferredByDefault);
+			doc.TryGet("Deferred"_s, deferredByDefault);
 #endif
 
-			const auto& animations = doc["Animations"];
-			if (animations.isObject()) {
-				std::size_t count = animations.getMemberCount();
+			JsonElement animations = doc["Animations"_s];
+			if (animations.IsObject()) {
+				std::size_t count = animations.Size();
 				metadata->Animations.reserve(count);
 				if (deferredByDefault) {
 					metadata->DeferredAnimations.reserve(count);
 				}
 
-				for (auto it = animations.begin(); it != animations.end(); ++it) {
-					// TODO: Keys are not used
-					std::string_view assetPath;
-					if ((*it)["Path"].get(assetPath) != Json::SUCCESS || assetPath.empty()) {
+				// Sorted by name, the first sprite gives the bounding box if the file doesn't provide it
+				SmallVector<JsonMember, 0> sortedAnimations;
+				sortedAnimations.reserve(count);
+				for (JsonMember member : animations.GetMembers()) {
+					sortedAnimations.push_back(member);
+				}
+				nCine::sort(sortedAnimations.begin(), sortedAnimations.end(), [](const JsonMember& a, const JsonMember& b) {
+					return (a.Name < b.Name);
+				});
+
+				for (const JsonMember& member : sortedAnimations) {
+					JsonElement item = member.Value;
+					StringView assetPath = item.GetString("Path"_s);
+					if (assetPath.empty()) {
 						continue;
 					}
 
@@ -1465,7 +1505,7 @@ namespace Jazz2
 					bool keepIndexed = true;
 
 					std::int64_t flags;
-					if ((*it)["Flags"].get(flags) == Json::SUCCESS) {
+					if (item.TryGet("Flags"_s, flags)) {
 						if ((flags & 0x01) == 0x01) {
 							graphics.LoopMode = AnimationLoopMode::Once;
 						}
@@ -1475,7 +1515,7 @@ namespace Jazz2
 					}
 
 					std::int64_t paletteOffset;
-					if ((*it)["PaletteOffset"].get(paletteOffset) != Json::SUCCESS || paletteOffset < 0) {
+					if (!item.TryGet("PaletteOffset"_s, paletteOffset) || paletteOffset < 0) {
 						paletteOffset = 0;
 					}
 					// Remember the palette offset so the renderer/manual draws sample the right palette region for
@@ -1483,21 +1523,21 @@ namespace Jazz2
 					graphics.PaletteOffset = (std::uint16_t)paletteOffset;
 
 					std::int64_t frameOffset;
-					if ((*it)["FrameOffset"].get(frameOffset) != Json::SUCCESS) {
+					if (!item.TryGet("FrameOffset"_s, frameOffset)) {
 						frameOffset = 0;
 					}
 					graphics.FrameOffset = (std::int32_t)frameOffset;
 
 					std::int64_t frameCount = 0;
-					bool hasFrameCount = ((*it)["FrameCount"].get(frameCount) == Json::SUCCESS);
+					bool hasFrameCount = item.TryGet("FrameCount"_s, frameCount);
 
 					// TODO: Use AnimDuration instead
 					double frameRate = 0;
-					bool hasAnimDuration = ((*it)["FrameRate"].get(frameRate) == Json::SUCCESS);
+					bool hasAnimDuration = item.TryGet("FrameRate"_s, frameRate);
 					float animDuration = (hasAnimDuration && frameRate > 0 ? (1.0f / (float)frameRate) * 5.0f : -1.0f);
 
 					bool deferred = deferredByDefault;
-					(*it)["Deferred"].get(deferred);
+					item.TryGet("Deferred"_s, deferred);
 
 					// The index has to stay addressable by GraphicResource::DeferredIndex - a metadata that
 					// describes more animations than that just loads the rest the usual way
@@ -1548,11 +1588,11 @@ namespace Jazz2
 						}
 					}
 
-					const auto& states = (*it)["States"];
-					if (states.isArray()) {
-						for (const auto& stateItem : states) {
+					JsonElement states = item["States"_s];
+					if (states.IsArray()) {
+						for (JsonElement stateItem : states.GetElements()) {
 							std::int64_t state;
-							if (stateItem.get(state) == Json::SUCCESS) {
+							if (stateItem.TryGet(state)) {
 #if defined(DEATH_DEBUG)
 								// Additional checks only for Debug configuration
 								for (const auto& anim : metadata->Animations) {
@@ -1581,15 +1621,13 @@ namespace Jazz2
 				nCine::sort(metadata->Animations.begin(), metadata->Animations.end());
 			}
 
-			const auto& sounds = doc["Sounds"];
-			if (sounds.isObject()) {
-				std::size_t count = sounds.getMemberCount();
-				metadata->Sounds.reserve(count);
+			JsonElement sounds = doc["Sounds"_s];
+			if (sounds.IsObject()) {
+				metadata->Sounds.reserve(sounds.Size());
 
-				for (auto it = sounds.begin(); it != sounds.end(); ++it) {
-					std::string_view key = it.memberName();
-					const auto& assetPaths = (*it)["Paths"];
-					if (key.empty() || !assetPaths.isArray() || assetPaths.empty()) {
+				for (JsonMember member : sounds.GetMembers()) {
+					JsonElement assetPaths = member.Value["Paths"_s];
+					if (member.Name.empty() || !assetPaths.IsArray() || assetPaths.IsEmpty()) {
 						continue;
 					}
 
@@ -1597,9 +1635,9 @@ namespace Jazz2
 #if defined(WITH_AUDIO)
 					// Don't load sounds in headless mode
 					if (!_isHeadless) {
-						for (auto assetPathItem : assetPaths) {
-							std::string_view assetPath;
-							if (assetPathItem.get(assetPath) == Json::SUCCESS && !assetPath.empty()) {
+						for (JsonElement assetPathItem : assetPaths.GetElements()) {
+							StringView assetPath = assetPathItem.AsString();
+							if (!assetPath.empty()) {
 								sound.Paths.push_back(fs::ToNativeSeparators(assetPath));
 							}
 						}
@@ -1612,7 +1650,7 @@ namespace Jazz2
 						}
 					}
 #endif
-					metadata->Sounds.emplace(key, Death::move(sound));
+					metadata->Sounds.emplace(member.Name, Death::move(sound));
 				}
 			}
 		}
@@ -1793,6 +1831,10 @@ namespace Jazz2
 			return it->second.get();
 		}
 
+		if (!Formats::LevelFile::IsSafeTileSetPath(path)) {
+			return nullptr;
+		}
+
 		if (fs::GetExtension(pathNormalized) == "aura"_s) {
 			return RequestGraphicsAura(pathNormalized, paletteOffset, keepIndexed);
 		}
@@ -1807,14 +1849,13 @@ namespace Jazz2
 			return nullptr;
 		}
 
-		auto buffer = std::make_unique<char[]>(fileSize);
-		s->Read(buffer.get(), fileSize);
+		String buffer{NoInit, std::size_t(fileSize)};
+		s->Read(buffer.data(), fileSize);
 		s->Dispose();
 
-		Json::CharReaderBuilder builder;
-		auto reader = std::unique_ptr<Json::CharReader>(builder.newCharReader());
-		Json::Value doc; std::string errors;
-		if (reader->parse(buffer.get(), buffer.get() + fileSize, &doc, &errors)) {
+		JsonDocument document;
+		if (document.Parse(Death::move(buffer), JsonReadFlags::Relaxed)) {
+			JsonElement doc = document;
 			// Try to load it
 			std::unique_ptr<GenericGraphicResource> graphics = std::make_unique<GenericGraphicResource>();
 			graphics->Flags |= GenericGraphicResourceFlags::Referenced;
@@ -1835,7 +1876,7 @@ namespace Jazz2
 				bool needsMask = true;
 
 				std::int64_t flags;
-				if (doc["Flags"].get(flags) == Json::SUCCESS) {
+				if (doc.TryGet("Flags"_s, flags)) {
 					// Palette already applied, keep as is
 					if ((flags & 0x01) != 0x01) {
 						palette = nullptr;
@@ -1898,24 +1939,17 @@ namespace Jazz2
 					graphics->TextureDiffuse->SetMagFiltering(linearSampling ? SamplerFilter::Linear : SamplerFilter::Nearest);
 				}
 
-				double animDuration;
-				if (doc["Duration"].get(animDuration) != Json::SUCCESS) {
-					animDuration = 0.0;
-				}
+				double animDuration = doc.GetDouble("Duration"_s);
 				graphics->AnimDuration = (float)animDuration;
 
-				std::int64_t frameCount;
-				if (doc["FrameCount"].get(frameCount) != Json::SUCCESS) {
-					frameCount = 0;
-				}
-				graphics->FrameCount = (std::int32_t)frameCount;
+				graphics->FrameCount = (std::int32_t)doc.GetInt64("FrameCount"_s);
 
-				graphics->FrameDimensions = GetVector2iFromJson(doc["FrameSize"]);
-				graphics->FrameConfiguration = GetVector2iFromJson(doc["FrameConfiguration"]);
+				graphics->FrameDimensions = GetVector2iFromJson(doc["FrameSize"_s]);
+				graphics->FrameConfiguration = GetVector2iFromJson(doc["FrameConfiguration"_s]);
 				
-				graphics->Hotspot = GetVector2iFromJson(doc["Hotspot"]);
-				graphics->Coldspot = GetVector2iFromJson(doc["Coldspot"], Vector2i(InvalidValue, InvalidValue));
-				graphics->Gunspot = GetVector2iFromJson(doc["Gunspot"], Vector2i(InvalidValue, InvalidValue));
+				graphics->Hotspot = GetVector2iFromJson(doc["Hotspot"_s]);
+				graphics->Coldspot = GetVector2iFromJson(doc["Coldspot"_s], Vector2i(InvalidValue, InvalidValue));
+				graphics->Gunspot = GetVector2iFromJson(doc["Gunspot"_s], Vector2i(InvalidValue, InvalidValue));
 
 #if defined(DEATH_DEBUG)
 				MigrateGraphics(pathNormalized);
@@ -2180,10 +2214,17 @@ namespace Jazz2
 				rect.OffsetY = s.ReadValueAsLE<std::int16_t>();
 			}
 		} else {
+			if (frameDimensionsX > UINT16_MAX || frameDimensionsY > UINT16_MAX) {
+				return false;
+			}
 			header.Width = frameDimensionsX * frameConfigurationX;
 			header.Height = frameDimensionsY * frameConfigurationY;
 		}
-		return true;
+
+		// Buffers are sized by these in 32 bits, and the decoder writes at least a byte for each pixel
+		constexpr std::uint32_t MaxSize = 16384;
+		return ((header.ChannelCount == 1 || header.ChannelCount == 2 || header.ChannelCount == 4) &&
+			header.Width > 0 && header.Width <= MaxSize && header.Height > 0 && header.Height <= MaxSize);
 	}
 
 	bool ContentResolver::ReadSpriteSheet(StringView path, SpriteSheet& sheet, bool withPixels)
@@ -3066,6 +3107,11 @@ namespace Jazz2
 
 	bool ContentResolver::LevelExists(StringView levelName)
 	{
+		// The name can come from an admin of the server, a network path would contact another computer
+		if (!Formats::LevelFile::IsSafeTileSetPath(levelName)) {
+			return false;
+		}
+
 		// Try user "Content" directory first, then "Content" directory and "Cache" directory
 		String resolvedName = ResolveLevelName(levelName);
 		auto pathNormalized = fs::ToNativeSeparators(resolvedName);
@@ -3106,6 +3152,10 @@ namespace Jazz2
 
 	bool ContentResolver::TryGetNextLevelName(StringView path, String& nextLevel)
 	{
+		if (!Formats::LevelFile::IsSafeTileSetPath(path)) {
+			return false;
+		}
+
 		// Try user "Content" directory first, then "Content" directory and "Cache" directory, the same way as TryLoadLevel()
 		String resolvedName = ResolveLevelName(path);
 		auto pathNormalized = fs::ToNativeSeparators(resolvedName);
@@ -3142,6 +3192,11 @@ namespace Jazz2
 
 	bool ContentResolver::TryLoadLevel(StringView path, const LevelLoadOptions& options, LevelDescriptor& descriptor)
 	{
+		// A level names the one after it, which could be a file on another computer
+		if (!Formats::LevelFile::IsSafeTileSetPath(path)) {
+			return false;
+		}
+
 		// Try user "Content" directory first, then "Content" directory and "Cache" directory
 		String resolvedName = ResolveLevelName(path);
 		auto pathNormalized = fs::ToNativeSeparators(resolvedName);
@@ -3241,15 +3296,27 @@ namespace Jazz2
 			}
 		}
 		for (const Formats::ExtraTileSetRecord& tileSet : extraTileSets) {
-			// TODO: A true color tile set remapped to an additional palette is used as it is, only an 8-bit one is remapped
-			bool isRemapped = ((tileSet.Flags & Formats::ExtraTileSetRecord::Remapped) != 0 &&
-				(tileSet.Flags & Formats::ExtraTileSetRecord::TrueColor) == 0);
+			const bool isTrueColor = ((tileSet.Flags & Formats::ExtraTileSetRecord::TrueColor) != 0);
+			const bool isRemapped = ((tileSet.Flags & Formats::ExtraTileSetRecord::Remapped) != 0 && !isTrueColor);
 			if ((tileSet.Flags & Formats::ExtraTileSetRecord::Embedded) != 0) {
 				// Tiles of the level itself, not in any tile set file
 				Death::IO::MemoryStream ms(tileSet.Data.data(), std::int64_t(tileSet.Data.size()));
 				descriptor.TileMap->AddTileSet(ms, tileSet.Name, tileSet.Offset, tileSet.Count, isRemapped ? tileSet.Remapping : nullptr);
 			} else {
-				descriptor.TileMap->AddTileSet(tileSet.Name, tileSet.Offset, tileSet.Count, isRemapped ? tileSet.Remapping : nullptr);
+				// The 8-bit tiles of a true color one are in the colors of an additional palette, or of the tile set itself, not of the level
+				std::uint32_t ownPalette[ColorsPerPalette];
+				const std::uint32_t* trueColorPalette = nullptr;
+				if (isTrueColor && (tileSet.Flags & Formats::ExtraTileSetRecord::Remapped) != 0) {
+					if (tileSet.AlternatePalette < additionalPalettes.size()) {
+						trueColorPalette = additionalPalettes[tileSet.AlternatePalette].Colors;
+					}
+				} else if (isTrueColor) {
+					auto s = OpenTileSetFile(tileSet.Name);
+					if (s != nullptr && Formats::TileSetFile::ReadPalette(*s, ownPalette)) {
+						trueColorPalette = ownPalette;
+					}
+				}
+				descriptor.TileMap->AddTileSet(tileSet.Name, tileSet.Offset, tileSet.Count, isRemapped ? tileSet.Remapping : nullptr, trueColorPalette);
 			}
 		}
 
@@ -3293,6 +3360,12 @@ namespace Jazz2
 		if (descriptor.TileMap->HasLoadFailed()) {
 			// Out of memory for a layer: the level cannot be played, and the caller shows why
 			LOGE("Cannot load level \"{}\": Out of memory for its layers", fullPath);
+			return false;
+		}
+		Vector2i levelSize = descriptor.TileMap->GetSize();
+		if (levelSize.X <= 0 || levelSize.Y <= 0) {
+			// Everything counts with it
+			LOGE("Cannot load level \"{}\": The sprite layer is missing", fullPath);
 			return false;
 		}
 
@@ -3360,6 +3433,10 @@ namespace Jazz2
 						descriptor.TileMap->SetLayerIdentity(index, entry.Name, entry.OriginalNumber);
 					}
 				} else if (chunk.Tag == Formats::ScriptDataChunk::Tag) {
+					// A level has only one, every other would add as many texts as the level has again
+					if (!descriptor.ScriptTexts.empty() || !descriptor.SpriteRecolors.empty()) {
+						continue;
+					}
 					auto texts = Formats::ScriptDataChunk::ReadSection(chunk.Data, Formats::ScriptDataChunk::Section::Texts);
 					if (!texts.empty()) {
 						for (std::size_t i = 0; i < descriptor.LevelTexts.size(); i++) {
@@ -3457,6 +3534,10 @@ namespace Jazz2
 
 	std::optional<Episode> ContentResolver::GetEpisode(StringView name, bool withImages)
 	{
+		if (!Formats::LevelFile::IsSafeTileSetPath(name)) {
+			return {};
+		}
+
 		String fullPath = FindContentFile(fs::CombinePath("Episodes"_s, String(name + ".j2e"_s)));
 		if (fullPath.empty()) {
 			return std::nullopt;
@@ -3575,7 +3656,7 @@ namespace Jazz2
 	{
 #if defined(WITH_AUDIO)
 		// Don't load sounds in headless mode
-		if (_isHeadless) {
+		if (_isHeadless || !Formats::LevelFile::IsSafeTileSetPath(path)) {
 			return nullptr;
 		}
 
@@ -4942,14 +5023,13 @@ namespace Jazz2
 			return;
 		}
 
-		auto buffer = std::make_unique<char[]>(fileSize);
-		s->Read(buffer.get(), fileSize);
+		String buffer{NoInit, std::size_t(fileSize)};
+		s->Read(buffer.data(), fileSize);
 		s->Dispose();
 
-		Json::CharReaderBuilder builder;
-		auto reader = std::unique_ptr<Json::CharReader>(builder.newCharReader());
-		Json::Value doc; std::string errors;
-		if (reader->parse(buffer.get(), buffer.get() + fileSize, &doc, &errors)) {
+		JsonDocument document;
+		if (document.Parse(Death::move(buffer), JsonReadFlags::Relaxed)) {
+			JsonElement doc = document;
 			String fullPath = fs::CombinePath({ GetContentPath(), "Animations"_s, path });
 			std::unique_ptr<ITextureLoader> texLoader = ITextureLoader::CreateFromFile(fullPath);
 			if (texLoader->HasLoaded()) {
@@ -4964,7 +5044,7 @@ namespace Jazz2
 				bool needsMask = true;
 
 				std::int64_t originalFlags;
-				if (doc["Flags"].get(originalFlags) == Json::SUCCESS) {
+				if (doc.TryGet("Flags"_s, originalFlags)) {
 					// Palette already applied, keep as is
 					if ((originalFlags & 0x01) != 0x01) {
 						palette = nullptr;
@@ -4975,22 +5055,19 @@ namespace Jazz2
 				}
 
 				// TODO: Use FrameDuration instead
-				double animDuration;
-				if (doc["Duration"].get(animDuration) != Json::SUCCESS) {
-					animDuration = 0.0;
-				}
+				double animDuration = doc.GetDouble("Duration"_s);
 
 				std::int64_t frameCount;
-				if (doc["FrameCount"].get(frameCount) != Json::SUCCESS || frameCount < 0) {
+				if (!doc.TryGet("FrameCount"_s, frameCount) || frameCount < 0) {
 					frameCount = 0;
 				}
 
-				Vector2i frameDimensions = GetVector2iFromJson(doc["FrameSize"]);
-				Vector2i frameConfiguration = GetVector2iFromJson(doc["FrameConfiguration"]);
+				Vector2i frameDimensions = GetVector2iFromJson(doc["FrameSize"_s]);
+				Vector2i frameConfiguration = GetVector2iFromJson(doc["FrameConfiguration"_s]);
 
-				Vector2i hotspot = GetVector2iFromJson(doc["Hotspot"]);
-				Vector2i coldspot = GetVector2iFromJson(doc["Coldspot"], Vector2i(InvalidValue, InvalidValue));
-				Vector2i gunspot = GetVector2iFromJson(doc["Gunspot"], Vector2i(InvalidValue, InvalidValue));
+				Vector2i hotspot = GetVector2iFromJson(doc["Hotspot"_s]);
+				Vector2i coldspot = GetVector2iFromJson(doc["Coldspot"_s], Vector2i(InvalidValue, InvalidValue));
+				Vector2i gunspot = GetVector2iFromJson(doc["Gunspot"_s], Vector2i(InvalidValue, InvalidValue));
 
 				// Write to .aura file
 				auto so = fs::Open(auraPath, FileAccess::Write);

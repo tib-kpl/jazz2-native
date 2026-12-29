@@ -15,6 +15,7 @@
 #include "Weapons/FreezerShot.h"
 #include "Weapons/ToasterShot.h"
 #include "Weapons/Thunderbolt.h"
+#include "Weapons/TNT.h"
 
 #if !defined(WITH_COROUTINES)
 #	pragma message("WITH_COROUTINES is not defined, building without asynchronous loading support")
@@ -24,6 +25,7 @@
 #include "../../nCine/Primitives/Matrix4x4.h"
 #include "../../nCine/Base/Random.h"
 #include "../../nCine/Base/FrameTimer.h"
+#include "../../nCine/Base/TimeStamp.h"
 #include "../../nCine/Graphics/RHI/Rhi.h"
 
 using namespace Jazz2::Tiles;
@@ -70,11 +72,12 @@ namespace Jazz2::Actors
 	}
 
 	ActorBase::ActorBase()
-		: _levelHandler(nullptr), _metadata(nullptr), _currentAnimation(nullptr), _currentTransition(nullptr),
-			_internalForceY(0.0f), _elasticity(0.0f), _friction(1.5f), _stepUpReach(0.0f), _stickDownReach(0.0f),
-			_stepUpBudget(0.0f), _stickDownBudget(0.0f), _unstuckCooldown(0.0f), _frozenTimeLeft(0.0f), _maxHealth(1), _health(1),
-			_spawnFrames(0.0f), _spawnPos(0, 0, 0), _spawnEventParams{}, _spawnEventType(EventType::Empty), _thawPending(false), _currentTransitionCancellable(false), _gravityFlipped(false),
-			_renderer(this), _collisionProxyID(Collisions::NullNode), _state(ActorState::None)
+		: _levelHandler(nullptr), _state(ActorState::None), _thawPending(false), _currentTransitionCancellable(false), _gravityFlipped(false),
+			_isOutOfView(false), _isAsleep(false), _spawnEventType(EventType::Empty), _internalForceY(0.0f), _frozenTimeLeft(0.0f),
+			_stepUpReach(0.0f), _unstuckCooldown(0.0f), _collisionProxyID(Collisions::NullNode), _spawnPos(0, 0, 0),
+			_metadata(nullptr), _currentAnimation(nullptr), _currentTransition(nullptr), _elasticity(0.0f), _friction(1.5f),
+			_stickDownReach(0.0f), _stepUpBudget(0.0f), _stickDownBudget(0.0f), _maxHealth(1), _health(1), _spawnFrames(0.0f),
+			_spawnEventParams{}, _renderer(this)
 	{
 	}
 
@@ -393,6 +396,26 @@ namespace Jazz2::Actors
 		return true;
 	}
 
+	Player* ActorBase::GetPlayerOfCollider(ActorBase* collider)
+	{
+		if (auto* shotBase = runtime_cast<Weapons::ShotBase>(collider)) {
+			return shotBase->GetOwner();
+		} else if (auto* tnt = runtime_cast<Weapons::TNT>(collider)) {
+			return tnt->GetOwner();
+		} else {
+			return runtime_cast<Player>(collider);
+		}
+	}
+
+	void ActorBase::GiveScore(ActorBase* collider, std::int32_t amount)
+	{
+		if (amount > 0 && !GetState(ActorState::GivesNoScore)) {
+			if (auto* player = GetPlayerOfCollider(collider)) {
+				player->AddScore(amount);
+			}
+		}
+	}
+
 	void ActorBase::OnHitFloor(float timeMult)
 	{
 		// Can be overridden
@@ -432,6 +455,12 @@ namespace Jazz2::Actors
 
 		if (_unstuckCooldown > 0.0f) {
 			_unstuckCooldown -= timeMult;
+		}
+
+		// Nothing below applies to an object that only floats in place, as most of the pickups do
+		if (IsAtRest()) {
+			_risingOnGround = false;
+			return;
 		}
 
 		float currentGravity;
@@ -499,8 +528,12 @@ namespace Jazz2::Actors
 			effectiveSpeedX = std::clamp(effectiveSpeedX, -_maxAppliedSpeedX, _maxAppliedSpeedX);
 		}
 
+		// A script or a crafted level can set any speed, and such a move would be tried step by step nearly forever
+		constexpr float MaxMovePerFrame = 4096.0f;
 		effectiveSpeedX *= timeMult;
 		effectiveSpeedY *= timeMult;
+		effectiveSpeedX = (isFinite(effectiveSpeedX) ? std::clamp(effectiveSpeedX, -MaxMovePerFrame, MaxMovePerFrame) : 0.0f);
+		effectiveSpeedY = (isFinite(effectiveSpeedY) ? std::clamp(effectiveSpeedY, -MaxMovePerFrame, MaxMovePerFrame) : 0.0f);
 
 		// A stalled tick moves nowhere, see `_landingStall`
 		if (_moveStallLeft > 0.0f && timeMult > 0.0f) {
@@ -1339,20 +1372,20 @@ namespace Jazz2::Actors
 		tilemap->CreateParticleDebris(base, source.PaletteOffset, Vector3f(source.Pos.X, source.Pos.Y, (float)depth), force, source.Frame, facingLeft);
 	}
 
-	void ActorBase::CreateSpriteDebris(AnimState state, std::int32_t count, float elasticity)
+	void ActorBase::CreateSpriteDebris(AnimState state, std::int32_t count, float elasticity, bool vanishAtRest)
 	{
 #if defined(WITH_ANGELSCRIPT)
 		if DEATH_UNLIKELY(_updateOverride != nullptr && _updateOverride->OwnsDebris()) {
 			return;
 		}
 #endif
-		_levelHandler->HandleCreateSpriteDebris(this, state, count, elasticity);
+		_levelHandler->HandleCreateSpriteDebris(this, state, count, elasticity, vanishAtRest);
 
 		auto* tilemap = _levelHandler->TileMap();
 		if (tilemap != nullptr && _metadata != nullptr) {
 			auto* res = _metadata->FindAnimation(state);
 			if (res != nullptr) {
-				tilemap->CreateSpriteDebris(res, Vector3f(_pos.X, _pos.Y, (float)_renderer.GetLayer()), count, elasticity);
+				tilemap->CreateSpriteDebris(res, Vector3f(_pos.X, _pos.Y, (float)_renderer.GetLayer()), count, elasticity, vanishAtRest);
 			}
 		}
 	}
@@ -1364,18 +1397,21 @@ namespace Jazz2::Actors
 
 	std::shared_ptr<AudioBufferPlayer> ActorBase::PlaySfx(StringView identifier, float gain, float pitch, SfxFlags flags)
 	{
-		auto it = _metadata->Sounds.find(String::nullTerminatedView(identifier));
-		if (it != _metadata->Sounds.end()) {
-			AudioBuffer* buffer;
-			// The samples may not be loaded yet
-			if (ContentResolver::Get().ResolveSound(it->second)) {
-				std::int32_t idx = (it->second.Buffers.size() > 1 ? Random().Next(0, (std::int32_t)it->second.Buffers.size()) : 0);
-				buffer = &it->second.Buffers[idx]->Buffer;
-			} else {
-				buffer = nullptr;
-			}
+		// An object only a level script has, or one of a server with files of its own, has no metadata
+		if DEATH_LIKELY(_metadata != nullptr) {
+			auto it = _metadata->Sounds.find(String::nullTerminatedView(identifier));
+			if (it != _metadata->Sounds.end()) {
+				AudioBuffer* buffer;
+				// The samples may not be loaded yet
+				if (ContentResolver::Get().ResolveSound(it->second)) {
+					std::int32_t idx = (it->second.Buffers.size() > 1 ? Random().Next(0, (std::int32_t)it->second.Buffers.size()) : 0);
+					buffer = &it->second.Buffers[idx]->Buffer;
+				} else {
+					buffer = nullptr;
+				}
 
-			return _levelHandler->PlaySfx(this, identifier, buffer, Vector3f(_pos.X, _pos.Y, 0.0f), false, gain, pitch, flags);
+				return _levelHandler->PlaySfx(this, identifier, buffer, Vector3f(_pos.X, _pos.Y, 0.0f), false, gain, pitch, flags);
+			}
 		}
 
 		// Level weapon sounds are available to any actor
@@ -1394,10 +1430,31 @@ namespace Jazz2::Actors
 			return;
 		}
 		frame = std::clamp<std::int32_t>(frame, 0, _renderer.FrameCount - 1);
+		if (GraphicResource* res = (_currentTransition != nullptr ? _currentTransition : _currentAnimation)) {
+			// An animation that shows one frame chosen at random starts there
+			_renderer.FirstFrame = res->FrameOffset;
+		}
 		if (_renderer.AnimDuration <= 0.0f) {
 			_renderer.AnimDuration = float(_renderer.FrameCount);
 		}
 		_renderer.AnimTime = (float(frame) + 0.5f) * _renderer.AnimDuration / float(_renderer.FrameCount);
+		_renderer.UpdateVisibleFrames();
+	}
+
+	void ActorBase::ContinueAnimationFrom(std::int32_t frame)
+	{
+		GraphicResource* res = (_currentTransition != nullptr ? _currentTransition : _currentAnimation);
+		if (res == nullptr || _renderer.FrameCount <= 0) {
+			return;
+		}
+		frame = std::clamp<std::int32_t>(frame, 0, _renderer.FrameCount - 1);
+		if (_renderer.LoopMode == AnimationLoopMode::FixedSingle) {
+			// One frame chosen at random
+			_renderer.FirstFrame = res->FrameOffset + frame;
+		} else if (_renderer.AnimDuration > 0.0f) {
+			// The middle of the frame, unless the animation has just started
+			_renderer.AnimTime = (frame > 0 ? float(frame) + 0.5f : 0.0f) * _renderer.AnimDuration / float(_renderer.FrameCount);
+		}
 		_renderer.UpdateVisibleFrames();
 	}
 
@@ -2058,9 +2115,14 @@ namespace Jazz2::Actors
 	{
 		// Raw bits are logged, formatting a NaN would trap too
 		Vector2f fallback = (IsUsablePosition(_frameStartPos) ? _frameStartPos : _renderer.GetPosition());
-		LOGE("Actor \"{}\" moved to an invalid position (bits {}, {} with speed bits {}, {}), restored to [{}, {}]",
-			(_metadata != nullptr ? StringView(_metadata->Path) : "<no metadata>"_s), FloatBits(_pos.X), FloatBits(_pos.Y),
-			FloatBits(_speed.X), FloatBits(_speed.Y), fallback.X, fallback.Y);
+		// A server can send such a position again and again, and every error waits until the log is written
+		static TimeStamp lastLogTime;
+		if (lastLogTime.GetSecondsSince() >= 1.0f) {
+			lastLogTime = TimeStamp::Now();
+			LOGE("Actor \"{}\" moved to an invalid position (bits {}, {} with speed bits {}, {}), restored to [{}, {}]",
+				(_metadata != nullptr ? StringView(_metadata->Path) : "<no metadata>"_s), FloatBits(_pos.X), FloatBits(_pos.Y),
+				FloatBits(_speed.X), FloatBits(_speed.Y), fallback.X, fallback.Y);
+		}
 		_pos = fallback;
 		_speed = Vector2f::Zero;
 		_externalForce = Vector2f::Zero;
@@ -2143,6 +2205,7 @@ namespace Jazz2::Actors
 		_renderer.FrameCount = res->FrameCount;
 		_renderer.AnimDuration = res->AnimDuration;
 		_renderer.AnimTime = (skipAnimation && res->AnimDuration >= 0.0f && _renderer.LoopMode != AnimationLoopMode::FixedSingle ? _renderer.AnimDuration : 0.0f);
+		_renderer.AnimStarts++;
 
 		_renderer.Hotspot.X = static_cast<float>(res->Base->Hotspot.X);
 		_renderer.Hotspot.Y = static_cast<float>(res->Base->Hotspot.Y);
@@ -2342,7 +2405,7 @@ namespace Jazz2::Actors
 
 	ActorBase::ActorRenderer::ActorRenderer(ActorBase* owner)
 		: BaseSprite(nullptr, nullptr, 0.0f, 0.0f), FrameSource(nullptr), LoopMode(AnimationLoopMode::Loop), FirstFrame(0),
-			FrameCount(0), AnimDuration(0.0f), AnimTime(0.0f), CurrentFrame(0), AnimPaused(false), _baseIndexed(false),
+			FrameCount(0), AnimDuration(0.0f), AnimTime(0.0f), CurrentFrame(0), AnimPaused(false), AnimStarts(0), _baseIndexed(false),
 			_rendererType((ActorRendererType)-1), _owner(owner), _rendererTransition(0.0f), _paletteOffset(-1), _basePaletteOffset(0)
 	{
 		_type = ObjectType::Sprite;
@@ -2453,6 +2516,22 @@ namespace Jazz2::Actors
 			~UpdatingScope() { _updatingActor = Previous; }
 		} updatingScope(_owner);
 
+		const bool wasAsleep = _owner->IsAsleep();
+		if constexpr (SkipsUpdatesOutOfView) {
+			if (_owner->_isOutOfView && _owner->OnUpdateOutOfView(timeMult)) {
+				if (IsAnimationRunning()) {
+					AdvanceAnimation(timeMult);
+				}
+				_owner->_isAsleep = true;
+				_drawEnabled = false;
+				return;
+			}
+			if (wasAsleep) {
+				_owner->_isAsleep = false;
+				_drawEnabled = true;
+			}
+		}
+
 		// Start of the path for HasCrossedOver()
 		_owner->_frameStartPos = _owner->_pos;
 
@@ -2477,29 +2556,10 @@ namespace Jazz2::Actors
 #endif
 
 		if (IsAnimationRunning()) {
-			switch (LoopMode) {
-				case AnimationLoopMode::Loop:
-					AnimTime += timeMult * FrameTimer::SecondsPerFrame;
-					if (AnimTime > AnimDuration) {
-						if DEATH_LIKELY(AnimDuration > 0.0f) {
-							std::int32_t n = (std::int32_t)(AnimTime / AnimDuration);
-							AnimTime -= AnimDuration * n;
-						} else {
-							// A looping animation of no duration, avoid dividing by zero
-							AnimTime = 0.0f;
-						}
-						_owner->OnAnimationFinished();
-					}
-					break;
-				case AnimationLoopMode::Once:
-					float newAnimTime = AnimTime + timeMult * FrameTimer::SecondsPerFrame;
-					if (AnimTime > AnimDuration) {
-						_owner->OnAnimationFinished();
-					}
-					AnimTime = newAnimTime;
-					break;
-			}
-
+			AdvanceAnimation(timeMult);
+			UpdateVisibleFrames();
+		} else if (wasAsleep && FrameCount > 0) {
+			// The animation could end in the meantime
 			UpdateVisibleFrames();
 		}
 
@@ -2576,6 +2636,32 @@ namespace Jazz2::Actors
 		return _rendererType;
 	}
 
+	void ActorBase::ActorRenderer::AdvanceAnimation(float timeMult)
+	{
+		switch (LoopMode) {
+			case AnimationLoopMode::Loop:
+				AnimTime += timeMult * FrameTimer::SecondsPerFrame;
+				if (AnimTime > AnimDuration) {
+					if DEATH_LIKELY(AnimDuration > 0.0f) {
+						std::int32_t n = (std::int32_t)(AnimTime / AnimDuration);
+						AnimTime -= AnimDuration * n;
+					} else {
+						// A looping animation of no duration, avoid dividing by zero
+						AnimTime = 0.0f;
+					}
+					_owner->OnAnimationFinished();
+				}
+				break;
+			case AnimationLoopMode::Once:
+				float newAnimTime = AnimTime + timeMult * FrameTimer::SecondsPerFrame;
+				if (AnimTime > AnimDuration) {
+					_owner->OnAnimationFinished();
+				}
+				AnimTime = newAnimTime;
+				break;
+		}
+	}
+
 	void ActorBase::ActorRenderer::UpdateVisibleFrames()
 	{
 		// Calculate visible frames
@@ -2598,6 +2684,10 @@ namespace Jazz2::Actors
 		SetTexRect(FrameSource != nullptr ? FrameSource->GetFrameRect(CurrentFrame)
 			: Recti(FrameDimensions.X * (CurrentFrame % FrameConfiguration.X),
 				FrameDimensions.Y * (CurrentFrame / FrameConfiguration.X), FrameDimensions.X, FrameDimensions.Y));
+#if defined(WITH_ANGELSCRIPT)
+		// A level script can load graphics of another size into the same texture while they're drawn
+		_dirtyBits.set(DirtyBitPositions::TextureBit);
+#endif
 		UpdateAnchor();
 	}
 

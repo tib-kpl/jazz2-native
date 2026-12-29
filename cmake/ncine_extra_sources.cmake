@@ -160,6 +160,18 @@ elseif(NCINE_PREFERRED_RHI STREQUAL "LegacyGL")
 		# undefined symbol on the link line is what makes the linker take that object (see
 		# Sources/nCine/Backends/MorphOS/MorphOSTinyGl.cpp).
 		target_link_options(${NCINE_APP} PRIVATE "-u" "_CSTP_init_TinyGLBase")
+	elseif(PLATFORM_XBOX)
+		# pbgl is a fixed-function OpenGL on top of pbkit. "XboxGl.c" adds render targets to it, which it can do
+		# only with the internal headers.
+		target_link_libraries(${NCINE_APP} PRIVATE Pbgl)
+		list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Backends/Xbox/XboxGl.h)
+		list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Backends/Xbox/XboxGl.c)
+		set_source_files_properties(${NCINE_SOURCE_DIR}/nCine/Backends/Xbox/XboxGl.c PROPERTIES
+			INCLUDE_DIRECTORIES "${PBGL_DIR}/src")
+	elseif(PLATFORM_XBOX360)
+		# Fixed-function OpenGL on top of the interface of libxenon to the GPU
+		list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonGl.h)
+		list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonGl.cpp)
 	else()
 		if(TARGET OpenGL::OpenGL)
 			target_link_libraries(${NCINE_APP} PRIVATE OpenGL::OpenGL)
@@ -307,6 +319,21 @@ if(NOT DEDICATED_SERVER AND NOT NCINE_BUILD_LIBRETRO)
 			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosGfxDevice.cpp
 			${NCINE_SOURCE_DIR}/nCine/Backends/Dos/DosLibcCompat.c
 		)
+	elseif(PLATFORM_XBOX360)
+		# libxenon, the libraries are linked with the packaging at the end
+		target_compile_definitions(${NCINE_APP} PRIVATE "WITH_XENON")
+		list(APPEND HEADERS
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonPlatform.h
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonInputManager.h
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonGfxDevice.h
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonTiling.h
+		)
+		list(APPEND SOURCES
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonPlatform.cpp
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonInputManager.cpp
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonGfxDevice.cpp
+			${NCINE_SOURCE_DIR}/nCine/Backends/Xenon/XenonPosix.c
+		)
 	elseif(PLATFORM_N64)
 		# libdragon window/input backend (no SDL/GLFW: libdragon ships neither, and the console's video
 		# output is a VI framebuffer configured through display_init rather than anything a windowing
@@ -334,7 +361,7 @@ if(NOT DEDICATED_SERVER AND NOT NCINE_BUILD_LIBRETRO)
 			# that level loads spend their time in. Per-source options come after the target's -O2, so they win.
 			file(GLOB_RECURSE _n64ColdSources CONFIGURE_DEPENDS
 				"${NCINE_SOURCE_DIR}/Jazz2/UI/Menu/*.cpp"
-				"${NCINE_SOURCE_DIR}/Dependencies/jsoncpp/*.cpp")
+				"${NCINE_SOURCE_DIR}/Shared/Core/Json/*.cpp" "${NCINE_SOURCE_DIR}/Shared/Core/Json/Implementation/*.cpp")
 			list(APPEND _n64ColdSources
 				"${NCINE_SOURCE_DIR}/Main.cpp"
 				"${NCINE_SOURCE_DIR}/Jazz2/Events/EventSpawner.cpp"
@@ -548,6 +575,15 @@ if(NOT DEDICATED_SERVER AND NOT NCINE_BUILD_LIBRETRO)
 			endif()
 		endif()
 
+		if(PLATFORM_XBOX)
+			# Everything else comes from SDL2, except for the POSIX functions nxdk doesn't have
+			list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Backends/Xbox/XboxPlatform.h)
+			list(APPEND SOURCES
+				${NCINE_SOURCE_DIR}/nCine/Backends/Xbox/XboxPlatform.cpp
+				${NCINE_SOURCE_DIR}/nCine/Backends/Xbox/XboxPosix.c
+			)
+		endif()
+
 		list(APPEND HEADERS
 			${NCINE_SOURCE_DIR}/nCine/Backends/SdlInputManager.h
 			${NCINE_SOURCE_DIR}/nCine/Backends/SdlGfxDevice.h
@@ -591,7 +627,7 @@ if(NOT DEDICATED_SERVER AND NOT NCINE_BUILD_LIBRETRO)
 endif()
 
 if(NOT DEDICATED_SERVER)
-	if(OPENAL_FOUND OR ASND_FOUND OR AICA_FOUND OR N64AUDIO_FOUND OR PS3AUDIO_FOUND OR AHIAUDIO_FOUND OR SDLAUDIO_FOUND OR PSPAUDIO_FOUND OR NDSP_FOUND OR PS2AUDIO_FOUND OR SBAUDIO_FOUND)
+	if(OPENAL_FOUND OR ASND_FOUND OR AICA_FOUND OR N64AUDIO_FOUND OR PS3AUDIO_FOUND OR AHIAUDIO_FOUND OR SDLAUDIO_FOUND OR PSPAUDIO_FOUND OR NDSP_FOUND OR PS2AUDIO_FOUND OR SBAUDIO_FOUND OR XENONAUDIO_FOUND)
 		target_compile_definitions(${NCINE_APP} PRIVATE "WITH_AUDIO")
 
 		list(APPEND HEADERS
@@ -667,6 +703,12 @@ if(NOT DEDICATED_SERVER)
 
 			list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Dos/DosAudioDevice.h)
 			list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Dos/DosAudioDevice.cpp)
+		elseif(XENONAUDIO_FOUND)
+			set(_NCINE_AUDIO_BACKEND "Xenon (software mixer into the audio driver of libxenon)")
+			target_compile_definitions(${NCINE_APP} PRIVATE "WITH_XENONAUDIO")
+
+			list(APPEND HEADERS ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Xenon/XenonAudioDevice.h)
+			list(APPEND SOURCES ${NCINE_SOURCE_DIR}/nCine/Audio/Backends/Xenon/XenonAudioDevice.cpp)
 		elseif(SDLAUDIO_FOUND)
 			set(_NCINE_AUDIO_BACKEND "SDL (software mixer into SDL's audio queue)")
 			target_compile_definitions(${NCINE_APP} PRIVATE "WITH_SDLAUDIO")
@@ -817,6 +859,38 @@ if(ANGELSCRIPT_FOUND)
 		if(WIN32)
 			target_link_libraries(${NCINE_APP} PRIVATE ws2_32)
 		endif()
+	endif()
+
+	# Regular expressions of scripts, the library has its own "config.h" (HAVE_CONFIG_H)
+	set(PCRE2_SOURCES
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_auto_possess.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_chartables.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_chkdint.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_compile.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_compile_cgroup.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_compile_class.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_context.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_error.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_find_bracket.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_match.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_match_data.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_match_next.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_newline.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_pattern_info.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_script_run.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_string_utils.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_study.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_tables.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_ucd.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_valid_utf.c
+		${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2_xclass.c
+	)
+	set_source_files_properties(${PCRE2_SOURCES} PROPERTIES COMPILE_DEFINITIONS "HAVE_CONFIG_H")
+	list(APPEND HEADERS ${NCINE_SOURCE_DIR}/Dependencies/pcre2/src/pcre2.h)
+	list(APPEND SOURCES ${PCRE2_SOURCES})
+	if(EMSCRIPTEN)
+		# The library never waits for the page, and its matcher instrumented for waiting has more locals than browsers compile
+		target_link_options(${NCINE_APP} PRIVATE "SHELL:-s ASYNCIFY_REMOVE=match,pcre2_*,_pcre2_*")
 	endif()
 
 	target_link_libraries(${NCINE_APP} PRIVATE Angelscript)
@@ -1351,6 +1425,16 @@ else()
 			COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}" "${CMAKE_BINARY_DIR}/dist/Content"
 			COMMENT "Staging Amiga game directory with game content"
 			VERBATIM)
+	elseif(PLATFORM_AMIGAOS4 OR PLATFORM_MORPHOS)
+		# Same staged layout as the classic Amiga above - the executable next to "Content/" - copied to
+		# a PowerPC Amiga machine as it is. The binary is stripped on the way: these toolchains leave the
+		# DWARF in even in Release, which is two thirds of its size and of no use on the target.
+		add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/dist"
+			COMMAND "${CMAKE_STRIP}" -o "${CMAKE_BINARY_DIR}/dist/Jazz2" "$<TARGET_FILE:${NCINE_APP}>"
+			COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}" "${CMAKE_BINARY_DIR}/dist/Content"
+			COMMENT "Staging game directory with game content"
+			VERBATIM)
 	elseif(PLATFORM_DOS)
 		# The toolchain file leaves the executable suffix empty
 		set_target_properties(${NCINE_APP} PROPERTIES SUFFIX ".exe")
@@ -1387,15 +1471,46 @@ else()
 		else()
 			message(STATUS "CWSDPMI.EXE not found, it will not be staged with the game")
 		endif()
-	elseif(PLATFORM_AMIGAOS4 OR PLATFORM_MORPHOS)
-		# Same staged layout as the classic Amiga above - the executable next to "Content/" - copied to
-		# a PowerPC Amiga machine as it is. The binary is stripped on the way: these toolchains leave the
-		# DWARF in even in Release, which is two thirds of its size and of no use on the target.
+	elseif(PLATFORM_XBOX)
+		# Convert the PE executable to "default.xbe" and stage it with "Content/" ("dist/"), which can be copied to the
+		# hard disk of the console as it is, or burned as the disc image (.iso) made of it
+		set_target_properties(${NCINE_APP} PROPERTIES SUFFIX ".exe")
+
+		find_program(CXBE_EXECUTABLE cxbe PATHS "${NXDK_DIR}/tools/cxbe" NO_DEFAULT_PATH)
+		find_program(EXTRACT_XISO_EXECUTABLE extract-xiso PATHS "${NXDK_DIR}/tools/extract-xiso/build")
+		if(NOT CXBE_EXECUTABLE)
+			message(FATAL_ERROR "cxbe not found in \"${NXDK_DIR}/tools/cxbe\", build it first (make NXDK_ONLY=y tools)")
+		endif()
 		add_custom_command(TARGET ${NCINE_APP} POST_BUILD
 			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/dist"
-			COMMAND "${CMAKE_STRIP}" -o "${CMAKE_BINARY_DIR}/dist/Jazz2" "$<TARGET_FILE:${NCINE_APP}>"
+			COMMAND "${CXBE_EXECUTABLE}" "-OUT:${CMAKE_BINARY_DIR}/dist/default.xbe" "-TITLE:Jazz2 Resurrection" "$<TARGET_FILE:${NCINE_APP}>"
 			COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}" "${CMAKE_BINARY_DIR}/dist/Content"
-			COMMENT "Staging game directory with game content"
+			COMMENT "Staging Xbox game directory with game content"
+			VERBATIM)
+		if(EXTRACT_XISO_EXECUTABLE)
+			add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+				COMMAND "${EXTRACT_XISO_EXECUTABLE}" -Q -c "${CMAKE_BINARY_DIR}/dist" "${CMAKE_BINARY_DIR}/${NCINE_APP}.iso"
+				COMMENT "Creating Xbox disc image"
+				VERBATIM)
+		else()
+			message(STATUS "extract-xiso not found, the disc image will not be created")
+		endif()
+	elseif(PLATFORM_XBOX360)
+		set_target_properties(${NCINE_APP} PROPERTIES SUFFIX ".elf")
+		target_link_libraries(${NCINE_APP} PRIVATE fat xenon m)
+		# Implementation of these in libxenon doesn't work or is slow, see XenonPosix.c
+		target_link_options(${NCINE_APP} PRIVATE "LINKER:--wrap=access" "LINKER:--wrap=lstat"
+			"LINKER:--wrap=clock_gettime" "LINKER:--wrap=clock_getres")
+
+		# XeLL starts "xenon.elf" from the root of a USB drive. The segments have to be moved to the addresses they have
+		# with the address translation of XeLL, the same as "rules" of libxenon do. The game looks for its data in
+		# "Jazz2/" on every drive (see XenonPlatform::GetRootDirectory()).
+		add_custom_command(TARGET ${NCINE_APP} POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/dist/Jazz2"
+			COMMAND "${CMAKE_OBJCOPY}" -O elf32-powerpc --adjust-vma 0x80000000 "$<TARGET_FILE:${NCINE_APP}>" "${CMAKE_BINARY_DIR}/dist/xenon.elf"
+			COMMAND "${CMAKE_STRIP}" "${CMAKE_BINARY_DIR}/dist/xenon.elf"
+			COMMAND ${CMAKE_COMMAND} -E copy_directory "${NCINE_CONTENT_DIR}" "${CMAKE_BINARY_DIR}/dist/Jazz2/Content"
+			COMMENT "Staging Xbox 360 USB drive with game content"
 			VERBATIM)
 	elseif(PLATFORM_N64)
 		# The n64.cmake toolchain file leaves the executable suffix empty; name it like the other console
@@ -2020,14 +2135,18 @@ if(TILEMAP_USE_SINGLE_DRAW)
 endif()
 
 if(WITH_PHYSICS_PROBE)
+	if(NOT EXISTS "${NCINE_SOURCE_DIR}/Jazz2/Tests/Physics/PhysicsProbe.cpp")
+		message(FATAL_ERROR "WITH_PHYSICS_PROBE needs the tests in Sources/Jazz2/Tests, which are in a repository of their own")
+	endif()
+
 	message(STATUS "Building the game with the movement trajectory probe")
 	target_compile_definitions(${NCINE_APP} PUBLIC "WITH_PHYSICS_PROBE")
 
 	list(APPEND HEADERS
-		${NCINE_SOURCE_DIR}/Jazz2/Tests/PhysicsProbe.h
+		${NCINE_SOURCE_DIR}/Jazz2/Tests/Physics/PhysicsProbe.h
 	)
 	list(APPEND SOURCES
-		${NCINE_SOURCE_DIR}/Jazz2/Tests/PhysicsProbe.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Tests/Physics/PhysicsProbe.cpp
 	)
 endif()
 
@@ -2057,6 +2176,22 @@ if(WITH_EDITOR)
 	message(STATUS "Building the game with the level editor")
 	target_compile_definitions(${NCINE_APP} PUBLIC "WITH_EDITOR")
 
+	# The tests are in a repository of their own, debug builds have the self-test of the editor only if they are here
+	if(EXISTS "${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/EditorSelfTest.cpp")
+		target_compile_definitions(${NCINE_APP} PUBLIC "WITH_EDITOR_TESTS")
+
+		list(APPEND HEADERS
+			${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/EditorSelfTest.h
+			${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/FakeToolHost.h
+			${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/ToolTests.h
+		)
+		list(APPEND SOURCES
+			${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/EditorSelfTest.cpp
+			${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/FakeToolHost.cpp
+			${NCINE_SOURCE_DIR}/Jazz2/Tests/Editor/ToolTests.cpp
+		)
+	endif()
+
 	list(APPEND HEADERS
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Common/BackgroundJob.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Common/EventStamp.h
@@ -2076,7 +2211,6 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Document/LevelDocument.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Document/TerrainSplines.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorInitialization.h
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSelfTest.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSession.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSessionPrivate.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Events/EventCatalog.h
@@ -2101,7 +2235,6 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Input/ActionIds.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Input/ActionRegistry.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Input/TouchGestures.h
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/EditorCamera.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/EditorLevelHandler.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/MaskOverlay.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/PlayPathHistory.h
@@ -2163,8 +2296,6 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Smart/TerrainRules.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Smart/TilePrefabs.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Smart/TileShapes.h
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tests/FakeToolHost.h
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tests/ToolTests.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tools/BlockGrab.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tools/EditorContext.h
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tools/EditorTool.h
@@ -2197,7 +2328,6 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Document/DocumentViewState.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Document/LevelDocument.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Document/TerrainSplines.cpp
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSelfTest.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSession.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSessionActions.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/EditorSessionEditing.cpp
@@ -2231,7 +2361,6 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Imaging/TileImages.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Input/ActionRegistry.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Input/TouchGestures.cpp
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/EditorCamera.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/EditorLevelHandler.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/MaskOverlay.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Runtime/PlayPathHistory.cpp
@@ -2292,8 +2421,6 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Smart/TerrainRules.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Smart/TilePrefabs.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Smart/TileShapes.cpp
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tests/FakeToolHost.cpp
-		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tests/ToolTests.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tools/BlockGrab.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tools/EventTools.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Editor/Tools/GroundLineTool.cpp
@@ -2308,8 +2435,36 @@ if(WITH_EDITOR)
 	)
 endif()
 
-# The toolkit of windows and controls, it's used by the level editor
-if(WITH_EDITOR)
+if(WITH_ADMIN_PANEL)
+	message(STATUS "Building the game with administration of online servers")
+	target_compile_definitions(${NCINE_APP} PUBLIC "WITH_ADMIN_PANEL")
+
+	list(APPEND HEADERS
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/AdminPanel.h
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/IPanelPage.h
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/OptionForm.h
+	)
+
+	list(APPEND SOURCES
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/AdminPanel.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/AdminsPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/BansPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/PacksPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/RoundPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/PlaylistPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/OptionsPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/OptionForm.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/LevelPicker.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/AnnouncementsPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/LogPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/OverviewPage.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/PanelParts.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Administration/PlayersPage.cpp
+	)
+endif()
+
+# The toolkit of windows and controls, it's used by the level editor and by the administration of servers
+if(WITH_EDITOR OR WITH_ADMIN_PANEL)
 	target_compile_definitions(${NCINE_APP} PUBLIC "WITH_UI_WINDOWS")
 
 	list(APPEND HEADERS
@@ -2319,6 +2474,7 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Dock.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Element.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Icons.h
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/InterfaceScale.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Keyboard.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Menu.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Painter.h
@@ -2326,6 +2482,7 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/ReadableFont.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Skin.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Surface.h
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/SurfaceInput.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Theme.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/VectorArt.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/VirtualList.h
@@ -2340,6 +2497,7 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Dock.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Element.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Icons.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/InterfaceScale.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Keyboard.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Menu.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Painter.cpp
@@ -2347,6 +2505,7 @@ if(WITH_EDITOR)
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/ReadableFont.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Skin.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Surface.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/SurfaceInput.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/Theme.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/VectorArt.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Windows/VirtualList.cpp
@@ -2370,13 +2529,21 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotablePlayer.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteActor.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteElectroShot.h
+		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteExplosion.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteLaserBeam.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteThunderbolt.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteTracedShot.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotePlayerOnServer.h
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/StateInterpolationBuffer.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AddressRange.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminRights.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionHandshake.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionLimiter.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionResult.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/IdentityKey.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/INetworkHandler.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/KnownServers.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/MovementValidator.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/MpGameMode.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/MpLevelHandler.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/NetworkManager.h
@@ -2386,6 +2553,20 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/PeerDescriptor.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/RaceRouteGenerator.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/Reason.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/SecureChannel.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/LevelPackTasks.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/SpectatorCamera.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/LevelCatalog.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/PlaylistPresets.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerConfigDraft.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerOptions.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminClient.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminProtocol.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminCommands.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/Announcement.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AccessEntry.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerAdministration.h
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerConfigStore.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerDiscovery.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerInitialization.h
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerMessage.h
@@ -2422,6 +2603,7 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Multiplayer/MpHUD.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Multiplayer/MpInGameCanvasLayer.h
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Multiplayer/MpInGameLobby.h
+		${NCINE_SOURCE_DIR}/Dependencies/monocypher/monocypher.h
 	)
 
 	list(APPEND SOURCES
@@ -2434,11 +2616,18 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotablePlayer.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteActor.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteElectroShot.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteExplosion.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteLaserBeam.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteThunderbolt.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemoteTracedShot.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Actors/Multiplayer/RemotePlayerOnServer.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AddressRange.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminRights.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionHandshake.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionLimiter.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ConnectionResult.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/IdentityKey.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/KnownServers.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/MpLevelHandler.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/GameModes/GameModeFactory.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/GameModes/CooperationMode.cpp
@@ -2457,10 +2646,25 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/GameModes/PestilenceMode.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/GameModes/RoastTagMode.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/GameModes/TeamLastRabbitStandingMode.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/MovementValidator.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/NetworkManager.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/NetworkManagerBase.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/Peer.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/RaceRouteGenerator.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/SecureChannel.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/LevelPackTasks.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/SpectatorCamera.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/LevelCatalog.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/PlaylistPresets.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerConfigDraft.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerOptions.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminClient.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminProtocol.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AdminCommands.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/Announcement.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/AccessEntry.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerAdministration.cpp
+		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerConfigStore.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/ServerDiscovery.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/Multiplayer/WebhookClient.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Menu/CreateLocalGameOptionsSection.cpp
@@ -2472,6 +2676,7 @@ if(WITH_MULTIPLAYER)
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Multiplayer/MpHUD.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Multiplayer/MpInGameCanvasLayer.cpp
 		${NCINE_SOURCE_DIR}/Jazz2/UI/Multiplayer/MpInGameLobby.cpp
+		${NCINE_SOURCE_DIR}/Dependencies/monocypher/monocypher.c
 	)
 	
 	if(WITH_ONLINE_MULTIPLAYER)

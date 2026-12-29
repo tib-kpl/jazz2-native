@@ -7,7 +7,6 @@
 namespace Jazz2::Actors::Enemies
 {
 	Skeleton::Skeleton()
-		: _stuck(false)
 	{
 	}
 
@@ -24,10 +23,11 @@ namespace Jazz2::Actors::Enemies
 		SetState(ActorState::CollideWithTilesetReduced, true);
 
 		async_await RequestMetadataAsync("Enemy/Skeleton"_s);
-		SetFacingLeft(Random().NextBool());
+		// It always sets off to the right
+		SetFacingLeft(false);
 		SetAnimation(AnimState::Walk);
 
-		_speed.X = (IsFacingLeft() ? -1 : 1) * DefaultSpeed;
+		_speed.X = DefaultSpeed;
 
 		PlaceOnGround();
 
@@ -43,25 +43,10 @@ namespace Jazz2::Actors::Enemies
 		}
 
 		if (GetState(ActorState::CanJump)) {
-			if (!CanMoveToPosition(_speed.X * 4, 0)) {
-				if (_stuck) {
-					MoveInstantly(Vector2f(0.0f, -2.0f), MoveType::Relative | MoveType::Force);
-				} else {
-					SetFacingLeft(!IsFacingLeft());
-					_speed.X = (IsFacingLeft() ? -1 : 1) * DefaultSpeed;
-					_stuck = true;
-				}
-			} else {
-				_stuck = false;
+			if (TurnAroundIfBlocked(timeMult)) {
+				_speed.X = (IsFacingLeft() ? -1 : 1) * DefaultSpeed;
 			}
 		}
-	}
-
-	void Skeleton::OnPersistState(ActorStateArchive& ar)
-	{
-		EnemyBase::OnPersistState(ar);
-
-		ar.Bool(_stuck);
 	}
 
 	void Skeleton::OnUpdateHitbox()
@@ -71,7 +56,7 @@ namespace Jazz2::Actors::Enemies
 
 	void Skeleton::OnHealthChanged(ActorBase* collider)
 	{
-		CreateSpriteDebris((AnimState)2, Random().Next(1, 3)); // Bone
+		CreateSpriteDebris((AnimState)2, Random().Next(1, 3), BoneElasticity, true); // Bone
 
 		EnemyBase::OnHealthChanged(collider);
 	}
@@ -84,11 +69,11 @@ namespace Jazz2::Actors::Enemies
 		_levelHandler->PlayCommonSfx("Splat"_s, Vector3f(_pos.X, _pos.Y, 0.0f));
 
 		if (_frozenTimeLeft <= 0.0f) {
-			CreateSpriteDebris((AnimState)2, Random().Next(MinBoneCount, MaxBoneCount + 1)); // Bone
-			CreateSpriteDebris((AnimState)2, 1); // Skull
+			CreateSpriteDebris((AnimState)2, Random().Next(MinBoneCount, MaxBoneCount + 1), BoneElasticity, true); // Bone
+			CreateSpriteDebris((AnimState)3, 1, BoneElasticity, true); // Skull
 		}
 
-		TryGenerateRandomDrop();
+		TryGenerateRandomDrop(collider);
 
 		return EnemyBase::OnPerish(collider);
 	}

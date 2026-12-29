@@ -226,7 +226,7 @@ namespace Death {
 			const void* _value;
 		};
 
-		std::size_t formatFormatters(char* buffer, std::size_t bufferSize, const char* format, BufferFormatter* formatters, std::size_t formattersCount);
+		std::size_t formatFormatters(char* buffer, std::size_t bufferSize, const char* format, BufferFormatter* formatters, std::size_t formattersCount, bool canBeCut = false);
 
 		template<class ...Args> std::size_t formatArgs(char* buffer, std::size_t bufferSize, const char* format, const Args&... args) {
 			Implementation::BufferFormatter formatters[sizeof...(args) + 1] { Implementation::BufferFormatter{args}..., {} };
@@ -243,11 +243,13 @@ namespace Death {
 	}
 
 	template<class ...Args, class MutableStringView> std::size_t formatInto(MutableStringView buffer, const char* format, const Args&... args) {
-		return Implementation::formatArgs(buffer.data(), buffer.size(), format, args...);
+		const std::size_t length = Implementation::formatArgs(buffer.data(), buffer.size(), format, args...);
+		return (length < buffer.size() ? length : buffer.size());
 	}
 
 	template<class ...Args, std::size_t size> std::size_t formatInto(char(&buffer)[size], const char* format, const Args&... args) {
-		return Implementation::formatArgs(buffer, size, format, args...);
+		const std::size_t length = Implementation::formatArgs(buffer, size, format, args...);
+		return (length < size ? length : size);
 	}
 #endif
 

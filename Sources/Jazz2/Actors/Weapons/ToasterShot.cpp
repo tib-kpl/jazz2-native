@@ -33,10 +33,10 @@ namespace Jazz2::Actors::Weapons
 
 		SetAnimation(state);
 
-		// A flame lasts as long as its animation, which shows a frame every 8 ticks as measured in the original; at the
+		// A flame lasts until the last frame of its animation, which shows a frame every 8 ticks as measured in the original; at the
 		// frame rate of the metadata it ran out sooner and showed its first frame again just before the flame was gone
 		std::int32_t frameCount = (_currentAnimation != nullptr ? _currentAnimation->FrameCount : 0);
-		_timeLeft = (frameCount > 0 ? float(frameCount) * TicksPerAnimFrame : 35.0f) * TicksToFrames;
+		_timeLeft = (frameCount > 0 ? float(frameCount - 1) * TicksPerAnimFrame + 2.0f : 35.0f) * TicksToFrames;
 		if (frameCount > 0) {
 			_renderer.AnimDuration = float(frameCount) * TicksPerAnimFrame / 70.0f;
 			_renderer.LoopMode = AnimationLoopMode::Once;
@@ -74,6 +74,9 @@ namespace Jazz2::Actors::Weapons
 		std::int32_t fastFire = 0;
 		if (auto* player = runtime_cast<Player>(owner.get())) {
 			fastFire = (player->GetWeaponUpgrades()[(std::int32_t)WeaponType::Blaster] >> 1);
+			if ((_upgrades & 0x01) != 0) {
+				_strength = (_levelHandler->IsLocalSession() ? player->GetNextToasterStrength() : 2);
+			}
 		}
 		float fireInterval = std::max(Player::FireMinHoldTicks, Player::FireBaseHoldTicks - float(fastFire) * Player::FireFastFireStepTicks);
 		float baseSpeed = (99.0f - fireInterval) / 32.0f * TickSpeedScale;
@@ -172,10 +175,10 @@ namespace Jazz2::Actors::Weapons
 			if (_renderer.IsDrawEnabled()) {
 				if (!effects->IsAttached(_effect)) {
 					// The powered-up flame burns blue
-					_effect = effects->CreateFlame(_pos, (_upgrades & 0x01) != 0 ? Effects::EffectLook::Volt : Effects::EffectLook::FireUpgraded,
+					_effect = effects->CreateFlame(GetDrawnPos(), (_upgrades & 0x01) != 0 ? Effects::EffectLook::Volt : Effects::EffectLook::FireUpgraded,
 						_renderer.GetLayer());
 				}
-				effects->UpdateAttached(_effect, _pos);
+				effects->UpdateAttached(_effect, GetDrawnPos());
 				// Fewer drops as the flame dies down, none in its last moments
 				float progress = (_renderer.AnimDuration > 0.0f ? _renderer.AnimTime / _renderer.AnimDuration : 0.0f);
 				effects->SetAttachedIntensity(_effect, (0.65f - progress) / 0.25f);

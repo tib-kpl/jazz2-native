@@ -238,7 +238,7 @@ namespace Jazz2::Formats
 	{
 		/** @brief The 8-bit tiles are remapped to the level palette, by @ref Remapping or @ref AlternatePalette */
 		static constexpr std::uint8_t Remapped = 0x01;
-		/** @brief The tile set has true color tiles */
+		/** @brief The tiles are in true color, the 8-bit ones of a tile set file in its own palette or, if @ref Remapped, in @ref AlternatePalette */
 		static constexpr std::uint8_t TrueColor = 0x02;
 		/** @brief The tile set is stored in the level itself, in @ref Data, its tiles aren't in any tile set file */
 		static constexpr std::uint8_t Embedded = 0x04;
@@ -938,8 +938,8 @@ namespace Jazz2::Formats
 		/**
 		 * @brief Reads only the chunks @p select returns `true` for, skipping the others without keeping their payload
 		 *
-		 * @p select gets the tag and the size of the payload of each chunk, editor-only ones too. Critical chunks are checked
-		 * as by @ref ReadChunks().
+		 * @p select gets the tag and the size of the payload of each chunk, editor-only ones too. Of more selected chunks
+		 * with the same tag, only the first one is read. Critical chunks are checked as by @ref ReadChunks().
 		 */
 		void ReadSelectedChunks(SmallVectorImpl<ChunkRecord>& chunks, Function<bool(std::uint32_t, std::uint32_t)>&& select,
 			ArrayView<const std::uint32_t> knownCriticalChunks = {});

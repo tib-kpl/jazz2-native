@@ -18,6 +18,12 @@
 #if defined(DEATH_TARGET_IOS) && defined(WITH_SDL2)
 #	include "IosSceneDelegate.h"
 #endif
+#if defined(DEATH_TARGET_XBOX)
+#	include "Xbox/XboxPlatform.h"
+#	if defined(WITH_RHI_LEGACYGL)
+#		include "Xbox/XboxGl.h"
+#	endif
+#endif
 #if defined(WITH_RHI_GXM)
 #	include "../Application.h"	// setDrawableSize() re-lays the application out for the resized frame surface
 #endif
@@ -333,9 +339,6 @@ namespace nCine::Backends
 		SDL_GetWindowSize(_windowHandle, &_width, &_height);
 		QueryDrawableSize(_windowHandle, _width, _height, _drawableWidth, _drawableHeight);
 		RHI::Device::ResizeSwapchain(_drawableWidth, _drawableHeight);	// no-op on OpenGL / software
-#if defined(WITH_RHI_SOFTWARE)
-		ResizeSoftwareTarget(_drawableWidth, _drawableHeight);
-#endif
 	}
 
 	void SdlGfxDevice::SyncFullscreenState()
@@ -380,6 +383,9 @@ namespace nCine::Backends
 		// is still unsubmitted at this point; the swap below is what makes it visible
 		RHI::Device::PresentFrame();
 #	endif
+#	if defined(DEATH_TARGET_XBOX)
+		XboxGlSwapBuffers();
+#	else
 #	if defined(DEATH_TARGET_IOS)
 		// SDL presents whatever renderbuffer is bound, and the engine's own render-target renderbuffers may have been
 		// bound since the last frame (see initDevice for the view's framebuffer)
@@ -389,6 +395,7 @@ namespace nCine::Backends
 #	if defined(DEATH_TARGET_IOS)
 		// SDL rebinds framebuffers of its own during the present, so the engine's cached bindings are stale now
 		RHI::GL::GLFramebuffer::InvalidateCachedBindings();
+#	endif
 #	endif
 #endif
 	}
@@ -451,9 +458,6 @@ namespace nCine::Backends
 			SDL_GetWindowSize(_windowHandle, &_width, &_height);
 			QueryDrawableSize(_windowHandle, _width, _height, _drawableWidth, _drawableHeight);
 			RHI::Device::ResizeSwapchain(_drawableWidth, _drawableHeight);	// no-op on OpenGL / software
-#	if defined(WITH_RHI_SOFTWARE)
-			ResizeSoftwareTarget(_drawableWidth, _drawableHeight);
-#	endif
 		}
 #endif
 	}
@@ -759,6 +763,9 @@ namespace nCine::Backends
 		// The GX2 backend renders and presents itself; SDL's window only provides input and the ProcUI
 		// events, and no SDL_Renderer is created for it
 		Uint32 flags = 0;
+#elif defined(DEATH_TARGET_XBOX)
+		// SDL2 has no OpenGL on the original Xbox, the context belongs to pbgl
+		Uint32 flags = 0;
 #else
 		Uint32 flags = SDL_WINDOW_OPENGL;
 #endif
@@ -796,6 +803,8 @@ namespace nCine::Backends
 		QueryDrawableSize(_windowHandle, _width, _height, _drawableWidth, _drawableHeight);
 #elif defined(WITH_SDL3)
 		SDL_GetWindowSizeInPixels(_windowHandle, &_drawableWidth, &_drawableHeight);
+#elif defined(DEATH_TARGET_XBOX)
+		SDL_GetWindowSize(_windowHandle, &_drawableWidth, &_drawableHeight);
 #else
 		SDL_GL_GetDrawableSize(_windowHandle, &_drawableWidth, &_drawableHeight);
 #endif
@@ -838,6 +847,9 @@ namespace nCine::Backends
 		// legacy immediate-mode vertex pool - this engine is fully shader/VBO based, so 1 MB is ample (the main
 		// GPU pools are reserved internally from free RAM).
 		vglInit(0x100000);
+#elif defined(DEATH_TARGET_XBOX)
+		const int result = XboxGlInitialize(_displayMode.HasVSync() ? 1 : 0);
+		FATAL_ASSERT_MSG(result == 0, "Failed to initialize the GPU ({})", result);
 #else
 	Retry:
 		_glContextHandle = SDL_GL_CreateContext(_windowHandle);
@@ -910,7 +922,11 @@ namespace nCine::Backends
 #if defined(WITH_RHI_SOFTWARE)
 	void SdlGfxDevice::InitSoftwarePresent(bool hasVSync)
 	{
-#	if defined(WITH_SDL3)
+#	if defined(DEATH_TARGET_XBOX)
+		// The frames are shown by XboxPlatform::PresentFrame() instead of the renderer of SDL2
+		SDL_GetWindowSize(_windowHandle, &_drawableWidth, &_drawableHeight);
+		RHI::Device::ResizeScreenFramebuffer(_drawableWidth, _drawableHeight);
+#	elif defined(WITH_SDL3)
 		// SDL3: SDL_CreateRenderer takes only (window, driver-name); the accelerated/vsync flags are gone.
 		// Passing a null driver name lets SDL pick a suitable (accelerated when available) renderer, and vsync
 		// is configured afterwards through SDL_SetRenderVSync.
@@ -919,7 +935,8 @@ namespace nCine::Backends
 		SDL_SetRenderVSync(_softwareRenderer, hasVSync ? 1 : 0);
 
 		SDL_GetRenderOutputSize(_softwareRenderer, &_drawableWidth, &_drawableHeight);
-		ResizeSoftwareTarget(_drawableWidth, _drawableHeight);
+		// Until the render pipeline sets the logical resolution
+		RHI::Device::ResizeScreenFramebuffer(_drawableWidth, _drawableHeight);
 #	else
 		Uint32 rendererFlags = SDL_RENDERER_ACCELERATED;
 		if (hasVSync) {
@@ -933,18 +950,13 @@ namespace nCine::Backends
 		FATAL_ASSERT_MSG(_softwareRenderer, "SDL_CreateRenderer failed: {}", SDL_GetError());
 
 		SDL_GetRendererOutputSize(_softwareRenderer, &_drawableWidth, &_drawableHeight);
-		ResizeSoftwareTarget(_drawableWidth, _drawableHeight);
+		// Until the render pipeline sets the logical resolution
+		RHI::Device::ResizeScreenFramebuffer(_drawableWidth, _drawableHeight);
 #	endif
 	}
 
-	void SdlGfxDevice::ResizeSoftwareTarget(int width, int height)
+	void SdlGfxDevice::ResizeSoftwareTexture(int width, int height)
 	{
-		if (width <= 0 || height <= 0 || _softwareRenderer == nullptr) {
-			return;
-		}
-		if (_softwareTexture != nullptr && width == _softwareTextureWidth && height == _softwareTextureHeight) {
-			return;
-		}
 		if (_softwareTexture != nullptr) {
 			SDL_DestroyTexture(_softwareTexture);
 			_softwareTexture = nullptr;
@@ -962,30 +974,40 @@ namespace nCine::Backends
 			SDL_TEXTUREACCESS_STREAMING, width, height);
 #	endif
 		FATAL_ASSERT_MSG(_softwareTexture, "SDL_CreateTexture failed: {}", SDL_GetError());
+#	if defined(WITH_SDL3)
+		// SDL3 smooths by default, the scene would look different every time the window pass stretches it instead
+		SDL_SetTextureScaleMode(_softwareTexture, SDL_SCALEMODE_NEAREST);
+#	endif
 		_softwareTextureWidth = width;
 		_softwareTextureHeight = height;
-		// Give the root screen viewport a CPU framebuffer of the same size to render into
-		RHI::Device::ResizeScreenFramebuffer(width, height);
 	}
 
 	void SdlGfxDevice::PresentSoftware()
 	{
+#	if !defined(DEATH_TARGET_XBOX)
 		if (_softwareRenderer == nullptr) {
 			return;
 		}
+#	endif
 		// Render any draws the tile renderer deferred this frame into the screen buffer before we read it
 		RHI::Device::FlushSoftwareRenderer();
 		// All of this frame's Combine draws have run by now, so any lighting entries still queued are leftovers
 		RHI::Device::EndFrame();
 		const auto fb = RHI::Device::GetScreenFramebuffer();
+#	if defined(DEATH_TARGET_XBOX)
+		if (fb.pixels != nullptr && fb.width > 0 && fb.height > 0) {
+			XboxPlatform::PresentFrame(reinterpret_cast<const std::uint8_t*>(fb.pixels), fb.width, fb.height, fb.strideBytes);
+		}
+#	else
 		// The render pipeline sizes the screen framebuffer to the internal/logical resolution (see
 		// UpscaleRenderPass, which resizes it on the software backend); keep the streaming texture matched to
 		// that size so SDL_RenderCopyEx below stretches the low-resolution image up to the window. The window
 		// (drawable) size no longer drives the framebuffer size — this is what makes the software renderer draw
-		// the scene at the cheap internal resolution instead of the full window resolution.
+		// the scene at the cheap internal resolution instead of the full window resolution. Only a frame with a
+		// window pass, i.e. with the interface drawn over the scene, comes in the size of the window.
 		if (fb.pixels != nullptr && fb.width > 0 && fb.height > 0 &&
 			(fb.width != _softwareTextureWidth || fb.height != _softwareTextureHeight)) {
-			ResizeSoftwareTarget(fb.width, fb.height);
+			ResizeSoftwareTexture(fb.width, fb.height);
 		}
 		if (_softwareTexture == nullptr) {
 			return;
@@ -1003,6 +1025,7 @@ namespace nCine::Backends
 		SDL_RenderCopy(_softwareRenderer, _softwareTexture, nullptr, nullptr);
 #	endif
 		SDL_RenderPresent(_softwareRenderer);
+#	endif
 	}
 #endif
 

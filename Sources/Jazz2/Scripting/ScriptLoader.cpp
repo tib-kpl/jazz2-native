@@ -9,32 +9,122 @@
 
 #include <angelscript_death.h>
 
+#include <Environment.h>
 #include <Base/Format.h>
 #include <Containers/GrowableArray.h>
 #include <Containers/StringConcatenable.h>
 #include <IO/FileSystem.h>
 #include <Utf8.h>
+#if defined(WITH_THREADS)
+#	include <Threading/Event.h>
+#	include <Threading/Spinlock.h>
+#	include <Threading/Thread.h>
+#endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <cwchar>
+#include <mutex>
+
+#if defined(DEATH_TARGET_EMSCRIPTEN)
+#	include <emscripten/stack.h>
+#endif
 
 using namespace Death::IO;
+#if defined(WITH_THREADS)
+using namespace Death::Threading;
+#endif
 
 namespace Jazz2::Scripting
 {
+	namespace
+	{
+		// Limits of what is collected from a script before it's compiled, it can come from any server
+		constexpr std::size_t MaxNamespaceLength = 1024;
+		constexpr std::size_t MaxDeclarationLength = 4096;
+		constexpr std::int32_t MaxIncludeDepth = 64;
+	}
+
 	asIScriptEngine* ScriptLoader::_lastEngine = nullptr;
 	void* ScriptLoader::_lastOwner = nullptr;
 
+#if defined(WITH_THREADS)
+	struct ScriptLoader::Watchdog
+	{
+		static constexpr std::uint32_t PollMs = 1000;
+		// Native code can call more functions of the script in a row, each has to be aborted
+		static constexpr std::uint32_t AbortPollMs = 10;
+
+		Watchdog(ScriptLoader* owner)
+			: Owner(owner), LimitPolls(UINT32_MAX) {}
+
+		~Watchdog()
+		{
+			Exit.SetEvent();
+			Worker.Join();
+		}
+
+		void Run()
+		{
+			std::uint32_t lastSerial = 0, polls = 0, waitMs = PollMs;
+			while (!Exit.Wait(waitMs)) {
+				std::uint32_t serial = Owner->_callSerial.load(std::memory_order_relaxed);
+				bool isWatched = ((serial & 1) != 0);
+#if defined(WITH_ANGELSCRIPT_DEBUGGER)
+				isWatched = (isWatched && !ScriptDebugger::IsEnabled());
+#endif
+				if (!isWatched || serial != lastSerial) {
+					lastSerial = serial;
+					polls = 0;
+					waitMs = PollMs;
+					continue;
+				}
+				// The polls are counted instead of the time, so nothing is stopped after the computer was asleep
+				if (++polls < LimitPolls.load(std::memory_order_relaxed)) {
+					continue;
+				}
+				Owner->_timeLimitExceeded.store(true, std::memory_order_relaxed);
+				Owner->StopScript();
+				std::unique_lock lock(ContextsLock);
+				for (asIScriptContext* ctx : Contexts) {
+					ctx->Abort();
+				}
+				waitMs = AbortPollMs;
+			}
+		}
+
+		ScriptLoader* Owner;
+		std::atomic<std::uint32_t> LimitPolls;
+		// All contexts the loader created, they live as long as the loader
+		SmallVector<asIScriptContext*, 4> Contexts;
+		Spinlock ContextsLock;
+		ManualResetEvent Exit;
+		Thread Worker;
+	};
+#endif
+
 	ScriptLoader::ScriptLoader()
-		: _module(nullptr), _scriptContextType(ScriptContextType::Unknown), _timedContextDepth(0), _gcObjectsSeen(0), _gcTick(INT32_MIN),
-			_messageSink(nullptr), _collecting(nullptr)
+		: _module(nullptr), _scriptContextType(ScriptContextType::Unknown),
+#if defined(WITH_THREADS)
+			_watchdog(std::make_unique<Watchdog>(this)), _callSerial(0), _contextDepth(0), _timeLimitExceeded(false), _stopReported(false),
+#endif
+			_timedContextDepth(0), _gcObjectsSeen(0), _gcTick(INT32_MIN),
+			_messageSink(nullptr), _messageCount(0), _collecting(nullptr), _includeDepth(0), _playerMovesRevision(0)
 #if defined(WITH_ANGELSCRIPT_HOT_RELOAD) && defined(DEATH_TARGET_WINDOWS) && !defined(DEATH_TARGET_WINDOWS_RT)
 			, _watchNotificationsOpened(false), _watchCheckPending(false)
 #endif
 	{
+		// A script can read variables and objects nobody wrote to yet, and send it to its server. What the game had in that
+		// memory before must not be there.
+		static const std::int32_t memoryResult = asSetGlobalMemoryFunctions([](std::size_t size) -> void* { return std::calloc(1, size); }, std::free);
+		static_cast<void>(memoryResult);
+
 		_engine = asCreateScriptEngine();
 		_engine->SetEngineProperty(asEP_COPY_SCRIPT_SECTIONS, true);
 		_engine->SetEngineProperty(asEP_PROPERTY_ACCESSOR_MODE, 2); // Required to allow chained assignment to properties
+		_engine->SetEngineProperty(asEP_MAX_NESTED_CALLS, 32); // The default 100 wouldn't fit in a small stack, e.g. on the web
+		_engine->SetEngineProperty(asEP_MAX_STACK_SIZE, 16 * 1024 * 1024); // Endless recursion would take all the memory
+		_engine->SetEngineProperty(asEP_MAX_CALL_STACK_SIZE, 100000);
 #if ANGELSCRIPT_VERSION >= 23600
 		_engine->SetEngineProperty(asEP_IGNORE_DUPLICATE_SHARED_INTF, true);
 #endif
@@ -57,9 +147,17 @@ namespace Jazz2::Scripting
 #if defined(WITH_ANGELSCRIPT_HOT_RELOAD) && defined(DEATH_TARGET_WINDOWS) && !defined(DEATH_TARGET_WINDOWS_RT)
 		CloseWatchNotifications();
 #endif
+		// No code of the script runs anymore, the game it would use is gone
+		StopScript();
+#if defined(WITH_THREADS)
+		_watchdog = nullptr;
+#endif
+		// Destroying the objects of the script asks for contexts too, not for those released here
+		_engine->SetContextCallbacks(nullptr, nullptr, nullptr);
 		for (auto ctx : _contextPool) {
 			ctx->Release();
 		}
+		_contextPool.clear();
 		for (auto& entry : _cachedTypeInfos) {
 			entry.second->Release();
 		}
@@ -117,6 +215,45 @@ namespace Jazz2::Scripting
 			_engine->GarbageCollect(asGC_ONE_STEP | asGC_DESTROY_GARBAGE | asGC_DETECT_GARBAGE, std::max<asUINT>(added, currentSize / 64 + 1));
 		}
 	}
+
+	void ScriptLoader::SetTimeLimit(std::uint32_t seconds)
+	{
+#if defined(WITH_THREADS)
+		_watchdog->LimitPolls.store(seconds * 1000 / Watchdog::PollMs, std::memory_order_relaxed);
+		if (!_watchdog->Worker) {
+			ThreadOptions options;
+			options.Name = "Script watchdog";
+			_watchdog->Worker = Thread(options, [](void* arg) {
+				static_cast<Watchdog*>(arg)->Run();
+			}, _watchdog.get());
+		}
+#else
+		static_cast<void>(seconds);
+#endif
+	}
+
+	void ScriptLoader::StopScript()
+	{
+		_engine->SetEngineProperty(asEP_ABORT_EXECUTION, true);
+	}
+
+#if defined(WITH_THREADS)
+	void ScriptLoader::ReportStopped(asIScriptContext* ctx)
+	{
+		_stopReported = true;
+
+		asIScriptFunction* func = (ctx->GetState() == asEXECUTION_ABORTED ? ctx->GetFunction() : nullptr);
+		if (func != nullptr) {
+			const char* sectionName = nullptr;
+			std::int32_t line = ctx->GetLineNumber(0, nullptr, &sectionName);
+			LOGE("The script was stopped, it ran for too long in \"{}\" ({}:{})", func->GetDeclaration(),
+				sectionName != nullptr ? sectionName : "", line);
+		} else {
+			LOGE("The script was stopped, it ran for too long");
+		}
+		OnScriptStopped();
+	}
+#endif
 
 	String ScriptLoader::RealPath(StringView path)
 	{
@@ -251,20 +388,20 @@ namespace Jazz2::Scripting
 		std::int32_t nested = 0;
 		while (pos < scriptSize) {
 			asUINT len = 0;
-			asETokenClass t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+			asETokenClass t = ParseToken(scriptContent, pos, len);
 			if (t == asTC_UNKNOWN && scriptContent[pos] == '#' && (pos + 1 < scriptSize)) {
 				std::int32_t start = pos++;
 
-				t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				t = ParseToken(scriptContent, pos, len);
 
 				StringView token = scriptContent.slice(pos, pos + len);
 				pos += len;
 
 				if (token == "if"_s) {
-					t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+					t = ParseToken(scriptContent, pos, len);
 					if (t == asTC_WHITESPACE) {
 						pos += len;
-						t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+						t = ParseToken(scriptContent, pos, len);
 					}
 
 					if (t == asTC_IDENTIFIER) {
@@ -304,7 +441,7 @@ namespace Jazz2::Scripting
 		pos = 0;
 		while (pos < scriptSize) {
 			asUINT len = 0;
-			asETokenClass t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+			asETokenClass t = ParseToken(scriptContent, pos, len);
 			if (t == asTC_COMMENT || t == asTC_WHITESPACE) {
 				pos += len;
 				continue;
@@ -326,14 +463,14 @@ namespace Jazz2::Scripting
 						t = asTC_UNKNOWN;
 						break;
 					}
-					t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+					t = ParseToken(scriptContent, pos, len);
 				} while (t == asTC_COMMENT || t == asTC_WHITESPACE);
 
 				if (t == asTC_IDENTIFIER) {
 					currentClass = scriptContent.slice(pos, pos + len);
 
 					while (pos < scriptSize) {
-						_engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+						ParseToken(scriptContent, pos, len);
 
 						if (scriptContent[pos] == '{') {
 							pos += len;
@@ -362,17 +499,20 @@ namespace Jazz2::Scripting
 			if (token == "namespace"_s) {
 				do {
 					pos += len;
-					t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+					t = ParseToken(scriptContent, pos, len);
 				} while (t == asTC_COMMENT || t == asTC_WHITESPACE);
 
-				if (!currentNamespace.empty()) {
-					currentNamespace += "::"_s;
+				// The compiler refuses much fewer nested ones
+				if (currentNamespace.size() < MaxNamespaceLength) {
+					if (!currentNamespace.empty()) {
+						currentNamespace += "::"_s;
+					}
+					currentNamespace += scriptContent.slice(pos, pos + len);
 				}
-				currentNamespace += scriptContent.slice(pos, pos + len);
 
 				// Search until first { is encountered
 				while (pos < scriptSize) {
-					_engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+					ParseToken(scriptContent, pos, len);
 
 					// If start of namespace section encountered stop
 					if (scriptContent[pos] == '{') {
@@ -411,15 +551,15 @@ namespace Jazz2::Scripting
 			} else if (token == "#"_s && (pos + 1 < scriptSize)) {
 				std::int32_t start = pos++;
 
-				t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				t = ParseToken(scriptContent, pos, len);
 				if (t == asTC_IDENTIFIER) {
 					token = scriptContent.slice(pos, pos + len);
 					if (token == "include"_s) {
 						pos += len;
-						t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+						t = ParseToken(scriptContent, pos, len);
 						if (t == asTC_WHITESPACE) {
 							pos += len;
-							t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+							t = ParseToken(scriptContent, pos, len);
 						}
 
 						if (t == asTC_VALUE && len > 2 && (scriptContent[pos] == '"' || scriptContent[pos] == '\'')) {
@@ -478,12 +618,20 @@ namespace Jazz2::Scripting
 		_collecting->Sections.push_back({ path, Death::move(scriptContent) });
 
 		if (includes.size() > 0) {
+			if (_includeDepth >= MaxIncludeDepth) {
+				LOGE("Too many nested includes in \"{}\"", path);
+				return ScriptContextType::Unknown;
+			}
+
 			// Load all included scripts
+			_includeDepth++;
 			for (auto& include : includes) {
 				if (AddScriptFromFile(include, definedSymbols) == ScriptContextType::Unknown) {
+					_includeDepth--;
 					return ScriptContextType::Unknown;
 				}
 			}
+			_includeDepth--;
 		}
 
 		return contextType;
@@ -508,7 +656,27 @@ namespace Jazz2::Scripting
 		for (const ScriptBuildInput::Section& section : input.Sections) {
 			target->AddScriptSection(section.Name.data(), section.Code.data(), section.Code.size(), 0);
 		}
+
+		// A script of a hostile server could exhaust the stack or never finish
+		constexpr std::uint64_t MaxBuildTimeMs = 120 * 1000;
+		constexpr std::size_t MaxBuildStackSize = 1024 * 1024;
+		std::size_t stackRemaining = 256 * 1024;
+#if defined(WITH_THREADS)
+		std::size_t stackSize;
+		if (!Thread::GetCurrentStackInfo(stackSize, stackRemaining)) {
+			stackRemaining = 256 * 1024;
+		}
+#elif defined(DEATH_TARGET_EMSCRIPTEN)
+		stackRemaining = emscripten_stack_get_free();
+#endif
+		std::uint64_t endTime = Environment::QueryCoarseInterruptTimeAsMs() + MaxBuildTimeMs;
+		asSetBuildLimits(_engine, asUINT(std::min(stackRemaining / 4 * 3, MaxBuildStackSize)), [](void* param) {
+			return (Environment::QueryCoarseInterruptTimeAsMs() > *static_cast<std::uint64_t*>(param));
+		}, &endTime);
+		_messageCount = 0;
+		_exceptionCounts.clear();
 		std::int32_t r = target->Build();
+		asSetBuildLimits(_engine, 0, nullptr, nullptr);
 		if (r < 0) {
 			return (ScriptBuildResult)r;
 		}
@@ -520,12 +688,20 @@ namespace Jazz2::Scripting
 		return ScriptBuildResult::Success;
 	}
 
+	void ScriptLoader::UpdatePlayerMoves()
+	{
+		_playerMoves = PlayerMoveAnalyzer::Analyze(_engine, _module);
+		_playerMovesRevision++;
+	}
+
 	ScriptBuildResult ScriptLoader::Build(ScriptBuildInput& input)
 	{
 		ScriptBuildResult r = BuildInto(_module, input);
 		if (r != ScriptBuildResult::Success) {
 			return r;
 		}
+
+		UpdatePlayerMoves();
 
 		// After the script has been built, the metadata strings should be stored for later lookup
 		for (auto& decl : _foundDeclarations) {
@@ -549,6 +725,10 @@ namespace Jazz2::Scripting
 					} else {
 						std::int32_t typeId = _module->GetTypeIdByDecl(decl.ParentClass.data());
 						asITypeInfo* type = _engine->GetTypeInfoById(typeId);
+						if (type == nullptr) {
+							// Only classes that use a mixin class have a type
+							break;
+						}
 						asIScriptFunction* func = type->GetMethodByDecl(decl.Declaration.data());
 						if (func != nullptr) {
 							auto it = _classMetadataMap.find(typeId);
@@ -582,6 +762,10 @@ namespace Jazz2::Scripting
 						}
 
 						asITypeInfo* type = _engine->GetTypeInfoById(typeId);
+						if (type == nullptr) {
+							// Only classes that use a mixin class have a type
+							break;
+						}
 						asIScriptFunction* func = type->GetMethodByName(String("get_" + decl.Declaration).data());
 						if (func != nullptr) {
 							auto entry = it->second.FuncMetadataMap.emplace(func->GetId(), Array<String>(NoInit, decl.Metadata.size())).first;
@@ -610,6 +794,10 @@ namespace Jazz2::Scripting
 						}
 
 						asITypeInfo* objectType = _engine->GetTypeInfoById(typeId);
+						if (objectType == nullptr) {
+							// Only classes that use a mixin class have a type
+							break;
+						}
 						std::int32_t idx = -1;
 						for (std::uint32_t i = 0; i < (std::uint32_t)objectType->GetPropertyCount(); i++) {
 							const char* name;
@@ -648,6 +836,10 @@ namespace Jazz2::Scripting
 						}
 
 						asITypeInfo* objectType = _engine->GetTypeInfoById(typeId);
+						if (objectType == nullptr) {
+							// Only classes that use a mixin class have a type
+							break;
+						}
 						std::int32_t idx = -1;
 						for (std::uint32_t i = 0; i < (std::uint32_t)objectType->GetPropertyCount(); i++) {
 							const char* name;
@@ -662,8 +854,7 @@ namespace Jazz2::Scripting
 							auto entry = it->second.VarMetadataMap.emplace(idx, Array<String>(NoInit, decl.Metadata.size())).first;
 							std::uninitialized_move(decl.Metadata.begin(), decl.Metadata.end(), entry->second.data());
 						} else {
-							asITypeInfo* type = _engine->GetTypeInfoById(typeId);
-							asIScriptFunction* func = type->GetMethodByDecl(decl.Declaration.data());
+							asIScriptFunction* func = objectType->GetMethodByDecl(decl.Declaration.data());
 							if (func != nullptr) {
 								auto entry = it->second.FuncMetadataMap.emplace(func->GetId(), Array<String>(NoInit, decl.Metadata.size())).first;
 								std::uninitialized_move(decl.Metadata.begin(), decl.Metadata.end(), entry->second.data());
@@ -690,6 +881,30 @@ namespace Jazz2::Scripting
 	void ScriptLoader::SetMessageSink(SmallVectorImpl<ScriptMessage>* sink)
 	{
 		_messageSink = sink;
+	}
+
+	Array<std::uint8_t> ScriptLoader::SaveMainModule() const
+	{
+		class WriteStream : public asIBinaryStream
+		{
+		public:
+			Array<std::uint8_t> Data;
+
+			int Read(void* ptr, asUINT size) override {
+				return -1;
+			}
+
+			int Write(const void* ptr, asUINT size) override {
+				arrayAppend(Data, arrayView(static_cast<const std::uint8_t*>(ptr), size));
+				return 0;
+			}
+		};
+
+		WriteStream stream;
+		if (_module == nullptr || _module->SaveByteCode(&stream, false) < 0) {
+			return {};
+		}
+		return Death::move(stream.Data);
 	}
 
 #if defined(WITH_ANGELSCRIPT_BYTECODE_CACHE)
@@ -815,7 +1030,7 @@ namespace Jazz2::Scripting
 
 		BytecodeHash hash;
 		// The format of the fork, changed when it saves something new
-		hash.AddText(ANGELSCRIPT_VERSION_STRING "/Jazz2-1"_s);
+		hash.AddText(ANGELSCRIPT_VERSION_STRING "/" ANGELSCRIPT_UPSTREAM_COMMIT "/Jazz2-1"_s);
 		hash.AddNumber(sizeof(void*));
 		for (std::int32_t prop = 1; prop < asEP_LAST_PROPERTY; prop++) {
 			hash.AddNumber(std::int64_t(_engine->GetEngineProperty(asEEngineProp(prop))));
@@ -1001,8 +1216,17 @@ namespace Jazz2::Scripting
 				result = (asHotSwapModule(_module, rebuilt, &changed, &added) >= 0 ? HotReloadResult::Reloaded : HotReloadResult::NotSupported);
 				changedCount = changed;
 				addedCount = added;
+#if defined(WITH_THREADS)
+				if (result == HotReloadResult::Reloaded && _timeLimitExceeded.load(std::memory_order_relaxed)) {
+					// The endless loop may be fixed now
+					_timeLimitExceeded.store(false, std::memory_order_relaxed);
+					_stopReported = false;
+					_engine->SetEngineProperty(asEP_ABORT_EXECUTION, false);
+				}
+#endif
 			}
 			rebuilt->Discard();
+			UpdatePlayerMoves();
 			// What the module had is freed, the automatic collection did it in Discard()
 			_engine->GarbageCollect();
 		}
@@ -1012,6 +1236,16 @@ namespace Jazz2::Scripting
 	}
 #endif
 
+	asETokenClass ScriptLoader::ParseToken(StringView scriptContent, std::int32_t pos, asUINT& len) const
+	{
+		if (pos >= std::int32_t(scriptContent.size())) {
+			// The engine would return one more character
+			len = 0;
+			return asTC_UNKNOWN;
+		}
+		return _engine->ParseToken(&scriptContent[pos], scriptContent.size() - pos, &len);
+	}
+
 	std::int32_t ScriptLoader::ExcludeCode(String& scriptContent, std::int32_t pos)
 	{
 		std::int32_t scriptSize = (std::int32_t)scriptContent.size();
@@ -1019,12 +1253,12 @@ namespace Jazz2::Scripting
 		std::int32_t nested = 0;
 
 		while (pos < scriptSize) {
-			_engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+			ParseToken(scriptContent, pos, len);
 			if (scriptContent[pos] == '#') {
 				scriptContent[pos] = ' ';
 				pos++;
 
-				_engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				ParseToken(scriptContent, pos, len);
 
 				StringView token = scriptContent.slice(pos, pos + len);
 
@@ -1064,7 +1298,7 @@ namespace Jazz2::Scripting
 		// Skip until ; or { whichever comes first
 		char prevSignificant = '\0';
 		while (pos < scriptSize && scriptContent[pos] != ';' && scriptContent[pos] != '{') {
-			asETokenClass t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+			asETokenClass t = ParseToken(scriptContent, pos, len);
 			if (t == asTC_IDENTIFIER && prevSignificant != '@' && prevSignificant != '.') {
 				// Scripts of JJ2+ declare value conversions as `jjPALCOLOR opImplCast()`, which AngelScript means for handles
 				// only - its compiler asserts on such a method (JJ2+ has the asserts compiled out), the conversion is the same
@@ -1101,7 +1335,7 @@ namespace Jazz2::Scripting
 
 			std::int32_t level = 1;
 			while (level > 0 && pos < scriptSize) {
-				asETokenClass t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				asETokenClass t = ParseToken(scriptContent, pos, len);
 				if (t == asTC_KEYWORD) {
 					if (scriptContent[pos] == '{') {
 						level++;
@@ -1181,7 +1415,7 @@ namespace Jazz2::Scripting
 			std::int32_t level = 1;
 			asUINT len = 0;
 			while (level > 0 && pos < scriptSize) {
-				asETokenClass t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				asETokenClass t = ParseToken(scriptContent, pos, len);
 				if (t == asTC_KEYWORD) {
 					if (scriptContent[pos] == '[') {
 						level++;
@@ -1206,13 +1440,13 @@ namespace Jazz2::Scripting
 				pos += len;
 			}
 
-			metadata.emplace_back(String(Death::move(metadataString)));
+			metadata.emplace_back(metadataString.data(), metadataString.size());
 
 			// Check for more metadata, possibly separated by comments
-			asETokenClass t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+			asETokenClass t = ParseToken(scriptContent, pos, len);
 			while (t == asTC_COMMENT || t == asTC_WHITESPACE) {
 				pos += len;
-				t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				t = ParseToken(scriptContent, pos, len);
 			}
 
 			if (scriptContent[pos] != '[') {
@@ -1238,7 +1472,7 @@ namespace Jazz2::Scripting
 		// Skip white spaces, comments and leading decorators
 		do {
 			pos += len;
-			t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+			t = ParseToken(scriptContent, pos, len);
 			token = scriptContent.sliceSize(pos, len);
 		} while (t == asTC_WHITESPACE || t == asTC_COMMENT ||
 				  token == "private"_s || token == "protected"_s || token == "shared"_s ||
@@ -1250,7 +1484,7 @@ namespace Jazz2::Scripting
 			if (token == "interface"_s || token == "class"_s || token == "enum"_s) {
 				do {
 					pos += len;
-					t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+					t = ParseToken(scriptContent, pos, len);
 				} while (t == asTC_WHITESPACE || t == asTC_COMMENT);
 
 				if (t == asTC_IDENTIFIER) {
@@ -1270,8 +1504,8 @@ namespace Jazz2::Scripting
 				std::int32_t nestedParenthesis = 0;
 				declaration += scriptContent.slice(pos, pos + len);
 				pos += len;
-				for (; pos < scriptSize;) {
-					t = _engine->ParseToken(&scriptContent[pos], scriptSize - pos, &len);
+				for (; pos < scriptSize && declaration.size() < MaxDeclarationLength;) {
+					t = ParseToken(scriptContent, pos, len);
 					token = scriptContent.sliceSize(pos, len);
 					if (t == asTC_KEYWORD) {
 						if (token == "{"_s && nestedParenthesis == 0) {
@@ -1520,15 +1754,43 @@ namespace Jazz2::Scripting
 		}
 
 		// Check if there is a free context available in the pool
-		asIScriptContext* ctx = (!_this->_contextPool.empty() ? _this->_contextPool.pop_back_val() : engine->CreateContext());
+		asIScriptContext* ctx;
+		if (!_this->_contextPool.empty()) {
+			ctx = _this->_contextPool.pop_back_val();
+		} else {
+			ctx = engine->CreateContext();
+#if defined(WITH_THREADS)
+			std::unique_lock lock(_this->_watchdog->ContextsLock);
+			_this->_watchdog->Contexts.push_back(ctx);
+#endif
+		}
+#if defined(WITH_THREADS)
+		if (_this->_contextDepth++ == 0) {
+			_this->_callSerial.store(_this->_callSerial.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+		}
+#endif
 #if defined(WITH_ANGELSCRIPT_DEBUGGER)
 		ScriptDebugger::OnContextRequested(ctx);
 #endif
+		_this->OnContextRequested(ctx);
 		return ctx;
 	}
 
 	void ScriptLoader::ReturnContextCallback(asIScriptEngine* engine, asIScriptContext* ctx, void* param)
 	{
+		auto _this = static_cast<ScriptLoader*>(param);
+#if defined(WITH_THREADS)
+		if DEATH_UNLIKELY(_this->_timeLimitExceeded.load(std::memory_order_relaxed)) {
+			// The script may see the request of the other thread half done and end only suspended
+			if (ctx->GetState() == asEXECUTION_SUSPENDED) {
+				ctx->Abort();
+			}
+			if (!_this->_stopReported && (_this->_contextDepth == 1 || ctx->GetState() == asEXECUTION_ABORTED)) {
+				_this->ReportStopped(ctx);
+			}
+		}
+#endif
+
 		// Unprepare the context to free any objects it may still hold (e.g., return value)
 		// This must be done before making the context available for re-use, as the clean
 		// up may trigger other script executions, e.g., if a destructor needs to call a function.
@@ -1536,10 +1798,15 @@ namespace Jazz2::Scripting
 #if defined(WITH_ANGELSCRIPT_DEBUGGER)
 		ScriptDebugger::OnContextReturned(ctx);
 #endif
+		_this->OnContextReturned(ctx);
 
 		// Place the context into the pool for when it will be needed again
-		auto _this = static_cast<ScriptLoader*>(param);
 		_this->_contextPool.push_back(ctx);
+#if defined(WITH_THREADS)
+		if (--_this->_contextDepth == 0) {
+			_this->_callSerial.store(_this->_callSerial.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+		}
+#endif
 
 		// Calls within one frame add up into the same counter
 		if (_this->_timedContextDepth > 0 && --_this->_timedContextDepth == 0) {
@@ -1552,6 +1819,12 @@ namespace Jazz2::Scripting
 	{
 		if (_messageSink != nullptr) {
 			_messageSink->push_back({ msg.section != nullptr ? String(msg.section) : String(), msg.row, msg.col, msg.type, msg.message });
+		}
+
+		// The log is written to the disk after every error, a script can have any number of them
+		constexpr std::uint32_t MaxLoggedMessages = 1000;
+		if (++_messageCount > MaxLoggedMessages) {
+			return;
 		}
 #if defined(WITH_ANGELSCRIPT_DEBUGGER)
 		if (ScriptDebugger::IsEnabled()) {
@@ -1576,6 +1849,27 @@ namespace Jazz2::Scripting
 		}
 #else
 		static_cast<void>(msg);
+#endif
+	}
+
+	void ScriptLoader::LogException(asIScriptContext* ctx)
+	{
+#if defined(DEATH_TRACE)
+		// The log is written to the disk after every error, and a function can fail in every tick
+		constexpr std::uint32_t MaxLoggedPerLine = 20;
+
+		int column = 0; const char* sectionName = nullptr;
+		std::int32_t line = ctx->GetExceptionLineNumber(&column, &sectionName);
+		asIScriptFunction* function = ctx->GetExceptionFunction();
+		auto _this = static_cast<ScriptLoader*>(ctx->GetEngine()->GetUserData(EngineToOwner));
+		std::uint32_t count = ++_this->_exceptionCounts[(std::uint64_t(std::uint32_t(function->GetId())) << 32) | std::uint32_t(line)];
+		if (count <= MaxLoggedPerLine) {
+			__DEATH_TRACE(TraceLevel::Error, "AngelScript!", "An exception \"{}\" occurred in \"{}\" (called from \"{}:{}({})\"){}",
+				ctx->GetExceptionString(), function->GetDeclaration(), sectionName, line, column,
+				count == MaxLoggedPerLine ? ", more of them there aren't logged" : "");
+		}
+#else
+		static_cast<void>(ctx);
 #endif
 	}
 

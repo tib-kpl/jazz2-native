@@ -2,11 +2,16 @@
 
 #if defined(WITH_MULTIPLAYER) || defined(DOXYGEN_GENERATING_OUTPUT)
 
+#include "AccessEntry.h"
+#include "AdminRights.h"
+#include "Announcement.h"
 #include "MpGameMode.h"
 #include "../LevelInitialization.h"
 #include "../PreferencesCache.h"
 
 #include "../../nCine/Base/HashMap.h"
+
+#include <memory>
 
 #include <Containers/SmallVector.h>
 
@@ -15,27 +20,26 @@ using namespace nCine;
 
 namespace Jazz2::Multiplayer
 {
-	/**
-		@brief Playlist entry in @ref ServerConfiguration
-		
-		Describes a single round in a server's rotation: the level to play and its game mode along with the
-		per-round rules (health, time limits, win conditions and similar). Unspecified fields inherit their
-		values from the root @ref ServerConfiguration.
+	struct SavedConfiguration;
 
-		In @ref MpGameMode::Cooperation, an entry with a story level that has a next level set covers the rest of
-		its episode: reaching the exit continues with the next level automatically, still with this entry's
-		settings, and the next entry is applied only once the episode ends. See @ref ServerConfiguration for details.
+	/**
+		@brief Rules of a round
+
+		Shared by @ref ServerConfiguration, where they apply to every round, and @ref PlaylistEntry, where they can be changed for
+		a single one. How they're read from the configuration is described by @ref ServerOption.
 	*/
-	struct PlaylistEntry
+	struct RoundOptions
 	{
-		/** @brief Level name in `<episode>/<level>` format */
-		String LevelName;
 		/** @brief Game mode */
 		MpGameMode GameMode;
-
-		/** @brief Whether reforged gameplay is enabled */
+		/** @brief Whether reforged gameplay is enabled, see @ref PreferencesCache::EnableReforgedGameplay */
 		bool ReforgedGameplay;
-		/** @brief Whether players are allowed to climb ledges, inherits @ref ReforgedGameplay if not specified */
+		/**
+		 * @brief Whether players are allowed to climb ledges, inherits @ref ReforgedGameplay if not specified
+		 *
+		 * Players can still turn ledge climbing off for themselves with @ref PreferencesCache::EnableLedgeClimb,
+		 * but they can never turn it on if the server doesn't allow it.
+		 */
 		bool AllowLedgeClimb;
 		/** @brief Number of teams in team game modes (2-4, ignored in non-team modes) */
 		std::uint8_t TeamCount;
@@ -45,10 +49,10 @@ namespace Jazz2::Multiplayer
 		bool AllowTeamSelection;
 		/** @brief Whether players on the same team can damage each other */
 		bool FriendlyFire;
-		/** @brief Whether every player has limited number of lives, the game ends when only one player remains */
-		bool Elimination;
 		/** @brief Whether players are recolored to their team color in team modes (forces the primary fur section, ignored in non-team modes) */
 		bool ColorizePlayersByTeam;
+		/** @brief Whether every player has limited number of lives, the game ends when only one player remains */
+		bool Elimination;
 		/** @brief Initial player health, default is unlimited for Race and Treasure Hunt, otherwise 5 */
 		std::int32_t InitialPlayerHealth;
 		/** @brief Maximum number of seconds for a game */
@@ -61,11 +65,15 @@ namespace Jazz2::Multiplayer
 		std::uint32_t TotalKills;
 		/** @brief Total number of laps, default is 3 (Race) */
 		std::uint32_t TotalLaps;
-		/** @brief Total number of treasure to collect to win (Treasure Hunt); default is 0, which auto-weights the target from the level's treasure */
+		/** @brief Total number of treasure collected, default is 0 for automatic calculation (Treasure Hunt) */
 		std::uint32_t TotalTreasureCollected;
-		/** @brief Duration of overtime in seconds, 0 for none, negative for the default of the game mode */
+		/**
+		 * @brief Duration of overtime in seconds, 0 for none, negative for the default of the game mode
+		 *
+		 * Use @ref GetOvertimeSecs() to get the duration that applies.
+		 */
 		std::int32_t OvertimeSecs;
-		/** @brief Number of lives of every player (Last Rabbit Standing modes) */
+		/** @brief Number of lives of every player (Last Rabbit Standing modes), also the most a player can have in Team Last Rabbit Standing */
 		std::uint32_t PlayerLives;
 		/** @brief Number of lives of every team (Team Last Rabbit Standing) */
 		std::uint32_t TeamLives;
@@ -75,7 +83,7 @@ namespace Jazz2::Multiplayer
 		bool LateJoinersCanPlay;
 		/** @brief Whether all teams start over after a capture (Death Capture The Flag) or a point (Jailbreak), otherwise only the losing ones */
 		bool ResetAllTeams;
-		/** @brief Whether every shot does 1 more heart of damage */
+		/** @brief Whether every shot does 1 more heart of damage, some modes also turn it on in overtime */
 		bool AmplifyDamage;
 		/** @brief Whether an injured player passes the flag or the gems to a nearby teammate with full health */
 		bool AllowPassing;
@@ -85,12 +93,26 @@ namespace Jazz2::Multiplayer
 		std::uint32_t ExtraDroppedGems;
 		/** @brief Whether dropped gems go straight to the attacker (Head Hunters) */
 		bool TransferDroppedGems;
-		/** @brief Whether dying by own fault (a pit, spikes) costs a point */
+		/** @brief Whether every death by own fault costs a point (a pit always costs an own roast) */
 		bool PunishSelfDeaths;
 		/** @brief Whether a death by own fault costs the own team a point, otherwise the other teams gain one */
 		bool SelfDeathCostsTeamPoint;
-		/** @brief Whether roasting a teammate costs the own team a point, otherwise the other teams gain one */
+		/** @brief Whether roasting a teammate costs the own team a point, otherwise the other teams gain one (with @ref FriendlyFire) */
 		bool FriendlyFireCostsTeamPoint;
+		/**
+		 * @brief Whether players bump into each other; if disabled, they all pass through each other
+		 *
+		 * Only meaningful together with @ref PlayerCollisionSet - left unconfigured, the game mode decides.
+		 */
+		bool PlayerCollision;
+		/**
+		 * @brief Whether @ref PlayerCollision was given explicitly
+		 *
+		 * Unset, players collide in every mode, but teammates pass through each other in team modes without friendly fire,
+		 * and players who can't hurt each other in a running round of Roast Tag, Pestilence and Jailbreak. Set, the
+		 * configured value wins outright in every mode. Nobody bumps into a blinking player either way.
+		 */
+		bool PlayerCollisionSet;
 		/**
 		 * @brief Whether players can stand on top of each other; if disabled, they bump apart on every axis
 		 *
@@ -102,7 +124,7 @@ namespace Jazz2::Multiplayer
 		 *
 		 * Unset, stacking is enabled for @ref MpGameMode::Cooperation and for nothing else: standing on a
 		 * team-mate helps them reach somewhere, while in a mode where the others are opponents it is a way of
-		 * pinning them. Set, the configured value wins outright in every mode.
+		 * pinning them. Set, the configured value wins outright in every mode. Unset, it's off with @ref PlayerCollision disabled.
 		 */
 		bool PlayerStackingSet;
 		/**
@@ -118,10 +140,68 @@ namespace Jazz2::Multiplayer
 		 * @ref MpGameMode::Cooperation and for nothing else. Set, the configured value wins outright in every mode.
 		 */
 		bool AllowMinimapSet;
-		/** @brief Whether players may be shown more of the level, see @ref ServerConfiguration::AllowExtendedView */
+		/**
+		 * @brief Whether players may be shown more of the level
+		 *
+		 * The world is then shown at up to @ref Rendering::UpscaleRenderPass::ExtendedViewWidth x
+		 * @ref Rendering::UpscaleRenderPass::ExtendedViewHeight instead of the default view to players whose display
+		 * is large enough. A display wider than 16:9 is never shown more than a 16:9 one. Only meaningful together
+		 * with @ref AllowExtendedViewSet - left unconfigured, the game mode decides.
+		 */
 		bool AllowExtendedView;
-		/** @brief Whether @ref AllowExtendedView was given explicitly, see @ref ServerConfiguration::AllowExtendedViewSet */
+		/**
+		 * @brief Whether @ref AllowExtendedView was given explicitly
+		 *
+		 * Unset, the larger view is allowed in every mode except @ref MpGameMode::Cooperation, whose story levels
+		 * are made for the default view. Set, the configured value wins outright in every mode.
+		 */
 		bool AllowExtendedViewSet;
+
+		/**
+		 * @brief Returns the duration of overtime in seconds that applies to the current game mode
+		 *
+		 * The value of @ref OvertimeSecs, or if it's negative, the default of the game mode: 60 seconds in Race and
+		 * Team Race (the time left after the first player finishes), no overtime in the other modes.
+		 */
+		std::uint32_t GetOvertimeSecs() const {
+			if (OvertimeSecs >= 0) {
+				return std::uint32_t(OvertimeSecs);
+			}
+			return (GameMode == MpGameMode::Race || GameMode == MpGameMode::TeamRace ? 60 : 0);
+		}
+	};
+
+	/**
+		@brief Playlist entry in @ref ServerConfiguration
+
+		Describes a single round in a server's rotation: the level to play and the rules of the round (game mode, health, time
+		limits, win conditions and similar). Unspecified ones are inherited from the root @ref ServerConfiguration.
+
+		In @ref MpGameMode::Cooperation, an entry with a story level that has a next level set covers the rest of
+		its episode: reaching the exit continues with the next level automatically, still with this entry's
+		settings, and the next entry is applied only once the episode ends. See @ref ServerConfiguration for details.
+	*/
+	struct PlaylistEntry : RoundOptions
+	{
+		/** @brief Level name in `<episode>/<level>` format */
+		String LevelName;
+		/** @brief Position in the playlist as it's in the configuration file, the running playlist can be in random order */
+		std::uint32_t FileIndex;
+	};
+
+	/**
+		@brief How strictly the anti-cheat checks players, see @ref ServerConfiguration::AntiCheat
+	*/
+	enum class AntiCheatMode : std::uint8_t
+	{
+		/** @brief Nothing is checked */
+		Disabled = 0,
+		/** @brief Only what an unmodified client can't do is checked, regardless of the level and the connection (default) */
+		Basic = 1,
+		/** @brief Also walls and speed by the surroundings of the player with a reserve, only unusual levels may look like cheating */
+		Balanced = 2,
+		/** @brief Everything is checked with tight limits, but unusual levels or a bad connection may look like cheating too */
+		Strict = 3
 	};
 
 	/**
@@ -183,8 +263,11 @@ namespace Jazz2::Multiplayer
 		-   @cpp "WsCertPath" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Path to TLS certificate for WebSocket server
 		-   @cpp "WsKeyPath" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Path to TLS private key for WebSocket server
 			-   If specified, the WebSocket server will use secure connections (wss://) and require clients to support TLS
-		-   @cpp "IsPrivate" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether the server is private and hidden in the server list (default is **false**)
+		-   @cpp "IsPrivate" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether the server is private and hidden in the public server list (default is **false**)
+			-   It can still be found on the local network, see @cpp "AllowLocalDiscovery" @ce
+		-   @cpp "AllowLocalDiscovery" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players on the same local network can find the server in the server list, regardless of @cpp "IsPrivate" @ce (default is **true**)
 		-   @cpp "AllowAssetStreaming" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether clients are allowed to download assets from the server (default is **true**)
+		-   @cpp "MaxPackUploadSizeMB" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Largest archive with a level pack that an admin with the right `packs` can upload in megabytes, at most @cpp 1024 @ce, @cpp 0 @ce doesn't allow uploads (default is **128**), see @ref level-packs-server
 		-   @cpp "KickPlayersWithoutScripts" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether clients that don't run level scripts are kicked in a level with a script, otherwise they can only spectate it (default is **false**)
 		-   @cpp "RequiresDiscordAuth" @ce : @m_span{m-label m-default m-flat} bool @m_endspan If `true`, the server requires Discord authentication (default is **false**)
 			-   Discord authentication requires a running Discord client
@@ -193,23 +276,55 @@ namespace Jazz2::Multiplayer
 		-   @cpp "IdleSpectateTimeSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time in seconds after idle players are moved to spectate mode, @cpp 0 @ce or less to disable (default is **900**, i.e. 15 minutes)
 			-   The player is notified and can rejoin from the pause menu at any time
 			-   Can be combined with @cpp "IdleKickTimeSecs" @ce, both are measured from the last input, so a player still idle while spectating is kicked later
-		-   @cpp "IdleKickTimeSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time in seconds after idle players are kicked (default is **never**)
+		-   @cpp "IdleKickTimeSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time in seconds after idle players are kicked, also those who haven't chosen a character yet (default is **never**)
 		-   @cpp "ReconnectWindowSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time window in seconds during which a disconnected player can reconnect and resume their progression (weapons, lives, score, gems), @cpp 0 @ce or less to disable (default is **300**, i.e. 5 minutes); a player kicked, banned, or kicked for inactivity or cheating always starts over
 		-   @cpp "AllowCheats" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether cheats can be used on the server (default is **false**)
 			-   Admins can use cheats in any game mode, other players only in Cooperation
 			-   Cheats are applied only to the player that invoked them
+		-   @cpp "AntiCheat" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan How strictly players are checked for cheating (default is **1**), see also @ref multiplayer-config-anticheat
+			-   @cpp 0 @ce - Disabled, nothing is checked
+			-   @cpp 1 @ce - Basic, only what an unmodified client can't do is checked: teleports, impossible speed and a sped up game
+			-   @cpp 2 @ce - Balanced, also passing through walls, short teleports and running much faster, mistakes are unlikely
+			-   @cpp 3 @ce - Strict, also running slightly faster, flying, moving while frozen, connection dropouts, etc., but honest players can be suspected by mistake
 		-   @cpp "AntiCheatKick" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether the anti-cheat may kick players who keep sending implausible movement (default is **true**)
 			-   Suspicious players are always logged and reported to the server console and admins first, only a sustained pattern leads to a kick
-			-   Admins are never kicked by the anti-cheat
+			-   Admins are never kicked by the anti-cheat, unless they have only rights to see something
+		-   @cpp "AntiCheatBanTimeSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time in seconds for which a player kicked by the anti-cheat for the second time within an hour can't connect again, @cpp 0 @ce or less to disable (default is **disabled**)
+			-   Applies to the player ID and the IP address, so also to other players in the same network, except admins
+			-   It's not written to the file, a restart of the server ends it
+		-   @cpp "AdminGroups" @ce : @m_span{m-label m-primary m-flat} object @m_endspan Map of admin groups
+			-   Key specifies name of the group, at most 32 characters, value is an object with the following properties
+			-   @cpp "Rights" @ce : @m_span{m-label m-danger m-flat} string @m_endspan What the admins of the group are allowed to do, separated by commas, see @ref AdminRights
+				-   Supported values are @cpp "players" @ce, @cpp "bans" @ce, @cpp "rounds" @ce, @cpp "config" @ce, @cpp "packs" @ce and @cpp "*" @ce for everything including management of admins
+				-   @cpp "spectate" @ce, @cpp "view-players" @ce and @cpp "view-config" @ce only let the player see something, but not change it
+			-   @cpp "Password" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Password that lets a player log in, at least 12 characters
+			-   @cpp "Key" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Public key derived from the password, the password cannot be found out from it
+				-   Written by the server when it creates the password, it is valid only for the identity of this server
+			-   Without @cpp "Password" @ce and @cpp "Key" @ce, the group is only for IDs from @cpp "AdminUniquePlayerIDs" @ce
 		-   @cpp "AdminUniquePlayerIDs" @ce : @m_span{m-label m-primary m-flat} object @m_endspan Map of admin player IDs
-			-   Key specifies player ID, value contains privileges
+			-   Key specifies player ID, value contains a list of rights, or name of a group from @cpp "AdminGroups" @ce (default is everything)
 		-   @cpp "WhitelistedUniquePlayerIDs" @ce : @m_span{m-label m-primary m-flat} object @m_endspan Map of whitelisted player IDs
 			-   Key specifies player ID, value can contain a user-defined comment
-			-   If at least one entry is specified, only whitelisted players can join the server
+			-   If at least one entry is specified, only whitelisted players and admins can join the server
 		-   @cpp "BannedUniquePlayerIDs" @ce : @m_span{m-label m-primary m-flat} object @m_endspan Map of banned player IDs
-			-   Key specifies player ID, value can contain a user-defined comment (e.g., reason)
+			-   Key specifies player ID, value can contain a user-defined comment (e.g., reason), or an object with the following properties, all of them optional
+			-   @cpp "Name" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Name the player had
+			-   @cpp "Reason" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Reason
+			-   @cpp "By" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Name of the admin who added it
+			-   @cpp "Until" @ce : @m_span{m-label m-danger m-flat} string @m_endspan When it ends, e.g. @cpp "2026-12-24T18:00:00Z" @ce, or in the time zone of the server without `Z` (default is **never**)
 		-   @cpp "BannedIPAddresses" @ce : @m_span{m-label m-primary m-flat} object @m_endspan Map of banned IP addresses
-			-   Key specifies IP address, value can contain a user-defined comment (e.g., reason)
+			-   Key specifies IPv4 or IPv6 address, or a range of them, e.g. @cpp "203.0.113.0/24" @ce, @cpp "198.51.100.10-198.51.100.60" @ce or @cpp "2001:db8:1:2::/64" @ce
+			-   Value is the same as in @cpp "BannedUniquePlayerIDs" @ce
+		-   @cpp "MutedUniquePlayerIDs" @ce : @m_span{m-label m-primary m-flat} object @m_endspan Map of players who can't write messages
+			-   Key and value are the same as in @cpp "BannedUniquePlayerIDs" @ce
+		-   Value @cpp null @ce in any of these maps removes an entry that comes from an included file
+		-   @cpp "Announcements" @ce : @m_span{m-label m-success m-flat} array @m_endspan List of messages the server shows by itself, each of them is an object with the following properties
+			-   @cpp "Message" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Message, can contain @cpp "{ServerName}" @ce and @cpp "{PlayerCount}" @ce
+			-   @cpp "IntervalSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time in seconds between two repetitions, at least 30
+			-   @cpp "Time" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Time of day in the time zone of the server, e.g. @cpp "19:45" @ce, instead of @cpp "IntervalSecs" @ce
+			-   @cpp "Days" @ce : @m_span{m-label m-success m-flat} array @m_endspan Days of the week for @cpp "Time" @ce, e.g. @cpp [ "Fri", "Sat" ] @ce (default is every day)
+			-   @cpp "Date" @ce : @m_span{m-label m-danger m-flat} string @m_endspan The only date for @cpp "Time" @ce, e.g. @cpp "2026-12-24" @ce
+			-   @cpp "Display" @ce : @m_span{m-label m-danger m-flat} string @m_endspan Where it's shown, @cpp "Chat" @ce or @cpp "Alert" @ce (default is @cpp "Chat" @ce)
 		-   @cpp "WebhookUrl" @ce : @m_span{m-label m-danger m-flat} string @m_endspan URL of a webhook to which selected server events are automatically posted
 			-   The payload format targets **Discord** webhooks (`https://discord.com/api/webhooks/…`), so server events show up as rich notifications in the linked Discord channel
 			-   Multiple servers can post to the same channel --- every notification carries the server name, so the events can be told apart
@@ -248,7 +363,7 @@ namespace Jazz2::Multiplayer
 		-   @cpp "AutoBalanceTeams" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether teams are automatically rebalanced when they become uneven (default is **true**)
 		-   @cpp "MaxTeamSizeDiff" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Allowed player-count difference between the largest and smallest team before rebalancing (default is **1**)
 		-   @cpp "AllowTeamSelection" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players may pick/change their own team (default is **true**)
-		-   @cpp "FriendlyFire" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players on the same team can damage each other (default is **false**)
+		-   @cpp "FriendlyFire" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players on the same team can damage each other, otherwise they also pass through each other by default (default is **false**)
 		-   @cpp "AllowMinimap" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether the minimap is available to players
 			-   In race modes it shows the track, in other modes the way from the start to the level exit (or the boss) --- a level whose exit can't be reached has no minimap there
 			-   Omit it and the game mode decides: the minimap is on for @cpp "Race" @ce, @cpp "TeamRace" @ce and @cpp "Cooperation" @ce and off everywhere else
@@ -265,7 +380,8 @@ namespace Jazz2::Multiplayer
 			-   Elimination can be combined with any game mode
 		-   @cpp "InitialPlayerHealth" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Initial health of players
 			-   If the property is not specified or is less than 1, the player's health is automatically assigned depending on the game mode
-			-   Default value for Race and Treasure Hunt is **unlimited**, in all other game modes it's **5**
+			-   Default value for Race and Treasure Hunt is **unlimited**, in other team modes it's **3**, in all other game modes it's **5**
+			-   Carrots don't heal above this value, or above the default of the game mode if it's higher
 		-   @cpp "MaxGameTimeSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Maximum allowed game time in seconds per level (default is **unlimited**)
 		-   @cpp "PreGameSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Pre-game duration in seconds (default is **30** seconds)
 			-   Pre-game is skipped in Cooperation
@@ -292,14 +408,19 @@ namespace Jazz2::Multiplayer
 		-   @cpp "FlagPickupCooldownSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Time after (re)spawning in which a player can't pick up a flag, in seconds (default is **5** seconds)
 		-   @cpp "ExtraDroppedGems" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Number of gems a roasted player drops on top of the carried ones, 1-10 (default is **1**, Head Hunters)
 		-   @cpp "TransferDroppedGems" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether the dropped gems go straight to the attacker (default is **false**, Head Hunters)
-		-   @cpp "PunishSelfDeaths" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether dying by own fault, such as in a pit or on spikes, costs a point (default is **false**)
+		-   @cpp "PunishSelfDeaths" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether every death by own fault costs a point, also on spikes or by an enemy, and in team modes a point of the team (default is **false**)
+			-   Regardless of it, a pit costs an own roast in every mode but Cooperation and the ones with lives, a player without any comes back with 1 health in Battle, Roast Tag and Pestilence, as does one whose team has no points in Team Battle
 		-   @cpp "SelfDeathCostsTeamPoint" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether such a death costs the own team a point, otherwise the other teams gain one (default is **true**)
 		-   @cpp "FriendlyFireCostsTeamPoint" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether roasting a teammate with @cpp "FriendlyFire" @ce costs the own team a point, otherwise the other teams gain one (default is **false**)
 		-   @cpp "EnableSpectate" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether spectate mode is enabled (default is **true**)
-		-   @cpp "PlayerStacking" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players can stand on top of each other (and jump off); if disabled, they bump apart on every axis as before
-			-   Omit it and the game mode decides: stacking is on for @cpp "Cooperation" @ce and off everywhere else
+		-   @cpp "PlayerCollision" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players bump into each other; if disabled, they all pass through each other
+			-   Omit it and the game mode decides: everybody collides, but teammates pass through each other in team modes without @cpp "FriendlyFire" @ce, as do players who can't hurt each other in a running round of Roast Tag, Pestilence and Jailbreak
 			-   Give it explicitly and that value wins in every mode
-		-   @cpp "EnableFreeCamera" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether free camera is enabled in spectate mode (default is **true**)
+			-   Nobody bumps into a blinking player either way, and it doesn't change who can hurt whom
+		-   @cpp "PlayerStacking" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players can stand on top of each other (and jump off); if disabled, they bump apart on every axis as before
+			-   Omit it and the game mode decides: stacking is on for @cpp "Cooperation" @ce and off everywhere else, and also with @cpp "PlayerCollision" @ce disabled
+			-   Give it explicitly and that value wins in every mode
+		-   @cpp "EnableFreeCamera" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether free camera is enabled in spectate mode, admins with the right `players` always have it (default is **true**)
 		-   @cpp "AllowJoinDuringRound" @ce : @m_span{m-label m-default m-flat} bool @m_endspan  Whether players can join in the middle of a round (default is **true**)
 		-   @cpp "JoinCooldownSecs" @ce : @m_span{m-label m-warning m-flat} integer @m_endspan Cooldown duration in seconds for players who join mid-round (default is **0** seconds)
 			-   Players cannot move or shoot during this cooldown, but other players can hit them
@@ -326,6 +447,7 @@ namespace Jazz2::Multiplayer
 				@cpp "ResetAllTeams" @ce, @cpp "AmplifyDamage" @ce, @cpp "AllowPassing" @ce, @cpp "FlagPickupCooldownSecs" @ce,
 				@cpp "ExtraDroppedGems" @ce, @cpp "TransferDroppedGems" @ce, @cpp "PunishSelfDeaths" @ce, @cpp "SelfDeathCostsTeamPoint" @ce
 				and @cpp "FriendlyFireCostsTeamPoint" @ce : The same as above, for this round
+			-   @cpp "PlayerCollision" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players bump into each other in this round (default is decided by the game mode)
 			-   @cpp "PlayerStacking" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players can stand on top of each other in this round (default is decided by the game mode)
 			-   @cpp "AllowMinimap" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether the minimap is available to players in this round (default is decided by the game mode)
 			-   @cpp "AllowExtendedView" @ce : @m_span{m-label m-default m-flat} bool @m_endspan Whether players are shown more of the level in this round (default is decided by the game mode)
@@ -337,8 +459,9 @@ namespace Jazz2::Multiplayer
 		when the next level is @cpp ":end" @ce or @cpp ":credits" @ce. An admin can still jump to the next entry
 		sooner with `/next` or `/playlist`, or the players with `/vote skip`.
 
-		If a property is missing in a playlist entry, it will inherit the value from the root configuration.
-		If a property is missing in the root configuration, the default value is used. `{PlayerName}` and
+		If a property is missing in a playlist entry, it will inherit the value from the root configuration, also if the
+		playlist comes from an included file. If a property is missing in the root configuration, the value from an included
+		file or the default value is used. A playlist entry whose level doesn't exist is skipped. `{PlayerName}` and
 		`{ServerName}` variables can be used in @cpp "ServerName" @ce and @cpp "WelcomeMessage" @ce properties.
 		Both properties also support @ref Jazz2-UI-Font-format "text formatting" using the @cpp "\f[…]" @ce notation.
 		
@@ -346,7 +469,7 @@ namespace Jazz2::Multiplayer
 		
 		@include ServerConfiguration.json
 	*/
-	struct ServerConfiguration
+	struct ServerConfiguration : RoundOptions
 	{
 		/** @{ @name Server settings */
 
@@ -368,8 +491,6 @@ namespace Jazz2::Multiplayer
 		std::uint32_t MaxPlayerCount;
 		/** @brief Minimum number of players to start a round */
 		std::uint32_t MinPlayerCount;
-		/** @brief Game mode */
-		MpGameMode GameMode;
 		/** @brief Server port */
 		std::uint16_t ServerPort;
 #if defined(WITH_WEBSOCKET) || defined(DOXYGEN_GENERATING_OUTPUT)
@@ -380,10 +501,16 @@ namespace Jazz2::Multiplayer
 		/** @brief Path to the TLS private key file for secure WebSocket (WSS) */
 		String WsKeyPath;
 #endif
-		/** @brief Whether the server is private (i.e. not visible in the server list) */
+		/** @brief Whether the server is private (i.e. not visible in the public server list) */
 		bool IsPrivate;
+		/** @brief Whether the server can be found on the local network, even if it's private */
+		bool AllowLocalDiscovery;
 		/** @brief Whether clients are allowed to automatically download missing assets from the server */
 		bool AllowAssetStreaming;
+#if defined(WITH_LEVEL_PACKS) || defined(DOXYGEN_GENERATING_OUTPUT)
+		/** @brief Largest archive with a level pack that can be uploaded by an admin, in megabytes, 0 to disable */
+		std::uint32_t MaxPackUploadSizeMB;
+#endif
 		/** @brief Whether clients that don't run level scripts are kicked in a level with a script, they only spectate otherwise */
 		bool KickPlayersWithoutScripts;
 		/** @brief Whether Discord authentication is required to join the server */
@@ -398,16 +525,26 @@ namespace Jazz2::Multiplayer
 		std::int32_t ReconnectWindowSecs;
 		/** @brief Whether cheats can be used, admins in any game mode, other players only in Cooperation */
 		bool AllowCheats;
+		/** @brief How strictly players are checked for cheating */
+		AntiCheatMode AntiCheat;
 		/** @brief Whether the anti-cheat may kick players, otherwise it only logs them and notifies the console and admins */
 		bool AntiCheatKick;
-		/** @brief List of unique player IDs with admin rights, value contains list of privileges, or `*` for all privileges */
+		/** @brief Time for which a player repeatedly kicked for cheating can't connect again, in seconds, 0 or less to disable */
+		std::int32_t AntiCheatBanTimeSecs;
+		/** @brief Groups of admins, see @ref ServerAdministration */
+		SmallVector<AdminGroup, 0> AdminGroups;
+		/** @brief List of unique player IDs with admin rights, value contains a list of rights or name of a group, or `*` for all rights */
 		HashMap<String, String> AdminUniquePlayerIDs;
 		/** @brief List of whitelisted unique player IDs, value can contain user-defined comment */
 		HashMap<String, String> WhitelistedUniquePlayerIDs;
-		/** @brief List of banned unique player IDs, value can contain user-defined reason */
-		HashMap<String, String> BannedUniquePlayerIDs;
-		/** @brief List of banned IP addresses, value can contain user-defined reason */
-		HashMap<String, String> BannedIPAddresses;
+		/** @brief List of banned unique player IDs */
+		HashMap<String, AccessEntry> BannedUniquePlayerIDs;
+		/** @brief List of banned IP addresses and their ranges */
+		SmallVector<BannedAddress, 0> BannedIPAddresses;
+		/** @brief List of unique player IDs that can't write messages */
+		HashMap<String, AccessEntry> MutedUniquePlayerIDs;
+		/** @brief Messages the server shows by itself, see @ref AnnouncementScheduler */
+		SmallVector<Announcement, 0> Announcements;
 		/** @brief URL of a webhook (mainly Discord) to which selected server events are posted, empty to disable */
 		String WebhookUrl;
 		/** @brief Events that are posted to the webhook, see @ref WebhookUrl */
@@ -417,125 +554,15 @@ namespace Jazz2::Multiplayer
 
 		/** @{ @name Game-specific settings */
 
-		/** @brief Whether reforged gameplay is enabled, see @ref PreferencesCache::EnableReforgedGameplay */
-		bool ReforgedGameplay;
-		/**
-		 * @brief Whether players are allowed to climb ledges, inherits @ref ReforgedGameplay if not specified
-		 *
-		 * Players can still turn ledge climbing off for themselves with @ref PreferencesCache::EnableLedgeClimb,
-		 * but they can never turn it on if the server doesn't allow it.
-		 */
-		bool AllowLedgeClimb;
-		/** @brief Number of teams in team game modes (2-4, ignored in non-team modes) */
-		std::uint8_t TeamCount;
-		/** @brief Whether teams are automatically rebalanced when they become uneven */
-		bool AutoBalanceTeams;
 		/** @brief Maximum allowed difference in player count between the largest and smallest team before rebalancing */
 		std::uint8_t MaxTeamSizeDiff;
-		/** @brief Whether players are allowed to pick/change their own team */
-		bool AllowTeamSelection;
-		/** @brief Whether players on the same team can damage each other */
-		bool FriendlyFire;
 		/** @brief Whether to play the playlist in random order */
 		bool RandomizePlaylist;
-		/**
-		 * @brief Whether the minimap is available to players
-		 *
-		 * Only meaningful together with @ref AllowMinimapSet - left unconfigured, the game mode decides.
-		 */
-		bool AllowMinimap;
-		/**
-		 * @brief Whether @ref AllowMinimap was given explicitly
-		 *
-		 * Unset, the minimap is allowed for @ref MpGameMode::Race, @ref MpGameMode::TeamRace and
-		 * @ref MpGameMode::Cooperation and for nothing else. Set, the configured value wins outright in every mode.
-		 */
-		bool AllowMinimapSet;
-		/**
-		 * @brief Whether players may be shown more of the level
-		 *
-		 * The world is then shown at up to @ref Rendering::UpscaleRenderPass::ExtendedViewWidth x
-		 * @ref Rendering::UpscaleRenderPass::ExtendedViewHeight instead of the default view to players whose display
-		 * is large enough. A display wider than 16:9 is never shown more than a 16:9 one. Only meaningful together
-		 * with @ref AllowExtendedViewSet - left unconfigured, the game mode decides.
-		 */
-		bool AllowExtendedView;
-		/**
-		 * @brief Whether @ref AllowExtendedView was given explicitly
-		 *
-		 * Unset, the larger view is allowed in every mode except @ref MpGameMode::Cooperation, whose story levels
-		 * are made for the default view. Set, the configured value wins outright in every mode.
-		 */
-		bool AllowExtendedViewSet;
-		/** @brief Whether players are recolored to their team color in team modes (forces the primary fur section, ignored in non-team modes) */
-		bool ColorizePlayersByTeam;
-		/** @brief Whether every player has limited number of lives, the game ends when only one player remains */
-		bool Elimination;
 		/** @brief Total player points to win the championship */
 		std::uint32_t TotalPlayerPoints;
-		/** @brief Initial player health, default is unlimited for Race and Treasure Hunt, otherwise 5 */
-		std::int32_t InitialPlayerHealth;
-		/** @brief Maximum number of seconds for a game */
-		std::uint32_t MaxGameTimeSecs;
-		/** @brief Duration of pre-game before starting a round */
-		std::uint32_t PreGameSecs;
-		/** @brief Duration of invulnerability after (re)spawning */
-		std::uint32_t SpawnInvulnerableSecs;
-		/** @brief Total number of kills, default is 10 (Battle) */
-		std::uint32_t TotalKills;
-		/** @brief Total number of laps, default is 3 (Race) */
-		std::uint32_t TotalLaps;
-		/** @brief Total number of treasure collected, default is 0 for automatic calculation (Treasure Hunt) */
-		std::uint32_t TotalTreasureCollected;
-		/**
-		 * @brief Duration of overtime in seconds, 0 for none, negative for the default of the game mode
-		 *
-		 * Use @ref GetOvertimeSecs() to get the duration that applies.
-		 */
-		std::int32_t OvertimeSecs;
-		/** @brief Number of lives of every player (Last Rabbit Standing modes), also the most a player can have in Team Last Rabbit Standing */
-		std::uint32_t PlayerLives;
-		/** @brief Number of lives of every team (Team Last Rabbit Standing) */
-		std::uint32_t TeamLives;
-		/** @brief Maximum number of players of a team that can have lives at once (Team Last Rabbit Standing) */
-		std::uint32_t MaxTeamPlayersWithLives;
-		/** @brief Whether players who join a running round can play, otherwise they're out (Last Rabbit Standing modes) or zombies (Pestilence) */
-		bool LateJoinersCanPlay;
-		/** @brief Whether all teams start over after a capture (Death Capture The Flag) or a point (Jailbreak), otherwise only the losing ones */
-		bool ResetAllTeams;
-		/** @brief Whether every shot does 1 more heart of damage, some modes also turn it on in overtime */
-		bool AmplifyDamage;
-		/** @brief Whether an injured player passes the flag or the gems to a nearby teammate with full health */
-		bool AllowPassing;
-		/** @brief Time after (re)spawning in which a player can't pick up a flag, in seconds */
-		std::uint32_t FlagPickupCooldownSecs;
-		/** @brief Number of gems a roasted player drops on top of the carried ones (Head Hunters) */
-		std::uint32_t ExtraDroppedGems;
-		/** @brief Whether dropped gems go straight to the attacker (Head Hunters) */
-		bool TransferDroppedGems;
-		/** @brief Whether dying by own fault (a pit, spikes) costs a point */
-		bool PunishSelfDeaths;
-		/** @brief Whether a death by own fault costs the own team a point, otherwise the other teams gain one */
-		bool SelfDeathCostsTeamPoint;
-		/** @brief Whether roasting a teammate costs the own team a point, otherwise the other teams gain one (with @ref FriendlyFire) */
-		bool FriendlyFireCostsTeamPoint;
 
 		/** @brief Whether spectate mode is enabled */
 		bool EnableSpectate;
-		/**
-		 * @brief Whether players can stand on top of each other; if disabled, they bump apart on every axis
-		 *
-		 * Only meaningful together with @ref PlayerStackingSet - left unconfigured, the game mode decides.
-		 */
-		bool PlayerStacking;
-		/**
-		 * @brief Whether @ref PlayerStacking was given explicitly
-		 *
-		 * Unset, stacking is enabled for @ref MpGameMode::Cooperation and for nothing else: standing on a
-		 * team-mate helps them reach somewhere, while in a mode where the others are opponents it is a way of
-		 * pinning them. Set, the configured value wins outright in every mode.
-		 */
-		bool PlayerStackingSet;
 		/** @brief Whether free camera is enabled in spectate mode */
 		bool EnableFreeCamera;
 		/** @brief Whether players can join in the middle of a round */
@@ -554,6 +581,10 @@ namespace Jazz2::Multiplayer
 
 		/** @brief Path to the configuration file */
 		String FilePath;
+		/** @brief Whether a file included by the configuration couldn't be read, so what it holds is missing */
+		bool IsIncomplete;
+		/** @brief What the configuration files said when they were read the last time, `nullptr` on a client */
+		std::shared_ptr<const SavedConfiguration> Saved;
 
 		/** @brief Server unique identifier */
 		Uuid UniqueServerID;
@@ -571,19 +602,6 @@ namespace Jazz2::Multiplayer
 		bool AdhocMode = false;
 
 		/** @} */
-
-		/**
-		 * @brief Returns the duration of overtime in seconds that applies to the current game mode
-		 *
-		 * The value of @ref OvertimeSecs, or if it's negative, the default of the game mode: 60 seconds in Race and
-		 * Team Race (the time left after the first player finishes), no overtime in the other modes.
-		 */
-		std::uint32_t GetOvertimeSecs() const {
-			if (OvertimeSecs >= 0) {
-				return std::uint32_t(OvertimeSecs);
-			}
-			return (GameMode == MpGameMode::Race || GameMode == MpGameMode::TeamRace ? 60 : 0);
-		}
 	};
 
 	/**

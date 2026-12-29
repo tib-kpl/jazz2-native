@@ -781,7 +781,14 @@ namespace Jazz2::Scripting
 
 			// As in JJ2+, no layers at all if one of them can't be had
 			SmallVector<jjLAYER*, 8> layers;
-			owner->CreateLayersFromLevel(filename, layerNumbers, tileIDAdjustmentFactor, layers);
+			if (owner->IsInSandbox()) {
+				// Only so the script can go on, see CreateLayer()
+				for (std::size_t i = 0; i < layerNumbers.size(); i++) {
+					layers.push_back(CreateFromSize(1, 1));
+				}
+			} else {
+				owner->CreateLayersFromLevel(filename, layerNumbers, tileIDAdjustmentFactor, layers);
+			}
 
 			CScriptArray* arr = CScriptArray::Create(owner->GetCachedTypeInfo("array<jjLAYER@>"), std::uint32_t(layers.size()));
 			for (std::size_t i = 0; i < layers.size(); i++) {
@@ -1580,7 +1587,8 @@ namespace Jazz2::Scripting
 	Legacy::jjLAYER* LevelScriptLoader::CreateLayer(std::int32_t width, std::int32_t height)
 	{
 		auto tileMap = _levelHandler->_tileMap.get();
-		if (tileMap == nullptr || tileMap->_sprLayerIndex < 0) {
+		// Nothing a sandbox creates can be a part of the level
+		if (tileMap == nullptr || tileMap->_sprLayerIndex < 0 || IsInSandbox()) {
 			return nullptr;
 		}
 
@@ -1601,7 +1609,7 @@ namespace Jazz2::Scripting
 	Legacy::jjLAYER* LevelScriptLoader::CopyLayer(const Legacy::jjLAYER& source)
 	{
 		auto tileMap = _levelHandler->_tileMap.get();
-		if (tileMap == nullptr || source._layerIndex < 0 || source._layerIndex >= std::int32_t(tileMap->_layers.size())) {
+		if (tileMap == nullptr || source._layerIndex < 0 || source._layerIndex >= std::int32_t(tileMap->_layers.size()) || IsInSandbox()) {
 			return nullptr;
 		}
 
@@ -1773,12 +1781,6 @@ namespace Jazz2::Scripting
 		if (!tileMap->AppendTileSet(name, std::uint16_t(firstTileId), std::uint16_t(tileCount), nullptr, colors.get())) {
 			return false;
 		}
-		// What scripts read of the tiles is in the same colors (see ResolveTileSetPixels())
-		std::size_t partCount = tileMap->_tileSets.size();
-		if (_tileSetPixels.size() < partCount) {
-			_tileSetPixels.resize(partCount);
-		}
-		_tileSetPixels[partCount - 1].TrueColorPalette = Death::move(colors);
 		numberOfTiles = std::uint32_t(tileMap->GetLoadedTileCount());
 
 		std::uint8_t paletteColors[ContentResolver::ColorsPerPalette * 3];
@@ -1832,6 +1834,11 @@ namespace Jazz2::Scripting
 		if (_firstScriptLayer < 0) {
 			_firstScriptLayer = layerCount;
 		}
+		// Many times the largest layer of any level, each tile takes memory once it's set
+		constexpr std::int64_t MaxLayerTiles = 16 * 1024 * 1024;
+		if (std::int64_t(size.X) * size.Y > MaxLayerTiles) {
+			return -1;
+		}
 
 		// A layer of a script that no script refers to and that isn't drawn can't be drawn ever again, so it's used again
 		for (std::int32_t i = _firstScriptLayer; i < layerCount; i++) {
@@ -1844,6 +1851,10 @@ namespace Jazz2::Scripting
 				_layerProxies.erase(it);
 				return i;
 			}
+		}
+		constexpr std::int32_t MaxScriptLayers = 1024;
+		if (layerCount - _firstScriptLayer >= MaxScriptLayers) {
+			return -1;
 		}
 		return tileMap->AddLayer(size, description);
 	}
@@ -2135,8 +2146,8 @@ namespace Jazz2::Scripting
 									}
 								}
 							}
-							if (pixels.TrueColorPalette != nullptr) {
-								MakeTrueColorTiles(*data, pixels.TrueColorPalette.get());
+							if (part.TrueColorPalette != nullptr) {
+								MakeTrueColorTiles(*data, part.TrueColorPalette.get());
 							}
 							// The images the level replaces (MLLE edited tiles) are what JJ2+ reads of the tiles
 							for (const Formats::TileDiffuseOverride& tile : _levelHandler->_tileDiffuseOverrides) {
@@ -2497,6 +2508,13 @@ namespace Jazz2::Scripting
 	}
 	// The first masked pixel of a line, by steps of one pixel, false if there's none
 	static bool FindMaskedPixel(std::int32_t xPixel, std::int32_t yPixel, std::int32_t stepX, std::int32_t stepY, std::int32_t lineLength, std::int32_t& found) {
+		auto tileMap = ScriptLoader::FromActiveContext<LevelScriptLoader>()->GetLevelHandler()->TileMap();
+		if (tileMap == nullptr) {
+			return false;
+		}
+		// There's nothing past the level, the line may start a level before it
+		Vector2i levelSize = tileMap->GetLevelBounds();
+		lineLength = std::min<std::int32_t>(lineLength, std::max<std::int32_t>(levelSize.X, levelSize.Y) * 2);
 		for (std::int32_t i = 0; i < lineLength; i++) {
 			if (IsPixelMasked(xPixel + i * stepX, yPixel + i * stepY)) {
 				found = i;
@@ -2522,7 +2540,7 @@ namespace Jazz2::Scripting
 		return jjMaskedPixel(xPixel, yPixel);
 	}
 	bool jjMaskedHLine(std::int32_t xPixel, std::int32_t lineLength, std::int32_t yPixel) {
-		if (lineLength <= 0 || !IsRegionMasked(AABBf((float)xPixel, (float)yPixel, (float)(xPixel + lineLength - 1), (float)yPixel))) {
+		if (lineLength <= 0 || !IsRegionMasked(AABBf((float)xPixel, (float)yPixel, (float)xPixel + float(lineLength - 1), (float)yPixel))) {
 			return false;
 		}
 		std::int32_t found;
@@ -2533,7 +2551,7 @@ namespace Jazz2::Scripting
 		return jjMaskedHLine(xPixel, lineLength, yPixel);
 	}
 	bool jjMaskedVLine(std::int32_t xPixel, std::int32_t yPixel, std::int32_t lineLength) {
-		if (lineLength <= 0 || !IsRegionMasked(AABBf((float)xPixel, (float)yPixel, (float)xPixel, (float)(yPixel + lineLength - 1)))) {
+		if (lineLength <= 0 || !IsRegionMasked(AABBf((float)xPixel, (float)yPixel, (float)xPixel, (float)yPixel + float(lineLength - 1)))) {
 			return false;
 		}
 		std::int32_t found;
@@ -2546,7 +2564,7 @@ namespace Jazz2::Scripting
 	std::int32_t jjMaskedTopVLine(std::int32_t xPixel, std::int32_t yPixel, std::int32_t lineLength) {
 		// As measured in JJ2+, the topmost masked pixel of the line counted from 1, `lineLength + 1` if there's none
 		std::int32_t found;
-		if (lineLength <= 0 || !IsRegionMasked(AABBf((float)xPixel, (float)yPixel, (float)xPixel, (float)(yPixel + lineLength - 1))) ||
+		if (lineLength <= 0 || !IsRegionMasked(AABBf((float)xPixel, (float)yPixel, (float)xPixel, (float)yPixel + float(lineLength - 1))) ||
 			!FindMaskedPixel(xPixel, yPixel, 0, 1, lineLength, found)) {
 			return std::max<std::int32_t>(lineLength, 0) + 1;
 		}

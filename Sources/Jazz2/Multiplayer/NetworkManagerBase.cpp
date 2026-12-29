@@ -5,12 +5,16 @@
 
 #if defined(WITH_MULTIPLAYER)
 
+#include "ConnectionLimiter.h"
 #include "INetworkHandler.h"
 #include "PacketTypes.h"
 #include "../../nCine/Base/Algorithms.h"
 #include <Threading/Thread.h>
 
 #include <atomic>
+#if defined(DEATH_TARGET_UNIX) || defined(DEATH_TARGET_APPLE)
+#	include <csignal>
+#endif
 #include <cstring>
 #include <mutex>
 
@@ -184,7 +188,7 @@ namespace Jazz2::Multiplayer
 	NetworkManagerBase::NetworkManagerBase()
 		:
 #if !defined(DEATH_TARGET_EMSCRIPTEN)
-		_host(nullptr),
+		_host(nullptr), _receivedBytes(0), _sentBytes(0), _hostFailures(0),
 #	if defined(WITH_ONLINE_MULTIPLAYER)
 		_connectIndex(0), _connectDeadline(0), _clientReason(Reason::Unknown),
 #	endif
@@ -266,18 +270,17 @@ namespace Jazz2::Multiplayer
 		if (firstEndpoint.hasPrefix("ws://"_s) || firstEndpoint.hasPrefix("wss://"_s)) {
 			LOGI("Connecting to \"{}\" via WebSocket transport", firstEndpoint);
 
-			_wsClient = std::make_unique<ix::WebSocket>();
+			_wsClient = std::make_shared<ix::WebSocket>();
 			_wsClient->setUrl(firstEndpoint);
 			_wsClient->addSubProtocol(MakeClientSubProtocol(clientData));
 			_wsClient->setExtraHeaders({
 				{"User-Agent", "Jazz2 Resurrection"}
 			});
 			_wsClient->disableAutomaticReconnection();
-			_wsClient->setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg) {
-				ix::WebSocket* ws = _wsClient.get();
+			_wsClient->setOnMessageCallback([this, ws = _wsClient.get()](const ix::WebSocketMessagePtr& msg) {
 				if (msg->type == ix::WebSocketMessageType::Open) {
 					std::unique_lock<Spinlock> lock(_wsLock);
-					_wsPeers.emplace(ws, WsPeerInfo{});
+					_wsPeers.emplace(ws, WsPeerInfo{_wsClient, {}, 0});
 					_wsPendingEvents.push_back({WsQueuedEvent::Type::Open, ws, {}, _clientData, 0});
 				} else if (msg->type == ix::WebSocketMessageType::Close) {
 					std::unique_lock<Spinlock> lock(_wsLock);
@@ -290,6 +293,7 @@ namespace Jazz2::Multiplayer
 					}
 				} else if (msg->type == ix::WebSocketMessageType::Error) {
 					LOGE("WebSocket transport error: {}", StringView{msg->errorInfo.reason});
+					std::unique_lock<Spinlock> lock(_wsLock);
 					_wsPendingEvents.push_back({WsQueuedEvent::Type::Close, ws, {}, 0, 0});
 				}
 			});
@@ -358,7 +362,9 @@ namespace Jazz2::Multiplayer
 		std::int32_t ifidx = 0;
 #		endif
 
-		while (endpoints) {
+		// Each one is tried for a few seconds, a server found on the local network can announce any number of them
+		constexpr std::size_t MaxEndpoints = 16;
+		while (endpoints && _desiredEndpoints.size() < MaxEndpoints) {
 			auto p = endpoints.partition('|');
 			if (p[0]) {
 				StringView address; std::uint16_t port;
@@ -533,7 +539,9 @@ namespace Jazz2::Multiplayer
 			LOGE("Failed to create a server on port {}", port);
 			return false;
 		}
+		ConfigureServerHost(_host);
 
+		_hostFailures = 0;
 		_handler = handler;
 		_state = NetworkState::Listening;
 		_connectedPeers.reserve(16);
@@ -577,14 +585,12 @@ namespace Jazz2::Multiplayer
 			OnPeerDisconnected(Peer::FromWebSocket(1), Reason::Disconnected);
 		}
 #	else
+#		if defined(WITH_POLLED_NETWORKING)
 		// A client still resolving its first endpoint has no host yet, but its connection is running already
-		if (_host == nullptr && _state != NetworkState::Connecting
-#		if defined(WITH_WEBSOCKET)
-			&& _wsClient == nullptr
-#		endif
-		) {
+		if (_host == nullptr && _state != NetworkState::Connecting) {
 			return;
 		}
+#		endif
 
 		NetworkState prevState = _state;
 		_state = NetworkState::None;
@@ -596,7 +602,10 @@ namespace Jazz2::Multiplayer
 		}
 #		else
 		static_cast<void>(prevState);
-		_thread.Join();
+		// Also after the connection is over, the thread may still be finishing
+		if (_thread) {
+			_thread.Join();
+		}
 #		endif
 
 		_host = nullptr;
@@ -713,7 +722,45 @@ namespace Jazz2::Multiplayer
 			return 0;
 		}
 #	endif
-		return (peer._enet != nullptr ? peer._enet->roundTripTime : 0);
+		std::unique_lock<Spinlock> lock(_lock);
+		return (IsPeerOfHost(peer) ? peer._enet->roundTripTime : 0);
+#endif
+	}
+
+	std::size_t NetworkManagerBase::GetUndeliveredBytes(const Peer& peer) const
+	{
+#if defined(DEATH_TARGET_EMSCRIPTEN) || !defined(WITH_ONLINE_MULTIPLAYER)
+		return 0;
+#else
+#	if defined(WITH_WEBSOCKET)
+		if DEATH_UNLIKELY(peer.IsWebSocket()) {
+			auto ws = FindWsPeer(peer._ws);
+			return (ws != nullptr ? ws->bufferedAmount() : 0);
+		}
+#	endif
+		std::unique_lock<Spinlock> lock(_lock);
+		if (!IsPeerOfHost(peer)) {
+			return 0;
+		}
+		std::size_t size = 0;
+		for (ENetList* list : { &peer._enet->outgoingReliableCommands, &peer._enet->sentReliableCommands }) {
+			for (ENetListIterator it = enet_list_begin(list); it != enet_list_end(list); it = enet_list_next(it)) {
+				size += ((ENetOutgoingCommand*)it)->fragmentLength;
+			}
+		}
+		return size;
+#endif
+	}
+
+	void NetworkManagerBase::GetTraffic(std::uint64_t& receivedBytes, std::uint64_t& sentBytes) const
+	{
+#if defined(DEATH_TARGET_EMSCRIPTEN)
+		receivedBytes = 0;
+		sentBytes = 0;
+#else
+		std::unique_lock lock(_lock);
+		receivedBytes = _receivedBytes;
+		sentBytes = _sentBytes;
 #endif
 	}
 
@@ -760,6 +807,11 @@ namespace Jazz2::Multiplayer
 		std::unique_lock lock(_lock);
 
 		if (_state == NetworkState::Listening && _host != nullptr) {
+			std::uint16_t port = _host->address.port;
+#	if !defined(DEATH_TARGET_SWITCH)
+			// Asking the system takes a few milliseconds, the network thread doesn't have to wait for it
+			lock.unlock();
+#	endif
 #	if defined(DEATH_TARGET_SWITCH)
 			struct ifconf ifc;
 			struct ifreq ifr[8];
@@ -772,7 +824,7 @@ namespace Jazz2::Multiplayer
 				for (std::int32_t i = 0; i < count; i++) {
 					if (ifr[i].ifr_addr.sa_family == AF_INET) { // IPv4
 						auto* addrPtr = &((struct sockaddr_in*)&ifr[i].ifr_addr)->sin_addr;
-						String addressString = AddressToString(*addrPtr, _host->address.port);
+						String addressString = AddressToString(*addrPtr, port);
 						LOGI(" -\t{}: {}", ifr[i].ifr_name, addressString);
 						if (!addressString.empty() && !addressString.hasPrefix("127.0.0.1:"_s)) {
 							arrayAppend(result, Death::move(addressString));
@@ -782,7 +834,7 @@ namespace Jazz2::Multiplayer
 					else if (ifr[i].ifr_addr.sa_family == AF_INET6) { // IPv6
 						auto* addrPtr = &((struct sockaddr_in6*)&ifr[i].ifr_addr)->sin6_addr;
 						//auto scopeId = ((struct sockaddr_in6*)&ifr[i].ifr_addr)->sin6_scope_id;
-						String addressString = AddressToString(*addrPtr, /*scopeId*/0, _host->address.port);
+						String addressString = AddressToString(*addrPtr, /*scopeId*/0, port);
 						LOGI(" -\t{}: {}", ifr[i].ifr_name, addressString);
 						if (!addressString.empty() && !addressString.hasPrefix("[::1]:"_s)) {
 							arrayAppend(result, Death::move(addressString));
@@ -805,7 +857,7 @@ namespace Jazz2::Multiplayer
 						String addressString;
 						if (address->Address.lpSockaddr->sa_family == AF_INET) { // IPv4
 							auto* addrPtr = &((struct sockaddr_in*)address->Address.lpSockaddr)->sin_addr;
-							String addressString = AddressToString(*addrPtr, _host->address.port);
+							String addressString = AddressToString(*addrPtr, port);
 							if (!addressString.empty() && !addressString.hasPrefix("127.0.0.1:"_s)) {
 								arrayAppend(result, Death::move(addressString));
 							}
@@ -814,7 +866,7 @@ namespace Jazz2::Multiplayer
 						else if (address->Address.lpSockaddr->sa_family == AF_INET6) { // IPv6
 							auto* addrPtr = &((struct sockaddr_in6*)address->Address.lpSockaddr)->sin6_addr;
 							//auto scopeId = ((struct sockaddr_in6*)address->Address.lpSockaddr)->sin6_scope_id;
-							String addressString = AddressToString(*addrPtr, /*scopeId*/0, _host->address.port);
+							String addressString = AddressToString(*addrPtr, /*scopeId*/0, port);
 							if (!addressString.empty() && !addressString.hasPrefix("[::1]:"_s)) {
 								arrayAppend(result, Death::move(addressString));
 							}
@@ -835,7 +887,7 @@ namespace Jazz2::Multiplayer
 			struct in_addr vitaAddr;
 			if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) == 0 &&
 				inet_aton(info.ip_address, &vitaAddr) == 1) {
-				String addressString = AddressToString(vitaAddr, _host->address.port);
+				String addressString = AddressToString(vitaAddr, port);
 				LOGI("Found 1 interface:");
 				LOGI(" -\t{}", addressString);
 				if (!addressString.empty() && !addressString.hasPrefix("127.0.0.1:"_s)) {
@@ -851,7 +903,7 @@ namespace Jazz2::Multiplayer
 			struct in_addr ctrAddr;
 			ctrAddr.s_addr = std::uint32_t(::gethostid());
 			if (ctrAddr.s_addr != 0 && ctrAddr.s_addr != INADDR_NONE) {
-				String addressString = AddressToString(ctrAddr, _host->address.port);
+				String addressString = AddressToString(ctrAddr, port);
 				LOGI("Found 1 interface:");
 				LOGI(" -\t{}", addressString);
 				if (!addressString.empty() && !addressString.hasPrefix("127.0.0.1:"_s)) {
@@ -867,7 +919,7 @@ namespace Jazz2::Multiplayer
 				char macString[Backends::PspNetwork::MacAddressStringLength + 1];
 				if (Backends::PspNetwork::GetMacAddress(mac)) {
 					Backends::PspNetwork::FormatMacAddress(mac, macString, sizeof(macString));
-					String addressString = format("{}:{}", macString, _host->address.port);
+					String addressString = format("{}:{}", macString, port);
 					LOGI("Found 1 interface (ad hoc):");
 					LOGI(" -\t{}", addressString);
 					arrayAppend(result, Death::move(addressString));
@@ -881,7 +933,7 @@ namespace Jazz2::Multiplayer
 			union SceNetApctlInfo info;
 			struct in_addr addr;
 			if (sceNetApctlGetInfo(PSP_NET_APCTL_INFO_IP, &info) == 0 && inet_aton(info.ip, &addr) == 1) {
-				String addressString = AddressToString(addr, _host->address.port);
+				String addressString = AddressToString(addr, port);
 				LOGI("Found 1 interface:");
 				LOGI(" -\t{}", addressString);
 				if (!addressString.empty() && !addressString.hasPrefix("127.0.0.1:"_s)) {
@@ -900,7 +952,7 @@ namespace Jazz2::Multiplayer
 
 					if (ifa->ifa_addr->sa_family == AF_INET) { // IPv4
 						auto* addrPtr = &((struct sockaddr_in*)ifa->ifa_addr)->sin_addr;
-						String addressString = AddressToString(*addrPtr, _host->address.port);
+						String addressString = AddressToString(*addrPtr, port);
 						if (!addressString.empty() && !addressString.hasPrefix("127.0.0.1:"_s)) {
 							arrayAppend(result, Death::move(addressString));
 						}
@@ -909,7 +961,7 @@ namespace Jazz2::Multiplayer
 					else if (ifa->ifa_addr->sa_family == AF_INET6) { // IPv6
 						auto* addrPtr = &((struct sockaddr_in6*)ifa->ifa_addr)->sin6_addr;
 						//auto scopeId = ((struct sockaddr_in6*)ifa->ifa_addr)->sin6_scope_id;
-						String addressString = AddressToString(*addrPtr, /*scopeId*/0, _host->address.port);
+						String addressString = AddressToString(*addrPtr, /*scopeId*/0, port);
 						if (!addressString.empty() && !addressString.hasPrefix("[::1]:"_s)) {
 							arrayAppend(result, Death::move(addressString));
 						}
@@ -978,7 +1030,8 @@ namespace Jazz2::Multiplayer
 		}
 #	else
 #		if defined(WITH_WEBSOCKET)
-		if DEATH_UNLIKELY(peer.IsWebSocket()) {
+		// An empty peer has no ENet handle either, it stands for the server the client is connected to (see below)
+		if DEATH_UNLIKELY(peer && peer.IsWebSocket()) {
 			SendToWsPeer(peer._ws, packetType, data);
 			return;
 		}
@@ -1006,7 +1059,7 @@ namespace Jazz2::Multiplayer
 #		endif
 					? _connectedPeers[0]._enet : nullptr);
 			} else {
-				target = peer._enet;
+				target = (IsPeerOfHost(peer) ? peer._enet : nullptr);
 			}
 			if DEATH_LIKELY(target != nullptr) {
 				success = enet_peer_send(target, std::uint8_t(channel), packet) >= 0;
@@ -1110,11 +1163,8 @@ namespace Jazz2::Multiplayer
 				std::memcpy(&wsPacket[1], data.data(), data.size());
 			}
 			for (ix::WebSocket* ws : wsTargets) {
-				// Send under the lock while the peer is confirmed present, so the socket can't be
-				// destroyed between the lookup and the send
-				std::unique_lock<Spinlock> wslock(_wsLock);
-				if DEATH_LIKELY(_wsPeers.find(ws) != _wsPeers.end()) {
-					ws->sendBinary(wsPacket);
+				if (auto socket = FindWsPeer(ws)) {
+					SendToWs(*socket, wsPacket);
 				}
 			}
 		}
@@ -1184,11 +1234,8 @@ namespace Jazz2::Multiplayer
 				std::memcpy(&wsPacket[1], data.data(), data.size());
 			}
 			for (ix::WebSocket* ws : wsTargets) {
-				// Send under the lock while the peer is confirmed present, so the socket can't be
-				// destroyed between the lookup and the send
-				std::unique_lock<Spinlock> wslock(_wsLock);
-				if DEATH_LIKELY(_wsPeers.find(ws) != _wsPeers.end()) {
-					ws->sendBinary(wsPacket);
+				if (auto socket = FindWsPeer(ws)) {
+					SendToWs(*socket, wsPacket);
 				}
 			}
 		}
@@ -1223,11 +1270,8 @@ namespace Jazz2::Multiplayer
 #	endif
 #	if defined(WITH_WEBSOCKET) && !defined(DEATH_TARGET_EMSCRIPTEN)
 		if DEATH_UNLIKELY(peer.IsWebSocket()) {
-			// Close under the lock while the peer is confirmed present, so the socket can't be
-			// destroyed between the lookup and the close
-			std::unique_lock<Spinlock> lock(_wsLock);
-			if DEATH_LIKELY(_wsPeers.find(peer._ws) != _wsPeers.end()) {
-				peer._ws->close(ReasonToWsCloseCode(reason), ReasonToString(reason));
+			if (auto socket = FindWsPeer(peer._ws)) {
+				socket->close(ReasonToWsCloseCode(reason), ReasonToString(reason));
 			}
 			return;
 		}
@@ -1235,13 +1279,40 @@ namespace Jazz2::Multiplayer
 #	if !defined(DEATH_TARGET_EMSCRIPTEN)
 		if DEATH_LIKELY(peer != nullptr) {
 			std::unique_lock lock(_lock);
-			enet_peer_disconnect(peer._enet, std::uint32_t(reason));
+			if DEATH_LIKELY(IsPeerOfHost(peer)) {
+				DisconnectPeer(peer._enet, reason);
+			}
 		}
 #	endif
 #endif
 	}
 
 #if !defined(DEATH_TARGET_EMSCRIPTEN)
+#	if defined(WITH_ONLINE_MULTIPLAYER)
+	bool NetworkManagerBase::IsPeerOfHost(const Peer& peer) const
+	{
+		return (peer._enet != nullptr && _host != nullptr && peer._enet >= _host->peers && peer._enet < _host->peers + _host->peerCount);
+	}
+
+	void NetworkManagerBase::DisconnectPeer(_ENetPeer* peer, Reason reason)
+	{
+		// A peer that doesn't acknowledge it would hold its slot for half a minute, and there is only so many of them
+		constexpr std::uint32_t MinTimeoutMs = 1500;
+		constexpr std::uint32_t MaxTimeoutMs = 3000;
+		enet_peer_timeout(peer, 0, MinTimeoutMs, MaxTimeoutMs);
+		enet_peer_disconnect(peer, std::uint32_t(reason));
+	}
+
+	void NetworkManagerBase::ConfigureServerHost(_ENetHost* host)
+	{
+		// The largest packets of a client are those of level scripts (32 kB) and the validation of assets
+		host->maximumIncomingPacketSize = 256 * 1024;
+		host->maximumWaitingData = 1024 * 1024;
+		// They wait only for one that got lost, and the server has to look through them
+		host->maximumWaitingCommands = 1024;
+	}
+#	endif
+
 	Reason NetworkManagerBase::TakeKickReason(const Peer& peer, Reason reason)
 	{
 		// ENet reports a disconnect the server started with no reason at all (the data of the event is the one
@@ -1256,6 +1327,17 @@ namespace Jazz2::Multiplayer
 			}
 		}
 		return reason;
+	}
+
+	bool NetworkManagerBase::IsKicked(const Peer& peer) const
+	{
+		std::unique_lock lock(_lock);
+		for (const KickedPeer& kicked : _kickedPeers) {
+			if (kicked.Target == peer) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	void NetworkManagerBase::ForgetKickReason(const Peer& peer)
@@ -1379,7 +1461,8 @@ namespace Jazz2::Multiplayer
 #	endif
 
 #	if defined(WITH_ONLINE_MULTIPLAYER)
-		if DEATH_LIKELY(peer._enet != nullptr) {
+		std::unique_lock<Spinlock> lock(_lock);
+		if DEATH_LIKELY(IsPeerOfHost(peer)) {
 			return AddressToString(peer._enet->address);
 		}
 #	endif
@@ -1519,6 +1602,7 @@ namespace Jazz2::Multiplayer
 			case Reason::AssetStreamingNotAllowed: return "Downloading of assets is not allowed"; break;
 			case Reason::Idle: return "Inactivity"; break;
 			case Reason::ScriptsNotAllowed: return "Level scripts are not allowed"; break;
+			case Reason::ServerIdentityMismatch: return "Identity of the server is different"; break;
 			default: return "Unknown reason"; break;
 		}
 	}
@@ -1554,6 +1638,18 @@ namespace Jazz2::Multiplayer
 		// Without tracing there is nothing to attach it to, so the library keeps its own output.
 		static const bool logCallbackAttached = []() {
 			ix::setLogCallback([](ix::LogLevel level, const char* functionName, const std::string& message) {
+				// Anybody who connects can cause them, and mostly on the thread of a connection (see StartWsServer())
+				constexpr std::uint32_t WindowMs = 60 * 1000, MaxMessages = 20;
+				static std::atomic<std::uint32_t> windowStartMs{0}, messageCount{0};
+				std::uint32_t nowMs = std::uint32_t(GetCurrentTimeMs());
+				if (nowMs - windowStartMs.load(std::memory_order_relaxed) >= WindowMs) {
+					windowStartMs.store(nowMs, std::memory_order_relaxed);
+					messageCount.store(0, std::memory_order_relaxed);
+				}
+				if (messageCount.fetch_add(1, std::memory_order_relaxed) >= MaxMessages) {
+					return;
+				}
+
 				TraceLevel traceLevel;
 				switch (level) {
 					case ix::LogLevel::Error: traceLevel = TraceLevel::Error; break;
@@ -1573,6 +1669,10 @@ namespace Jazz2::Multiplayer
 
 #if !defined(DEATH_TARGET_EMSCRIPTEN) && defined(WITH_ONLINE_MULTIPLAYER)
 		if (++_initializeCount == 1) {
+#	if defined(DEATH_TARGET_UNIX) || defined(DEATH_TARGET_APPLE)
+			// A connection closed by the other side while a TLS library writes to it would end the whole process
+			std::signal(SIGPIPE, SIG_IGN);
+#	endif
 			std::int32_t error = enet_initialize();
 			DEATH_ASSERT(error == 0, ("enet_initialize() failed with error {}", error), );
 		}
@@ -1697,8 +1797,19 @@ namespace Jazz2::Multiplayer
 
 		DEATH_ASSERT(_wsServer == nullptr, "WebSocket transport already started", false);
 
-		_wsServer = std::make_unique<ix::WebSocketServer>(wsPort, "0.0.0.0");
+		// A client that doesn't read anything for so many seconds is disconnected
+		constexpr std::int32_t SendTimeoutSecs = 10;
+		constexpr std::int32_t TcpBacklog = 64;
+		_wsServer = std::make_unique<ix::WebSocketServer>(wsPort, "0.0.0.0", TcpBacklog,
+			ix::SocketServer::kDefaultMaxConnections, ix::WebSocketServer::kDefaultHandShakeTimeoutSecs,
+			ix::SocketServer::kDefaultAddressFamily, -1, SendTimeoutSecs);
 		_wsServer->setServerName("Jazz2 Resurrection");
+		// Called on a single thread. Most of what connects here never becomes a peer, so it's counted apart from them
+		_wsServer->setConnectionFilterCallback([limiter = std::make_shared<ConnectionLimiter>()](const std::string& remoteIp, std::size_t connectionCount) {
+			constexpr std::size_t MaxConnectionsPerAddress = 24;
+			return ((connectionCount < MaxConnectionsPerAddress || ConnectionLimiter::IsPrivateAddress(remoteIp)) &&
+				limiter->AddConnection(remoteIp, GetCurrentTimeMs()) == ConnectionLimit::Allowed);
+		});
 
 #		if defined(WITH_WEBSOCKET_TLS)
 		bool useTls = false;
@@ -1742,36 +1853,58 @@ namespace Jazz2::Multiplayer
 			return false;
 		});
 
-		_wsServer->setOnClientMessageCallback([this](std::shared_ptr<ix::ConnectionState> state,
-			ix::WebSocket& ws, const ix::WebSocketMessagePtr& msg) {
-
-			if (msg->type == ix::WebSocketMessageType::Open) {
-				const std::string remoteIp = state->getRemoteIp();
-				std::uint32_t peerClientData = ParseProtocolClientData(msg->openInfo.protocol);
-
-				{
-					std::unique_lock<Spinlock> lock(_wsLock);
-					_wsPeers.emplace(&ws, WsPeerInfo{String(remoteIp.data(), remoteIp.size()), 0});
-					_wsPendingEvents.push_back({WsQueuedEvent::Type::Open, &ws, {}, peerClientData, 0});
-				}
-				LOGD("WebSocket client connected [{}] from {}", Peer::FromWebSocket(&ws), StringView{remoteIp});
-
-			} else if (msg->type == ix::WebSocketMessageType::Close) {
-				{
-					std::unique_lock<Spinlock> lock(_wsLock);
-					_wsPeers.erase(&ws);
-					_wsPendingEvents.push_back({WsQueuedEvent::Type::Close, &ws, {}, 0, std::uint16_t(msg->closeInfo.code)});
-				}
-				LOGD("WebSocket client disconnected [{}]", Peer::FromWebSocket(&ws));
-			} else if (msg->type == ix::WebSocketMessageType::Message && msg->binary) {
-				if (!msg->str.empty()) {
-					std::unique_lock<Spinlock> lock(_wsLock);
-					_wsPendingEvents.push_back({WsQueuedEvent::Type::Message, &ws, msg->str});
-				}
-
-			} else if (msg->type == ix::WebSocketMessageType::Error) {
-				LOGE("WebSocket transport error: {}", StringView{msg->errorInfo.reason});
+		_wsServer->setOnConnectionCallback([this](std::weak_ptr<ix::WebSocket> weakSocket, std::shared_ptr<ix::ConnectionState> state) {
+			auto socket = weakSocket.lock();
+			if (socket == nullptr) {
+				return;
 			}
+			ix::WebSocket* wsPtr = socket.get();
+			// Every connection has its own thread, nothing is logged here - the trace backend keeps a queue for each thread
+			// that has ever logged something as long as it's busy (see ProcessWsQueue(), the handler logs both)
+			socket->setOnMessageCallback([this, weakSocket, wsPtr, state, windowStartMs = std::uint64_t(0), frameCount = 0](const ix::WebSocketMessagePtr& msg) mutable {
+				ix::WebSocket& ws = *wsPtr;
+				if (msg->type == ix::WebSocketMessageType::Message || msg->type == ix::WebSocketMessageType::Fragment ||
+					msg->type == ix::WebSocketMessageType::Ping || msg->type == ix::WebSocketMessageType::Pong) {
+					// Most of them never become a packet that could be counted, but a thread is busy with them anyway
+					constexpr std::int32_t MaxFramesPerSecond = 2000;
+					std::uint64_t nowMs = GetCurrentTimeMs();
+					if (nowMs - windowStartMs >= 1000) {
+						windowStartMs = nowMs;
+						frameCount = 0;
+					}
+					if DEATH_UNLIKELY(++frameCount > MaxFramesPerSecond) {
+						if (frameCount == MaxFramesPerSecond + 1) {
+							ws.close(ReasonToWsCloseCode(Reason::ProtocolViolation), ReasonToString(Reason::ProtocolViolation));
+						}
+						return;
+					}
+				}
+
+				if (msg->type == ix::WebSocketMessageType::Open) {
+					const std::string remoteIp = state->getRemoteIp();
+					std::uint32_t peerClientData = ParseProtocolClientData(msg->openInfo.protocol);
+
+					{
+						std::unique_lock<Spinlock> lock(_wsLock);
+						_wsPeers.emplace(&ws, WsPeerInfo{weakSocket.lock(), String(remoteIp.data(), remoteIp.size()), 0});
+						_wsPendingEvents.push_back({WsQueuedEvent::Type::Open, &ws, {}, peerClientData, 0});
+					}
+				} else if (msg->type == ix::WebSocketMessageType::Close) {
+					{
+						std::unique_lock<Spinlock> lock(_wsLock);
+						_wsPeers.erase(&ws);
+						_wsPendingEvents.push_back({WsQueuedEvent::Type::Close, &ws, {}, 0, std::uint16_t(msg->closeInfo.code)});
+					}
+				} else if (msg->type == ix::WebSocketMessageType::Message && msg->binary) {
+					if (!msg->str.empty()) {
+						std::unique_lock<Spinlock> lock(_wsLock);
+						_wsPendingEvents.push_back({WsQueuedEvent::Type::Message, &ws, msg->str});
+					}
+
+				} else if (msg->type == ix::WebSocketMessageType::Error) {
+					LOGE("WebSocket transport error: {}", StringView{msg->errorInfo.reason});
+				}
+			});
 		});
 
 		auto res = _wsServer->listen();
@@ -1804,12 +1937,10 @@ namespace Jazz2::Multiplayer
 						std::unique_lock lock(_lock);
 						_connectedPeers.push_back(wsPeer);
 					} else {
-						// Reject the connection - close under the lock while the peer is confirmed present, so
-						// the socket can't be destroyed between the lookup and the close (the client may have
-						// already disconnected between queuing this event and processing it)
-						std::unique_lock<Spinlock> lock(_wsLock);
-						if DEATH_LIKELY(_wsPeers.find(ev.peer) != _wsPeers.end()) {
-							ev.peer->close(ReasonToWsCloseCode(result.FailureReason), ReasonToString(result.FailureReason));
+						// Reject the connection (the client may have already disconnected between queuing this event
+						// and processing it)
+						if (auto socket = FindWsPeer(ev.peer)) {
+							socket->close(ReasonToWsCloseCode(result.FailureReason), ReasonToString(result.FailureReason));
 						}
 					}
 					break;
@@ -1820,7 +1951,8 @@ namespace Jazz2::Multiplayer
 					break;
 				}
 				case WsQueuedEvent::Type::Message: {
-					if DEATH_LIKELY(ev.data.size() >= 1) {
+					// Closing the socket doesn't take back what was already queued, ENet drops the rest by itself
+					if DEATH_LIKELY(ev.data.size() >= 1 && !IsKicked(Peer::FromWebSocket(ev.peer))) {
 						std::uint8_t pktType = (std::uint8_t)ev.data[0];
 						if DEATH_UNLIKELY(pktType == (std::uint8_t)ClientPacketType::Ping && ev.data.size() >= 1 + 8 + 4) {
 							// Intercept Ping: read timestamp + reported RTT, update per-peer RTT, echo Pong
@@ -1828,19 +1960,21 @@ namespace Jazz2::Multiplayer
 							std::uint32_t reportedRtt;
 							std::memcpy(&timestamp, ev.data.data() + 1, 8);
 							std::memcpy(&reportedRtt, ev.data.data() + 9, 4);
+							std::shared_ptr<ix::WebSocket> socket;
 							{
 								std::unique_lock<Spinlock> lock(_wsLock);
 								auto it = _wsPeers.find(ev.peer);
 								if DEATH_LIKELY(it != _wsPeers.end()) {
 									it->second.rtt = reportedRtt;
-
-									// Echo timestamp back as Pong. Done under the lock while the peer is confirmed
-									// present, so the socket can't be destroyed between the lookup and the send.
-									std::uint8_t pong[1 + 8];
-									pong[0] = (std::uint8_t)ServerPacketType::Pong;
-									std::memcpy(pong + 1, &timestamp, 8);
-									ev.peer->sendBinary(std::string(reinterpret_cast<const char*>(pong), sizeof(pong)));
+									socket = it->second.socket;
 								}
+							}
+							if DEATH_LIKELY(socket != nullptr) {
+								// Echo timestamp back as Pong
+								std::uint8_t pong[1 + 8];
+								pong[0] = (std::uint8_t)ServerPacketType::Pong;
+								std::memcpy(pong + 1, &timestamp, 8);
+								SendToWs(*socket, std::string(reinterpret_cast<const char*>(pong), sizeof(pong)));
 							}
 						} else {
 							handler->OnPacketReceived(Peer::FromWebSocket(ev.peer), 0,
@@ -1861,14 +1995,29 @@ namespace Jazz2::Multiplayer
 			std::memcpy(&packet[1], data.data(), data.size());
 		}
 
-		// Send under the lock while the peer is confirmed present, so the socket can't be
-		// destroyed between the lookup and the send
-		std::unique_lock<Spinlock> lock(_wsLock);
-		if DEATH_UNLIKELY(_wsPeers.find(ws) == _wsPeers.end()) {
+		auto socket = FindWsPeer(ws);
+		if DEATH_UNLIKELY(socket == nullptr) {
 			return false;
 		}
-		ws->sendBinary(packet);
+		SendToWs(*socket, packet);
 		return true;
+	}
+
+	std::shared_ptr<ix::WebSocket> NetworkManagerBase::FindWsPeer(ix::WebSocket* ws) const
+	{
+		std::unique_lock<Spinlock> lock(_wsLock);
+		auto it = _wsPeers.find(ws);
+		return (it != _wsPeers.end() ? it->second.socket : nullptr);
+	}
+
+	void NetworkManagerBase::SendToWs(ix::WebSocket& ws, const std::string& packet)
+	{
+		constexpr std::size_t MaxBufferedSize = 16 * 1024 * 1024;
+		if DEATH_UNLIKELY(ws.bufferedAmount() > MaxBufferedSize) {
+			ws.close(ReasonToWsCloseCode(Reason::ConnectionLost), ReasonToString(Reason::ConnectionLost));
+			return;
+		}
+		ws.sendBinary(packet);
 	}
 
 	void NetworkManagerBase::OnClientWsThread(void* param)
@@ -1959,6 +2108,19 @@ namespace Jazz2::Multiplayer
 			_this->OnPeerDisconnected(Peer::FromWebSocket(serverPeer), disconnectReason);
 		} else {
 			_this->OnPeerDisconnected({}, disconnectReason);
+		}
+
+		// Stopped here, so it can't call back anymore when the lists it uses are destroyed
+		std::shared_ptr<ix::WebSocket> client;
+		{
+			std::unique_lock<Spinlock> lock(_this->_wsLock);
+			std::swap(client, _this->_wsClient);
+		}
+		client->stop();
+		{
+			std::unique_lock<Spinlock> lock(_this->_wsLock);
+			_this->_wsPeers.clear();
+			_this->_wsPendingEvents.clear();
 		}
 
 		_this->_wsRtt.store(0, std::memory_order_relaxed);
@@ -2122,17 +2284,34 @@ namespace Jazz2::Multiplayer
 			{
 				std::unique_lock lock(_lock);
 				result = enet_host_service(_host, &ev, 0);
+				// ENet counts only in 32 bits
+				_receivedBytes += _host->totalReceivedData;
+				_sentBytes += _host->totalSentData;
+				_host->totalReceivedData = 0;
+				_host->totalSentData = 0;
 			}
 
 			if DEATH_UNLIKELY(result <= 0) {
 				if DEATH_UNLIKELY(result < 0) {
-					LOGE("[MP] enet_host_service() returned {}", result);
+					// Everybody would be disconnected by that, so only once the socket keeps failing for a while
+					constexpr std::uint32_t MaxHostFailures = 3000 / ProcessingIntervalMs;
+					if (_hostFailures++ == 0) {
+						LOGE("[MP] enet_host_service() returned {}", result);
+					}
+					if (_hostFailures < MaxHostFailures) {
+#		if defined(WITH_WEBSOCKET)
+						ProcessWsQueue(_handler);
+#		endif
+						return true;
+					}
+					_hostFailures = 0;
+					LOGE("Multiplayer server keeps failing, recreating it");
 
-					// Server failed, try to recreate it
+					// Server failed, try to recreate it, the peers of the other transport stay connected
 					SmallVector<Peer, 1> peersSnapshot;
 					{
 						std::unique_lock lock(_lock);
-						std::swap(peersSnapshot, _connectedPeers);
+						peersSnapshot.assign(_connectedPeers.begin(), _connectedPeers.end());
 					}
 					for (const Peer& p : peersSnapshot) {
 #		if defined(WITH_WEBSOCKET)
@@ -2143,22 +2322,40 @@ namespace Jazz2::Multiplayer
 						}
 					}
 					ENetAddress addr = _host->address;
-					{
-						std::unique_lock lock(_lock);
-						enet_host_destroy(_host);
-						_host = enet_host_create(&addr, MaxPeerCount, std::size_t(NetworkChannel::Count), 0, 0);
-					}
+					while (true) {
+						{
+							std::unique_lock lock(_lock);
+							if (_host != nullptr) {
+								enet_host_destroy(_host);
+							}
+							_host = enet_host_create(&addr, MaxPeerCount, std::size_t(NetworkChannel::Count), 0, 0);
+							if (_host != nullptr) {
+								ConfigureServerHost(_host);
+								break;
+							}
+						}
 
-					if (_host == nullptr) {
 						LOGE("Failed to recreate multiplayer server");
+#		if defined(WITH_POLLED_NETWORKING)
 						return false;
+#		else
+						// The network may come back, a server that gave up would only look like it still runs
+						Thread::Sleep(1000);
+						if (_state == NetworkState::None) {
+							return false;
+						}
+#		endif
 					}
+				} else {
+					_hostFailures = 0;
 				}
 #		if defined(WITH_WEBSOCKET)
 				ProcessWsQueue(_handler);
 #		endif
 				return true;
 			}
+
+			_hostFailures = 0;
 
 			switch (ev.type) {
 				case ENET_EVENT_TYPE_CONNECT: {
@@ -2180,7 +2377,7 @@ namespace Jazz2::Multiplayer
 						}
 					} else {
 						std::unique_lock lock(_lock);
-						enet_peer_disconnect(ev.peer, std::uint32_t(result.FailureReason));
+						DisconnectPeer(ev.peer, result.FailureReason);
 					}
 					break;
 				}
@@ -2239,10 +2436,6 @@ namespace Jazz2::Multiplayer
 		if (_wsServer != nullptr) {
 			_wsServer->stop();
 			_wsServer = nullptr;
-		}
-		if (_wsClient != nullptr) {
-			_wsClient->stop();
-			_wsClient = nullptr;
 		}
 		{
 			std::unique_lock<Spinlock> lock(_wsLock);

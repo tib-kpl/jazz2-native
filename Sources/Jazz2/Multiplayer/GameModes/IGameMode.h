@@ -181,6 +181,8 @@ namespace Jazz2::Multiplayer::GameModes
 		virtual MpPlayerState& GetPlayerState(Actors::Player* player) = 0;
 		/** @brief Returns whether the specified player is currently spectating */
 		virtual bool IsSpectating(Actors::Player* player) const = 0;
+		/** @brief Returns `true` if the player started spectating on its own, so it isn't waiting to get back in the round */
+		virtual bool IsSpectatingByChoice(Actors::Player* player) const = 0;
 		/** @brief Returns the number of teams (team-based modes only) */
 		virtual std::uint8_t GetTeamCount() const = 0;
 		/** @brief Returns the aggregate round score of the specified team (team-based modes only) */
@@ -189,7 +191,7 @@ namespace Jazz2::Multiplayer::GameModes
 		virtual bool GetSyncedTeamExtra(std::uint8_t team, std::uint32_t& value) const = 0;
 		/** @brief Returns the number of Capture The Flag flag states (one per team), or `0` when not in CTF */
 		virtual std::uint8_t GetCtfFlagStateCount() const = 0;
-		/** @brief Returns the flag state of the specified team in Capture The Flag (`0` = home, `1` = taken, `2` = dropped) */
+		/** @brief Returns the flag state of the specified team in Capture The Flag (`0` = home, `1` = taken) */
 		virtual std::uint8_t GetCtfFlagState(std::uint8_t team) const = 0;
 		/** @brief Returns a spawn position appropriate for the specified player (its type and assigned team) */
 		virtual Vector2f GetSpawnPoint(Actors::Player* player) = 0;
@@ -355,8 +357,10 @@ namespace Jazz2::Multiplayer::GameModes
 
 		/** @brief Called after a player (re)spawns */
 		virtual void OnPlayerSpawned(IGameModeContext& ctx, Actors::Player* player) = 0;
-		/** @brief Called when a player dies, for mode-specific reactions (e.g. dropping a carried flag); kill/death counts are maintained by the host. @p killer may be `nullptr` (environmental death) */
+		/** @brief Called when a player dies, for mode-specific reactions (e.g. returning a carried flag); kill/death counts are maintained by the host. @p killer may be `nullptr` (environmental death) */
 		virtual void OnPlayerKilled(IGameModeContext& ctx, Actors::Player* victim, Actors::Player* killer) = 0;
+		/** @brief Called when a player left the running round, either disconnected or started spectating */
+		virtual void OnPlayerLeft(IGameModeContext& ctx) = 0;
 		/** @brief Called when a living player changed the team, right before the player respawns on the new team */
 		virtual void OnPlayerTeamChanged(IGameModeContext& ctx, Actors::Player* player) = 0;
 		/** @brief Decides whether and where the specified player should respawn */
