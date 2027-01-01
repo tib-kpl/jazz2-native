@@ -43,6 +43,7 @@
 #include "../../nCine/Graphics/Texture.h"
 #include "../../nCine/Graphics/Viewport.h"
 
+#include <cfloat>
 #include <Containers/StringUtils.h>
 
 // Without namespace for shorter log messages

@@ -16,6 +16,7 @@
 #include "../UI/InGameConsole.h"
 
 #include <atomic>
+#include <cfloat>
 
 #include <Threading/Spinlock.h>
 
