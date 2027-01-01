@@ -14,6 +14,7 @@
 #include "Effects/EffectSystem.h"
 #include "Input/RumbleProcessor.h"
 #include "Input/ControlScheme.h"
+#include "Rendering/SplitscreenLayout.h"
 #include "Rendering/UpscaleRenderPass.h"
 
 
@@ -44,6 +45,9 @@ namespace Jazz2
 		class LightingRenderer;
 		class BlurRenderPass;
 		class CombineRenderer;
+#if defined(WITH_DYNAMIC_SPLITSCREEN)
+		class DynamicSplitscreen;
+#endif
 		class PlayerViewport;
 		class WaterRenderer;
 	}
@@ -94,6 +98,9 @@ namespace Jazz2
 		friend class Rendering::LightingRenderer;
 		friend class Rendering::BlurRenderPass;
 		friend class Rendering::CombineRenderer;
+#if defined(WITH_DYNAMIC_SPLITSCREEN)
+		friend class Rendering::DynamicSplitscreen;
+#endif
 		friend class Rendering::PlayerViewport;
 		friend class Rendering::WaterRenderer;
 #if defined(WITH_ANGELSCRIPT)
@@ -188,7 +195,6 @@ namespace Jazz2
 		ArrayView<Actors::Player* const> GetPlayers() const override;
 		Actors::ActorBase* FindPlayerToStandOn(Actors::Player* player, float timeMult) override;
 		std::uint32_t GetPlayerFurColor(const Actors::Player* player, std::uint32_t furColor) const override;
-		bool IsPlayerColorForced(const Actors::Player* player) const override;
 		CharacterProfile GetCharacterProfile(PlayerType type) const override;
 		bool WarpsTransmuteCoins() const override;
 		bool AreCoinsTransmuted() const override;
@@ -272,6 +278,8 @@ namespace Jazz2
 
 		void BroadcastTriggeredEvent(Actors::ActorBase* initiator, EventType eventType, std::uint8_t* eventParams) override;
 		void BeginLevelChange(Actors::ActorBase* initiator, ExitType exitType, StringView nextLevel = {}) override;
+		/** @brief Called when the level script ends the level, the next one follows if @p nextLevel is empty */
+		virtual void HandleScriptLevelChange(ExitType exitType, StringView nextLevel);
 		bool CanTakeLevelExit(ExitType exitType, StringView nextLevel) const override;
 
 		void SendPacket(const Actors::ActorBase* self, ArrayView<const std::uint8_t> data) override;
@@ -385,6 +393,8 @@ namespace Jazz2
 		}
 		/** @brief Returns the part of the level the view of a given player shows, from its top left corner, the whole view without one */
 		Rectf GetCameraView(Actors::Player* player) const;
+		/** @brief Returns the player a given view is assigned to, or `nullptr` if there's none */
+		Actors::Player* GetPlayerOfView(const Viewport* view) const;
 
 		void OnAdvanceDestructibleTileAnimation(std::int32_t tx, std::int32_t ty, std::int32_t amount) override {}
 		void OnTileFrozen(std::int32_t x, std::int32_t y) override;
@@ -444,6 +454,8 @@ namespace Jazz2
 		// supersampled with the scene
 		Rendering::UpscaleRenderPassWithClipping _hudUpscalePass;
 		bool _hudOverlayActive;
+		// Whether the rescale shader is applied to the view of each player, not to all of them together at the end
+		bool _rescalesViews;
 #if defined(DEATH_DEBUG)
 		// Console commands given on the command line by `/console <command>`, run on the first frame
 		SmallVector<String, 0> _debugStartupCommands;
@@ -464,6 +476,10 @@ namespace Jazz2
 		std::unique_ptr<SceneNode> _rootNode;
 		std::unique_ptr<Texture> _noiseTexture;
 		SmallVector<std::unique_ptr<Rendering::PlayerViewport>, 0> _assignedViewports;
+#if defined(WITH_DYNAMIC_SPLITSCREEN)
+		// Only if the players can share a view, otherwise the screen is split into fixed parts
+		std::unique_ptr<Rendering::DynamicSplitscreen> _dynamicSplitscreen;
+#endif
 
 #if defined(WITH_ANGELSCRIPT)
 		std::unique_ptr<Scripting::LevelScriptLoader> _scripts;
@@ -591,6 +607,7 @@ namespace Jazz2
 		std::unique_ptr<UI::InGameConsole> _console;
 		std::shared_ptr<UI::Menu::InGameMenu> _pauseMenu;
 		std::shared_ptr<Actors::Bosses::BossBase> _activeBoss;
+		std::int32_t _gamepadCount;
 		// The boss is defeated and gone, so the level ends in the next frame
 		bool _endsAfterBoss;
 		// Restored objects are being activated, their sounds are started afterwards only if they loop
@@ -773,6 +790,30 @@ namespace Jazz2
 
 		/** @brief Returns bounds of a player viewport inside the part of the scene the viewports are laid out in */
 		Recti GetPlayerViewportBounds(const Recti& area, std::int32_t index);
+#if defined(WITH_DYNAMIC_SPLITSCREEN) || defined(DOXYGEN_GENERATING_OUTPUT)
+		/**
+		 * @brief Returns `true` if there are more local players and they may share a view, see @ref PreferencesCache::DynamicSplitscreen
+		 *
+		 * @partialsupport Available only if `WITH_DYNAMIC_SPLITSCREEN` is defined.
+		 */
+		bool ShouldUseDynamicSplitscreen() const;
+		/**
+		 * @brief Returns how many times larger part of the level a view can show, see @ref Rendering::DynamicSplitscreen::GetMaxZoom()
+		 *
+		 * @partialsupport Available only if `WITH_DYNAMIC_SPLITSCREEN` is defined.
+		 */
+		float GetMaxDynamicZoom(Vector2i sceneBound) const;
+		/**
+		 * @brief Returns `true` if the player is dead and hidden, and waits for a respawn
+		 *
+		 * @partialsupport Available only if `WITH_DYNAMIC_SPLITSCREEN` is defined.
+		 */
+		bool IsPlayerWaiting(Actors::ActorBase* player) const;
+#endif
+		/** @brief Returns `true` if all players play together */
+		virtual bool IsCooperativeGame() const;
+		/** @brief Registers all render passes into the viewport chain, which has to be empty */
+		void RegisterViewports();
 		/** @brief Lets the view transitions of all viewports go on once the level is shown */
 		void UpdateViewTransition();
 		/** @brief Moves the water surface to its level and bobs it, @p ticks are ticks of the original */

@@ -124,6 +124,10 @@ namespace Jazz2
 		virtual bool CanPlayersCollide() const = 0;
 		/** @brief Returns level bounds including camera limits */
 		virtual Recti GetLevelBounds() const = 0;
+		/** @brief Returns the bounds a player is kept in, @ref GetLevelBounds() unless the limited view is of somebody else */
+		virtual Recti GetBoundsOfPlayer(Actors::Player* player) {
+			return GetLevelBounds();
+		}
 		/** @brief Returns number of elapsed frames */
 		virtual float GetElapsedFrames() const = 0;
 		/** @brief Returns current gravity force */
@@ -169,14 +173,6 @@ namespace Jazz2
 		 * the team color.
 		 */
 		virtual std::uint32_t GetPlayerFurColor(const Actors::Player* player, std::uint32_t furColor) const = 0;
-
-		/**
-		 * @brief Returns whether the level handler forces a fur color on the player, overriding local color preferences
-		 *
-		 * Multiplayer team modes force the team color on every player so teams stay distinguishable; such a forced
-		 * color applies regardless of the cosmetic "Apply Colors" preference.
-		 */
-		virtual bool IsPlayerColorForced(const Actors::Player* player) const = 0;
 
 		/** @brief Returns the abilities of a character */
 		virtual CharacterProfile GetCharacterProfile(PlayerType type) const = 0;

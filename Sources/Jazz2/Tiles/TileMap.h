@@ -694,6 +694,8 @@ namespace Jazz2::Tiles
 			Either vertical tolerance can be negative to move that edge of the box past `y` to the other side.
 		*/
 		SuspendType GetTileSuspendState(float x, float y, float toleranceX, float toleranceUp, float toleranceDown, Vector2f& snapOffset);
+		/** @brief Returns the frame of the destructible animation a given tile is at, -1 if it isn't destructible */
+		std::int32_t GetDestructibleTileFrame(std::int32_t tx, std::int32_t ty) const;
 		/** @brief Advances destructible animation of a given tile */
 		bool AdvanceDestructibleTileAnimation(std::int32_t tx, std::int32_t ty, std::int32_t amount);
 
@@ -727,6 +729,21 @@ namespace Jazz2::Tiles
 		 * `false` if @p tileId isn't below 4096. Animated tiles are moved behind them as in @ref AppendTileSet().
 		 */
 		bool AppendBlankTiles(std::int32_t tileId);
+		/**
+		 * @brief Makes sure there are at least @p count tiles, transparent ones are added after the last tile set
+		 *
+		 * Unlike with @ref AppendBlankTiles(), the animated tiles stay where they are, so the tiles have to fit before
+		 * them, `false` is returned if they don't. The level editor shows tiles this way that the level gets while it's
+		 * edited, without loading it again.
+		 */
+		bool EnsureTileCount(std::int32_t count, bool indexed);
+		/**
+		 * @brief Moves the animated tiles so their tile IDs start at @p firstId, which can only be higher than where they are
+		 *
+		 * Tiles of all layers follow them. Returns `false` if there aren't enough tile IDs. The level editor makes room this
+		 * way for tiles it only shows for a while, the level itself stays as it is.
+		 */
+		bool MoveAnimatedTiles(std::int32_t firstId);
 		/** @brief Reads the next layer of a level (its description and tiles) and adds it */
 		void LoadLayer(Formats::LevelReader& reader);
 		/**
@@ -1085,8 +1102,8 @@ namespace Jazz2::Tiles
 
 		/** @brief Creates a checkpoint for eventual rollback */
 		void CreateCheckpointForRollback();
-		/** @brief Rolls back to the last checkpoint */
-		void RollbackToCheckpoint();
+		/** @brief Rolls back to the last checkpoint, @p keepsSetTiles leaves the tiles changed by @ref SetTile() as they are */
+		void RollbackToCheckpoint(bool keepsSetTiles = false);
 
 		/**
 		 * @brief Initializes tile map state from a stream
@@ -1710,6 +1727,7 @@ namespace Jazz2::Tiles
 
 		bool AdvanceDestructibleTileAnimation(LayerTile& tile, std::int32_t tx, std::int32_t ty, std::int32_t& amount, StringView soundName);
 		void AdvanceCollapsingTileTimers(float timeMult);
+		void AdvanceCollapsingTiles();
 		void SetTileDestructibleEventParams(LayerTile& tile, TileDestructType type, std::uint16_t tileParams);
 		std::int32_t GetTileDestructibleFrameCount(const LayerTile& tile);
 

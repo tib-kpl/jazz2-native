@@ -1418,6 +1418,19 @@ namespace Jazz2::Tiles
 		return SuspendType::None;
 	}
 
+	std::int32_t TileMap::GetDestructibleTileFrame(std::int32_t tx, std::int32_t ty) const
+	{
+		if (_sprLayerIndex < 0) {
+			return -1;
+		}
+		Vector2i layoutSize = _layers[_sprLayerIndex].LayoutSize;
+		if (tx < 0 || ty < 0 || tx >= layoutSize.X || ty >= layoutSize.Y) {
+			return -1;
+		}
+		const LayerTile& tile = _layers[_sprLayerIndex].Layout[tx + ty * layoutSize.X];
+		return (tile.DestructAnimation >= 0 ? tile.DestructFrameIndex : -1);
+	}
+
 	bool TileMap::AdvanceDestructibleTileAnimation(std::int32_t tx, std::int32_t ty, std::int32_t amount)
 	{
 		// The position can also come from a server
@@ -1496,12 +1509,14 @@ namespace Jazz2::Tiles
 		ZoneScopedC(0xA09359);
 
 		_collapsingTimer -= timeMult;
-		if (_collapsingTimer > 0.0f) {
-			return;
+		while (_collapsingTimer <= 0.0f) {
+			_collapsingTimer += 1.0f;
+			AdvanceCollapsingTiles();
 		}
+	}
 
-		_collapsingTimer = 1.0f;
-
+	void TileMap::AdvanceCollapsingTiles()
+	{
 		const Vector2i& layoutSize = _layers[_sprLayerIndex].LayoutSize;
 
 		auto it = _activeCollapsingTiles.begin();
@@ -3983,6 +3998,28 @@ namespace Jazz2::Tiles
 		return true;
 	}
 
+	bool TileMap::EnsureTileCount(std::int32_t count, bool indexed)
+	{
+		std::int32_t loadedCount = GetLoadedTileCount();
+		if (count <= loadedCount) {
+			return true;
+		}
+		if (count > std::int32_t(_animatedTilesOffset)) {
+			return false;
+		}
+
+		LoadDeferredDiffuse();
+
+		// More than needed, so not every change adds another tile set
+		constexpr std::int32_t Granularity = 256;
+		std::int32_t added = std::min((count - loadedCount + Granularity - 1) / Granularity * Granularity, std::int32_t(_animatedTilesOffset) - loadedCount);
+		auto& tileSetPart = _tileSets.emplace_back();
+		tileSetPart.Data = ContentResolver::Get().CreateBlankTileSet(std::uint16_t(added), indexed);
+		tileSetPart.Offset = 0;
+		tileSetPart.Count = added;
+		return true;
+	}
+
 	void TileMap::AddTileSet(Stream& s, StringView name, std::uint16_t offset, std::uint16_t count, const std::uint8_t* paletteRemapping)
 	{
 		LoadDeferredDiffuse();
@@ -6321,11 +6358,20 @@ namespace Jazz2::Tiles
 		}
 		// Straight to as many as JJ2+ allows, so the tiles move once, however many times a script adds some
 		constexpr std::int32_t NewOffset = TileIndexMask + 1;
-		if (count > NewOffset || NewOffset + std::int32_t(_animatedTiles.size()) > INT16_MAX) {
+		return (count <= NewOffset && MoveAnimatedTiles(NewOffset));
+	}
+
+	bool TileMap::MoveAnimatedTiles(std::int32_t firstId)
+	{
+		const std::int32_t oldOffset = std::int32_t(_animatedTilesOffset);
+		if (firstId <= oldOffset) {
+			return true;
+		}
+		if (firstId + std::int32_t(_animatedTiles.size()) > INT16_MAX) {
 			return false;
 		}
 
-		const std::int32_t delta = NewOffset - oldOffset;
+		const std::int32_t delta = firstId - oldOffset;
 		auto moveTile = [oldOffset, delta](LayerTile& tile) {
 			if (tile.TileID >= oldOffset) {
 				tile.TileID = std::uint16_t(tile.TileID + delta);
@@ -6348,7 +6394,7 @@ namespace Jazz2::Tiles
 		for (RollbackTile& saved : _sprLayerForRollback) {
 			moveTile(saved.Tile);
 		}
-		_animatedTilesOffset = std::uint32_t(NewOffset);
+		_animatedTilesOffset = std::uint32_t(firstId);
 		return true;
 	}
 
@@ -6373,27 +6419,28 @@ namespace Jazz2::Tiles
 		std::memcpy(_triggerStateForRollback.data(), _triggerState.data(), _triggerState.sizeInBytes());
 	}
 
-	void TileMap::RollbackToCheckpoint()
+	void TileMap::RollbackToCheckpoint(bool keepsSetTiles)
 	{
 		if (!_hasRollbackCheckpoint) {
 			return;
 		}
 
 		auto& layout = _layers[_sprLayerIndex].Layout;
+		const auto& changedTiles = _layers[_sprLayerIndex].ChangedTiles;
 		for (const auto& saved : _sprLayerForRollback) {
+			if (keepsSetTiles && !changedTiles.empty() && (changedTiles[saved.TileIndex / 64] & (std::uint64_t(1) << (saved.TileIndex % 64))) != 0) {
+				continue;
+			}
 			layout[saved.TileIndex] = saved.Tile;
 		}
 
-		// Tiles that started collapsing only after the checkpoint are whole again and must not continue
+		// Those that started collapsing only after the checkpoint are whole again, others may have been gone already
 		const Vector2i& layoutSize = _layers[_sprLayerIndex].LayoutSize;
-		auto it = _activeCollapsingTiles.begin();
-		while (it != _activeCollapsingTiles.end()) {
-			const auto& tile = layout[it->X + it->Y * layoutSize.X];
-			if ((tile.Flags & LayerTileFlags::Collapsing) != LayerTileFlags::Collapsing) {
-				it = _activeCollapsingTiles.eraseUnordered(it);
-				continue;
+		_activeCollapsingTiles.clear();
+		for (const auto& saved : _sprLayerForRollback) {
+			if ((layout[saved.TileIndex].Flags & LayerTileFlags::Collapsing) == LayerTileFlags::Collapsing) {
+				_activeCollapsingTiles.emplace_back(std::int32_t(saved.TileIndex) % layoutSize.X, std::int32_t(saved.TileIndex) / layoutSize.X);
 			}
-			++it;
 		}
 
 		std::memcpy(_triggerState.data(), _triggerStateForRollback.data(), _triggerState.sizeInBytes());
@@ -6419,14 +6466,28 @@ namespace Jazz2::Tiles
 			return false;
 		}
 
+		// Whoever sent the state knows which tiles collapse further
+		for (const Vector2i& tilePos : _activeCollapsingTiles) {
+			auto& tile = spriteLayer.Layout[tilePos.X + tilePos.Y * spriteLayer.LayoutSize.X];
+			tile.Flags = tile.Flags & ~LayerTileFlags::Collapsing;
+		}
+		_activeCollapsingTiles.clear();
+
 		for (std::int32_t i = 0; i < layoutSize; i++) {
 			auto& tile = spriteLayer.Layout[i];
-			tile.DestructFrameIndex = std::int16_t(src.ReadVariableInt32());
+			std::int16_t frameIndex = std::int16_t(src.ReadVariableInt32());
+			if (frameIndex == tile.DestructFrameIndex) {
+				// As it is, it can be a tile a script set
+				continue;
+			}
+			tile.DestructFrameIndex = frameIndex;
 			if (tile.DestructAnimation >= 0) {
 				if (tile.DestructAnimation >= _animatedTilesOffset) {
 					if (tile.DestructAnimation - _animatedTilesOffset < (std::int32_t)_animatedTiles.size()) {
 						auto& anim = _animatedTiles[tile.DestructAnimation - _animatedTilesOffset];
-						std::int32_t max = (std::int32_t)anim.Tiles.size() - 2;
+						// The last tile of those that can be destroyed is their debris, a trigger switches between the first two
+						std::int32_t max = (tile.DestructType == TileDestructType::Trigger
+							? std::min<std::int32_t>(1, (std::int32_t)anim.Tiles.size() - 1) : (std::int32_t)anim.Tiles.size() - 2);
 						if (tile.DestructFrameIndex > max) {
 							LOGW("Serialized tile {} with animation frame {} is out of range", i, tile.DestructFrameIndex);
 							tile.DestructFrameIndex = std::int16_t(max);
@@ -6440,10 +6501,9 @@ namespace Jazz2::Tiles
 						LOGW("Invalid animated tile ID {}", tile.DestructAnimation);
 					}
 				} else {
-					if (tile.DestructFrameIndex >= 1) {
-						tile.DestructFrameIndex = 1;
-						tile.TileID = 0; // Empty tile
-					}
+					// In both directions, a rollback restores destroyed tiles and closes doors
+					tile.DestructFrameIndex = (frameIndex >= 1 ? 1 : 0);
+					tile.TileID = (frameIndex >= 1 ? std::uint16_t(0) /*Empty*/ : std::uint16_t(tile.DestructAnimation));
 				}
 			}
 		}
